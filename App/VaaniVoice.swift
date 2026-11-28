@@ -57,9 +57,14 @@ final class VoicePack: @unchecked Sendable {
     private func engine() -> SherpaOnnxOfflineTtsWrapper? {
         if let tts { return tts }
         if failed || crashedBefore { return nil }
+        // Prosody tuned so the narrator sounds like a man talking to you, not reading a story aloud:
+        // a slightly quicker base pace (lengthScale 0.96) and more rhythm variation between words
+        // (noiseScaleW 0.9) break the even, sing-song cadence that reads as "storytelling". Hindi
+        // manhwa/anime recap narration on YouTube is short, casual and conversational, which is the
+        // feel this aims for.
         let vits = sherpaOnnxOfflineTtsVitsModelConfig(
             model: model.path, lexicon: "", tokens: dir.appendingPathComponent("tokens.txt").path,
-            dataDir: dataDir.path, noiseScale: 0.667, noiseScaleW: 0.8, lengthScale: 1.0)
+            dataDir: dataDir.path, noiseScale: 0.667, noiseScaleW: 0.9, lengthScale: 0.96)
         let modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
         var config = sherpaOnnxOfflineTtsConfig(model: modelConfig)
         UserDefaults.standard.set(true, forKey: loadingKey)

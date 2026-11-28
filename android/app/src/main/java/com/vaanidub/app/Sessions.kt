@@ -229,6 +229,11 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
             "status" -> status.value = m.optString("text")
             "video" -> m.optString("videoId").takeIf { it.isNotBlank() && it != videoId }?.let { videoId = it; restart() }
             "tick" -> engine.tick(m.optDouble("t", 0.0), m.optBoolean("playing") && !m.optBoolean("ad"))
+            "audio" -> if (m.optBoolean("ok")) {
+                engine.stop(); engine.setLines(emptyList())
+                noCaptions.value = false; warning.value = null
+                status.value = "YouTube की अपनी ${target.hindiName} आवाज़ चल रही है — अलग डब की ज़रूरत नहीं।"
+            }
             "cues" -> scope.launch { handleCues(m) }
         }
     }

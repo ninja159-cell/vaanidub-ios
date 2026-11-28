@@ -129,6 +129,15 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
             let playing = (m["playing"] as? Bool) ?? false
             let ad = (m["ad"] as? Bool) ?? false
             engine.tick(time: t, playing: playing && !ad)
+        case "audio":
+            // YouTube has its own audio in the target language and switched to it — no dub needed.
+            if (m["ok"] as? Bool) == true {
+                engine.stop()
+                engine.setLines([])
+                noCaptions = false
+                warning = nil
+                status = "YouTube की अपनी \(target.hindiName) आवाज़ चल रही है — अलग डब की ज़रूरत नहीं।"
+            }
         case "cues":
             Task { await handleCues(m) }
         default:
@@ -241,6 +250,7 @@ struct YouTubeDubView: View {
                 LanguageMenu { session.configure(state: state); session.restart() }
             }
         }
+        .keepScreenAwake()
         .onAppear { session.configure(state: state) }
         .onDisappear { session.close() }
     }

@@ -40,6 +40,7 @@ struct LocalPlayerView: View {
         .translationHost(session.translator)
         .navigationTitle(session.url.deletingPathExtension().lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
+        .keepScreenAwake()
         .onAppear { session.start(state: state) }
         .onDisappear { session.close() }
     }

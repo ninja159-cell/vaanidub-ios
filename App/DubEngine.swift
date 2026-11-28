@@ -56,6 +56,16 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var current: DubLine?
     @Published private(set) var slowed = false
 
+    // Auto-slow tuning. A gentle slowdown (0.93 rather than 0.9) is a smaller speed step, so the
+    // change is far less noticeable; a minimum dwell plus catch-up margin stop the rate from
+    // flickering between normal and slow, which is what made the video look like it was stuttering.
+    private static let slowRate: Float = 0.93
+    private static let behindToSlow = 0.7      // seconds the dub must be behind before easing down
+    private static let minSlowDwell = 0.5      // once slowed, stay slowed at least this long
+    private static let aheadToRestore = 0.5    // only speed back up once this comfortably caught up
+    private var slowedSince: Double = 0
+    private var lastRate: Float = 1
+
     weak var playback: DubPlayback?
     var language: DubLanguage = .hi
     var voiceMode: VoiceMode = .narrator
@@ -96,8 +106,16 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func stop() {
         silence()
         current = nil
-        if slowed { playback?.setRate(1); slowed = false }
+        if slowed { setRate(1); slowed = false }
         playback?.setOriginalLevel(1)
+    }
+
+    /// Change the video speed, but never re-send the same rate — a redundant rate change still
+    /// makes AVPlayer and the YouTube player hitch for a frame.
+    private func setRate(_ r: Float) {
+        guard abs(r - lastRate) > 0.001 else { return }
+        lastRate = r
+        playback?.setRate(r)
     }
 
     private func silence() {
@@ -146,14 +164,21 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             if !speaking {
                 speak(lines[next], at: t)
                 next += 1
-            } else if autoSlow && t - lines[next].start > 0.6 && !slowed {
-                playback?.setRate(0.9)
+            } else if autoSlow && t - lines[next].start > DubEngine.behindToSlow && !slowed {
+                setRate(DubEngine.slowRate)
                 slowed = true
+                slowedSince = t
             }
         }
-        if slowed && (!speaking || next >= lines.count || lines[next].start > t + 0.3) {
-            playback?.setRate(1)
-            slowed = false
+        // Return to normal speed only once the dub has comfortably caught up AND we have held the
+        // slow speed for a moment — otherwise the rate toggles every few frames and the picture
+        // judders at each switch.
+        if slowed {
+            let caughtUp = !speaking || next >= lines.count || lines[next].start > t + DubEngine.aheadToRestore
+            if caughtUp && t - slowedSince > DubEngine.minSlowDwell {
+                setRate(1)
+                slowed = false
+            }
         }
     }
 

@@ -88,6 +88,39 @@
   async function get(url) {
     try { var r = await fetch(url, { credentials: 'include' }); return r.ok ? await r.text() : ''; } catch (e) { return ''; }
   }
+
+  // If YouTube itself offers an audio track in the target language (its own multi-language /
+  // auto-dub audio), switch the player to it and let it play — real dubbed audio beats any TTS.
+  // The audio track's language is read from the caption track YouTube pairs it with.
+  function audioLangIndex(target) {
+    var r = response();
+    var tl = (r && r.captions && r.captions.playerCaptionsTracklistRenderer) || {};
+    var ats = tl.audioTracks || [], caps = tl.captionTracks || [];
+    for (var i = 0; i < ats.length; i++) {
+      var ci = ats[i].defaultCaptionTrackIndex;
+      var lc = (caps[ci] && caps[ci].languageCode) || '';
+      if (T.sameLang(lc, target)) return i;
+    }
+    return -1;
+  }
+  function trackHasLang(tr, target) {
+    try {
+      var extra = target === 'hi' ? '|हिन|hindi' : (target === 'ja' ? '|日本|japanese' : '');
+      return new RegExp('"' + target + '[-"]' + extra, 'i').test(JSON.stringify(tr));
+    } catch (e) { return false; }
+  }
+  function useTargetAudio(target) {
+    var p = player();
+    if (!p || !p.getAvailableAudioTracks || !p.setAudioTrack) return false;
+    var tracks = [];
+    try { tracks = p.getAvailableAudioTracks() || []; } catch (e) {}
+    if (tracks.length < 2) return false;            // only one track — nothing to switch to
+    var pick = null, idx = audioLangIndex(target);
+    if (idx >= 0 && tracks[idx]) pick = tracks[idx];
+    if (!pick) { for (var i = 0; i < tracks.length; i++) { if (trackHasLang(tracks[i], target)) { pick = tracks[i]; break; } } }
+    if (!pick) return false;
+    try { p.setAudioTrack(pick); return true; } catch (e) { return false; }
+  }
   function hideCaptions() {
     if (document.getElementById('vd-style')) return;
     var st = document.createElement('style');
@@ -142,6 +175,13 @@
       return;
     }
     hold();
+    // Does YouTube already have its own audio in the target language? If so, play that and skip
+    // the whole synthesize-the-dub path — it sounds like a proper human dub, not TTS.
+    if (inf.audio && inf.audio.tracks && inf.audio.tracks.length > 1 && useTargetAudio(target)) {
+      release(true);
+      post({ type: 'audio', ok: true, lang: target });
+      return;
+    }
     post({ type: 'status', text: 'डब तैयार हो रहा है — तब तक वीडियो रुका है…' });
     var tracks = T.normTracks(inf);
     var pick = T.pickTrack(tracks, 'auto', inf);

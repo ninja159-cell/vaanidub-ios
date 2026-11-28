@@ -80,6 +80,7 @@ struct WebBrowserView: View {
         }
         .navigationTitle(finder.title.isEmpty ? (finder.start.host ?? "वेब") : finder.title)
         .navigationBarTitleDisplayMode(.inline)
+        .keepScreenAwake()
         .onChange(of: finder.youtubeID) { _, id in
             if let id { state.path.append(.youtube(id)); finder.youtubeID = nil }
         }

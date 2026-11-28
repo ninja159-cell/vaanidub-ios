@@ -1,5 +1,30 @@
 import AVFoundation
 import SwiftUI
+import UIKit
+
+/// Keeps the screen from auto-locking while a video is on a playback screen. Reference-counted so
+/// that pushing from one player to another (brief overlap of onAppear/onDisappear) never lets the
+/// idle timer switch back on mid-playback.
+@MainActor
+enum KeepAwake {
+    private static var count = 0
+    static func acquire() {
+        count += 1
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+    static func release() {
+        count = max(0, count - 1)
+        if count == 0 { UIApplication.shared.isIdleTimerDisabled = false }
+    }
+}
+
+extension View {
+    /// While this view is on screen, the phone will not dim or lock itself.
+    func keepScreenAwake() -> some View {
+        self.onAppear { KeepAwake.acquire() }
+            .onDisappear { KeepAwake.release() }
+    }
+}
 
 enum Theme {
     static let accent = Color(red: 0.13, green: 0.78, blue: 0.66)      // peacock teal
@@ -29,7 +54,7 @@ struct DubStrip: View {
                     }
                     Spacer(minLength: 0)
                     if engine.slowed {
-                        Text("0.9×").font(.caption.bold()).padding(.horizontal, 6).padding(.vertical, 2)
+                        Text("धीमा").font(.caption.bold()).padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Theme.gold.opacity(0.9), in: Capsule()).foregroundStyle(.black)
                     }
                 }
