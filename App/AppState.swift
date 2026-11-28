@@ -17,14 +17,14 @@ enum VoiceMode: String, CaseIterable, Identifiable {
 /// Whisper models the app can download on first use (from Hugging Face, then offline).
 enum WhisperModel: String, CaseIterable, Identifiable {
     case base = "openai_whisper-base"
-    case small = "openai_whisper-small"
-    case large = "openai_whisper-large-v3-v20240930_626MB"
+    case small = "openai_whisper-small_216MB"
+    case turbo = "openai_whisper-large-v3-v20240930_turbo_632MB"
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .base: return "हल्का (≈150 MB, तेज़)"
-        case .small: return "अच्छा (≈480 MB) – सुझाया गया"
-        case .large: return "सबसे अच्छा (≈630 MB, धीमा)"
+        case .base: return "हल्का (≈150 MB, सबसे तेज़)"
+        case .small: return "अच्छा (≈216 MB) – सुझाया गया"
+        case .turbo: return "सबसे अच्छा (≈630 MB, धीमा)"
         }
     }
 }

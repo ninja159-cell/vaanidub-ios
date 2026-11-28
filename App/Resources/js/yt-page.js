@@ -96,6 +96,30 @@
     document.documentElement.appendChild(st);
   }
 
+  // While the dub is being prepared the video waits, so nothing is missed; when it is ready the
+  // video goes back to where it was held (or to the start) and plays with the dub.
+  var holding = false, holdAt = 0;
+  function hold() {
+    if (holding || isAd()) return;
+    var v = video();
+    if (!v) return;
+    holding = true;
+    holdAt = v.currentTime || 0;
+    if (!v.paused) v.pause();
+  }
+  document.addEventListener('play', function (e) {
+    if (holding && !isAd() && e.target && e.target.tagName === 'VIDEO') e.target.pause();
+  }, true);
+  function release(seekBack) {
+    if (!holding) return;
+    holding = false;
+    var v = video();
+    if (!v) return;
+    if (seekBack) { try { v.currentTime = holdAt < 5 ? 0 : holdAt; } catch (e) {} }
+    var p = v.play();
+    if (p && p.catch) p.catch(function () {});
+  }
+
   async function start(target) {
     var my = ++token;
     var alive = function () { return my === token; };
@@ -103,6 +127,7 @@
     var inf = null;
     for (var i = 0; i < 80 && alive(); i++) {
       if (!isAd()) {
+        hold();
         inf = info();
         if (inf.videoId && inf.pr.length) break;
       } else if (i % 10 === 0) {
@@ -112,25 +137,36 @@
     }
     if (!alive()) return;
     if (!inf || !inf.pr.length) {
+      release(false);
       post({ type: 'cues', none: true, videoId: inf && inf.videoId || currentId() });
       return;
     }
+    hold();
+    post({ type: 'status', text: 'डब तैयार हो रहा है — तब तक वीडियो रुका है…' });
     var tracks = T.normTracks(inf);
     var pick = T.pickTrack(tracks, 'auto', inf);
     var src = pick.track;
-    if (!src) { post({ type: 'cues', none: true, videoId: inf.videoId }); return; }
+    if (!src) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId }); return; }
     post({ type: 'status', text: 'सबटाइटल ला रहा हूँ (' + src.displayName + ')…' });
     hideCaptions();
 
     var cap = findCap(inf.videoId, src.languageCode, src.kind, '');
-    if (!cap) { setTrack(src); cap = await waitCap(inf.videoId, src.languageCode, src.kind, '', 5000); }
+    if (!cap) { setTrack(src); cap = await waitCap(inf.videoId, src.languageCode, src.kind, '', 3000); }
+    if (!cap && alive()) {
+      // some players only fetch captions while playing: play silently for a moment, the video
+      // is put back to the held position afterwards
+      var vv = video();
+      if (vv) { holding = false; vv.muted = true; var pp = vv.play(); if (pp && pp.catch) pp.catch(function () {}); }
+      cap = await waitCap(inf.videoId, src.languageCode, src.kind, '', 6000);
+      if (vv) { vv.muted = false; holding = true; vv.pause(); }
+    }
     if (!cap && src.baseUrl && alive()) {
       var u = new URL(src.baseUrl, location.href); u.searchParams.set('fmt', 'json3');
       var b = await get(u.toString());
       if (b && b.length > 20) cap = { url: u.toString(), body: b };
     }
     if (!alive()) return;
-    if (!cap) { post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture' }); return; }
+    if (!cap) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture' }); return; }
     var srcCues = C.parseCaptions(cap.body);
     var srcChunks = C.buildChunks(srcCues);
     var translated = false, chunks = srcChunks;
@@ -148,6 +184,7 @@
       }
     }
     if (!alive()) return;
+    release(true);
     post({ type: 'cues', videoId: inf.videoId, title: inf.title, srcLang: src.languageCode, kind: src.kind,
       reason: pick.reason, translated: translated, chunks: chunks, srcChunks: srcChunks });
   }
@@ -163,7 +200,7 @@
 
   window.__vd = {
     start: function (target) { start(target); return true; },
-    stop: function () { token++; var v = video(); if (v) { v.muted = false; v.playbackRate = 1; } return true; },
+    stop: function () { token++; release(false); var v = video(); if (v) { v.muted = false; v.playbackRate = 1; } return true; },
     setMuted: function (m) { var v = video(); if (v) v.muted = !!m; return true; },
     setRate: function (r) { var v = video(); if (v) v.playbackRate = r; return true; },
   };

@@ -15,15 +15,56 @@ actor Transcriber {
     private var kit: WhisperKit?
     private var loadedModel: String?
 
-    func load(model: String) async throws {
+    /// Where models are kept (survives app updates; not backed up to iCloud).
+    static var downloadBase: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("whisperkit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        var u = base
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? u.setResourceValues(values)
+        return base
+    }
+
+    /// Folder of an already downloaded model, if any.
+    static func downloadedFolder(_ model: String) -> String? {
+        guard let path = UserDefaults.standard.string(forKey: "modelFolder." + model) else { return nil }
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+        return items.contains(where: { $0.hasSuffix(".mlmodelc") }) ? path : nil
+    }
+
+    func isLoaded(_ model: String) -> Bool { kit != nil && loadedModel == model }
+
+    /// Downloads (first time only, with progress 0…1) and loads the model. Loading an already
+    /// loaded model returns at once, so the app can warm it up at launch.
+    private var loading: (model: String, task: Task<Void, Error>)?
+
+    func load(model: String, progress: (@Sendable (Double) -> Void)? = nil) async throws {
         if kit != nil && loadedModel == model { return }
+        // a load of the same model is already running (e.g. the launch warm-up): wait for it
+        if let l = loading, l.model == model { return try await l.task.value }
+        let task = Task { try await self.reallyLoad(model: model, progress: progress) }
+        loading = (model, task)
+        defer { if loading?.model == model { loading = nil } }
+        try await task.value
+    }
+
+    private func reallyLoad(model: String, progress: (@Sendable (Double) -> Void)?) async throws {
         kit = nil
         do {
-            let config = WhisperKitConfig(model: model)
+            var folder = Self.downloadedFolder(model)
+            if folder == nil {
+                let url = try await WhisperKit.download(variant: model, downloadBase: Self.downloadBase,
+                                                        progressCallback: { p in progress?(p.fractionCompleted) })
+                folder = url.path
+                UserDefaults.standard.set(url.path, forKey: "modelFolder." + model)
+            }
+            let config = WhisperKitConfig(model: model, downloadBase: Self.downloadBase, modelFolder: folder)
             config.verbose = false
-            config.prewarm = true
+            config.prewarm = false   // load() below compiles once; prewarm would load twice
             config.load = true
-            config.download = true
+            config.download = false
             kit = try await WhisperKit(config)
             loadedModel = model
         } catch {

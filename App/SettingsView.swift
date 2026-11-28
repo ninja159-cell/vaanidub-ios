@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var previewSynth = AVSpeechSynthesizer()
+    @State private var previewPCM = PCMPlayer()
 
     var body: some View {
         NavigationStack {
@@ -24,19 +25,31 @@ struct SettingsView: View {
 
                 Section {
                     let voices = VoiceCatalog.voices(for: state.target)
+                    let vaani = state.target == .hi && VaaniVoice.isAvailable
                     Picker("आवाज़", selection: Binding(
                         get: { state.voiceIDs[state.target.rawValue] ?? "" },
                         set: { state.voiceIDs[state.target.rawValue] = $0 })) {
-                        Text("अपने आप (सबसे अच्छी)").tag("")
+                        Text(vaani ? "अपने आप (वाणी – कहानीकार आदमी)" : "अपने आप (सबसे अच्छी)").tag("")
+                        if vaani {
+                            ForEach(VaaniVoice.speakers) { sp in
+                                Text("वाणी · \(sp.name)").tag(VaaniVoice.voiceID(sp.id))
+                            }
+                        }
                         ForEach(voices, id: \.identifier) { v in
-                            Text("\(v.name) · \(VoiceCatalog.qualityName(v)) \(VoiceCatalog.genderName(v))").tag(v.identifier)
+                            Text("iPhone · \(v.name) · \(VoiceCatalog.qualityName(v)) \(VoiceCatalog.genderName(v))").tag(v.identifier)
                         }
                     }
                     Button("आवाज़ सुनें") { preview() }
                 } header: {
-                    Text("\(state.target.hindiName) की आवाज़")
+                    Text("\(state.target.hindiName) की आवाज़ (कहानीकार)")
                 } footer: {
-                    Text("और अच्छी आवाज़ें: iPhone Settings → Accessibility → Spoken Content → Voices → \(state.target.hindiName) → “Enhanced/Premium” आवाज़ डाउनलोड करें।")
+                    if state.target == .hi {
+                        Text(VaaniVoice.isAvailable
+                             ? "वाणी की 5 असली-जैसी आवाज़ें लगी हैं: कहानीकार आदमी, गंभीर आदमी, जवान आदमी, औरत, लड़की। “किरदार के हिसाब से” में ये अपने आप चुनी जाती हैं।"
+                             : "वाणी की आवाज़ें इस ऐप में नहीं लगीं — iPhone की आवाज़ इस्तेमाल हो रही है।")
+                    } else {
+                        Text("और अच्छी आवाज़ें: iPhone Settings → Accessibility → Spoken Content → Voices → \(state.target.hindiName) → “Enhanced/Premium” आवाज़ डाउनलोड करें। पुरुष/महिला आवाज़ यहीं चुनें।")
+                    }
                 }
 
                 Section {
@@ -82,10 +95,22 @@ struct SettingsView: View {
             .ja: "みなさん、こんにちは。今日は新しい物語を始めます。",
             .zh: "朋友们好，今天我们开始一个新的故事。",
         ]
-        let u = AVSpeechUtterance(string: samples[state.target] ?? "")
+        let text = samples[state.target] ?? ""
         let id = state.voiceIDs[state.target.rawValue] ?? ""
-        u.voice = id.isEmpty ? VoiceCatalog.voices(for: state.target).first : AVSpeechSynthesisVoice(identifier: id)
         previewSynth.stopSpeaking(at: .immediate)
+        previewPCM.stop()
+        let vaaniSid: Int? = state.target == .hi && VaaniVoice.isAvailable
+            ? (VaaniVoice.sid(from: id) ?? (id.isEmpty ? 0 : nil)) : nil
+        if let sid = vaaniSid {
+            Task { @MainActor in
+                if let a = await VaaniVoice.shared.synthesize(text, sid: sid, speed: 1) {
+                    previewPCM.play(a.samples, sampleRate: a.sampleRate) {}
+                }
+            }
+            return
+        }
+        let u = AVSpeechUtterance(string: text)
+        u.voice = id.isEmpty ? VoiceCatalog.voices(for: state.target).first : AVSpeechSynthesisVoice(identifier: id)
         previewSynth.speak(u)
     }
 }

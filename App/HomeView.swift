@@ -18,6 +18,14 @@ struct RootView: View {
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
+        .task {
+            // get the voices and the speech model ready in the background, so dubbing starts fast
+            if VaaniVoice.isAvailable { VaaniVoice.shared.warmUp() }
+            let m = state.model.rawValue
+            if Transcriber.downloadedFolder(m) != nil {
+                Task.detached(priority: .utility) { try? await Transcriber.shared.load(model: m) }
+            }
+        }
         .alert("VaaniDub", isPresented: Binding(get: { state.banner != nil }, set: { if !$0 { state.banner = nil } })) {
             Button("ठीक है", role: .cancel) {}
         } message: {

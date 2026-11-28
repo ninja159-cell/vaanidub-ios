@@ -48,7 +48,8 @@ enum VoiceCatalog {
 
 /// Speaks dub lines in time with a playing video: picks the line for the current time,
 /// fits its speed into the gap, lowers the original audio while it talks, and slows the video
-/// a little when the dub falls behind.
+/// a little when the dub falls behind. Hindi uses VaaniDub's own voices when the model is
+/// installed (male narrator by default), otherwise the iPhone voices.
 @MainActor
 final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var lines: [DubLine] = []
@@ -63,6 +64,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     var preferredVoiceID: String?
 
     private let synth = AVSpeechSynthesizer()
+    private let pcm = PCMPlayer()
+    private var busy = false           // true from the start of a line until its audio ends
+    private var speakToken = 0
     private var next = 0
     private var lastTime: Double = -1
     private var pausedByVideo = false
@@ -72,6 +76,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         super.init()
         synth.delegate = self
     }
+
+    private var speaking: Bool { busy || synth.isSpeaking }
 
     // MARK: lines
 
@@ -88,14 +94,22 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
-        synth.stopSpeaking(at: .immediate)
+        silence()
         current = nil
         if slowed { playback?.setRate(1); slowed = false }
         playback?.setOriginalLevel(1)
     }
 
+    private func silence() {
+        speakToken += 1
+        busy = false
+        pausedByVideo = false
+        synth.stopSpeaking(at: .immediate)
+        pcm.stop()
+    }
+
     private func resync(at t: Double, keepSpeaking: Bool = false) {
-        if !keepSpeaking { synth.stopSpeaking(at: .immediate) }
+        if !keepSpeaking { silence(); current = nil }
         // the first line that still has something left to say at time t
         next = lines.firstIndex(where: { $0.end > t + 0.2 && $0.start > t - 1.0 }) ?? lines.count
         if keepSpeaking, let cur = current, let i = lines.firstIndex(where: { $0.id == cur.id }) {
@@ -110,9 +124,14 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         defer { lastTime = t }
         if !playing {
             if synth.isSpeaking && !synth.isPaused { synth.pauseSpeaking(at: .word); pausedByVideo = true }
+            if pcm.isPlaying && !pcm.isPaused { pcm.pause(); pausedByVideo = true }
             return
         }
-        if pausedByVideo { synth.continueSpeaking(); pausedByVideo = false }
+        if pausedByVideo {
+            if synth.isPaused { synth.continueSpeaking() }
+            pcm.resume()
+            pausedByVideo = false
+        }
 
         // a jump (seek) of the video
         if lastTime >= 0 && (t < lastTime - 0.6 || t > lastTime + 2.5) {
@@ -121,10 +140,10 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
 
         // lines we can no longer catch (the video ran past them while we were busy)
-        while next < lines.count && lines[next].end < t - 0.4 && !synth.isSpeaking { next += 1 }
+        while next < lines.count && lines[next].end < t - 0.4 && !speaking { next += 1 }
 
         if next < lines.count && lines[next].start <= t + 0.1 {
-            if !synth.isSpeaking {
+            if !speaking {
                 speak(lines[next], at: t)
                 next += 1
             } else if autoSlow && t - lines[next].start > 0.6 && !slowed {
@@ -132,7 +151,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 slowed = true
             }
         }
-        if slowed && (!synth.isSpeaking || next >= lines.count || lines[next].start > t + 0.3) {
+        if slowed && (!speaking || next >= lines.count || lines[next].start > t + 0.3) {
             playback?.setRate(1)
             slowed = false
         }
@@ -140,55 +159,94 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     // MARK: speaking
 
+    private enum Voice {
+        case vaani(Int)
+        case system(AVSpeechSynthesisVoice?, Float)
+    }
+
     private func speak(_ line: DubLine, at t: Double) {
         let following = lines.first(where: { $0.start > line.start + 0.05 })
         let until = following.map { $0.start } ?? (line.end + 0.8)
         let available = max(0.8, until - max(t, line.start))
         let estimate = Double(line.text.count) / language.charsPerSecond
         let factor = min(1.45, max(1.0, estimate / available))
+        current = line
+        busy = true
+        speakToken += 1
+        let token = speakToken
 
-        let u = AVSpeechUtterance(string: line.text)
-        let (voice, pitchMul) = chooseVoice(for: line)
-        u.voice = voice
-        u.pitchMultiplier = pitchMul
+        switch chooseVoice(for: line) {
+        case .vaani(let sid):
+            Task { @MainActor in
+                let audio = await VaaniVoice.shared.synthesize(line.text, sid: sid, speed: Float(factor))
+                guard token == self.speakToken else { return }
+                guard let audio else {
+                    self.speakSystem(line.text, voice: self.systemVoices().first, pitch: 1, factor: factor)
+                    return
+                }
+                self.started()
+                self.pcm.play(audio.samples, sampleRate: audio.sampleRate) { [weak self] in
+                    guard let self, token == self.speakToken else { return }
+                    self.finished()
+                }
+                if self.pausedByVideo { self.pcm.pause() }
+            }
+        case .system(let voice, let pitch):
+            speakSystem(line.text, voice: voice, pitch: pitch, factor: factor)
+        }
+    }
+
+    private func speakSystem(_ text: String, voice: AVSpeechSynthesisVoice?, pitch: Float, factor: Double) {
+        let u = AVSpeechUtterance(string: text)
+        u.voice = voice ?? AVSpeechSynthesisVoice(language: language.ttsCode)
+        u.pitchMultiplier = pitch
         u.rate = min(AVSpeechUtteranceMaximumSpeechRate * 0.66, AVSpeechUtteranceDefaultSpeechRate * Float(factor))
         u.preUtteranceDelay = 0
         u.postUtteranceDelay = 0
-        current = line
+        busy = true // cleared in didFinish / didCancel
         synth.speak(u)
     }
 
-    private func chooseVoice(for line: DubLine) -> (AVSpeechSynthesisVoice?, Float) {
-        let all = VoiceCatalog.voices(for: language)
-        let picked = preferredVoiceID.flatMap { id in all.first { $0.identifier == id } }
-        guard voiceMode == .perChar, let f0 = line.pitch else {
-            return (picked ?? all.first ?? AVSpeechSynthesisVoice(language: language.ttsCode), 1.0)
+    private func systemVoices() -> [AVSpeechSynthesisVoice] { VoiceCatalog.voices(for: language) }
+
+    private func chooseVoice(for line: DubLine) -> Voice {
+        let all = systemVoices()
+        let vaaniOK = language == .hi && VaaniVoice.isAvailable
+        let preferredSystem = preferredVoiceID.flatMap { id in all.first { $0.identifier == id } }
+
+        if voiceMode == .perChar, let f0 = line.pitch {
+            if vaaniOK {
+                switch f0 {
+                case ..<110: return .vaani(1)
+                case ..<165: return .vaani(2)
+                case ..<260: return .vaani(3)
+                default: return .vaani(4)
+                }
+            }
+            let male = all.first { $0.gender == .male }
+            let female = all.first { $0.gender == .female }
+            let fallback = preferredSystem ?? female ?? male ?? all.first
+            switch f0 {
+            case ..<110: return male.map { .system($0, 0.9) } ?? .system(fallback, 0.72)
+            case ..<165: return male.map { .system($0, 1.05) } ?? .system(fallback, 0.85)
+            case ..<260: return female.map { .system($0, 1.0) } ?? .system(fallback, 1.3)
+            default: return female.map { .system($0, 1.25) } ?? .system(fallback, 1.45)
+            }
         }
-        // pitch classes (same thresholds as the desktop app): deep man, young man, woman, girl
-        let male = all.first { $0.gender == .male }
-        let female = all.first { $0.gender == .female } ?? all.first
-        let fallback: AVSpeechSynthesisVoice? = picked ?? female ?? male ?? AVSpeechSynthesisVoice(language: language.ttsCode)
-        switch f0 {
-        case ..<110:
-            if let m = male { return (m, 0.9) }
-            return (fallback, 0.72)
-        case ..<165:
-            if let m = male { return (m, 1.05) }
-            return (fallback, 0.85)
-        case ..<260:
-            if let f = female { return (f, 1.0) }
-            return (fallback, 1.3)
-        default:
-            if let f = female { return (f, 1.25) }
-            return (fallback, 1.45)
+        if vaaniOK {
+            if let sid = VaaniVoice.sid(from: preferredVoiceID) { return .vaani(sid) }
+            if preferredSystem == nil { return .vaani(0) } // default: the male storyteller
         }
+        return .system(preferredSystem ?? all.first, 1.0)
+    }
+
+    private func started() {
+        restoreWork?.cancel()
+        playback?.setOriginalLevel(originalLevel)
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didStart u: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.restoreWork?.cancel()
-            self.playback?.setOriginalLevel(self.originalLevel)
-        }
+        Task { @MainActor in self.started() }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
@@ -200,10 +258,11 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     private func finished() {
+        busy = false
         current = nil
         restoreWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
-            guard let self, !self.synth.isSpeaking else { return }
+            guard let self, !self.speaking else { return }
             self.playback?.setOriginalLevel(1)
         }
         restoreWork = w

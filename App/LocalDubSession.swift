@@ -119,22 +119,36 @@ final class LocalDubSession: ObservableObject, DubPlayback {
 
     private func pipeline(model: String, hinglish: Bool, perChar: Bool) async {
         do {
-            status = "वीडियो की आवाज़ निकाल रहा हूँ…"
-            let samples = try await AudioExtractor.extract16kMono(url: url)
-            let sr = Double(AudioExtractor.sampleRate)
-            duration = Double(samples.count) / sr
-
+            // a finished dub of this video: no need to listen again
             if let cached = DubCache.load(video: url, target: target, model: model) {
+                duration = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
+                if !duration.isFinite || duration <= 0 { duration = cached.lines.last?.end ?? 0 }
                 sourceLanguage = cached.language
                 engine.setLines(cached.lines)
-                processedUntil = duration
+                processedUntil = max(duration, cached.lines.last?.end ?? 0) + 1
                 finished = true
                 status = ""
                 return
             }
 
-            status = "आवाज़ पहचानने वाला मॉडल तैयार हो रहा है… (पहली बार इंटरनेट से डाउनलोड होगा)"
-            try await Transcriber.shared.load(model: model)
+            // load the speech model while the audio is being decoded
+            let modelReady = await Transcriber.shared.isLoaded(model)
+            status = modelReady ? "वीडियो की आवाज़ निकाल रहा हूँ…" : "आवाज़ पहचानने वाला मॉडल तैयार हो रहा है…"
+            let loader = Task { () throws -> Void in
+                try await Transcriber.shared.load(model: model) { p in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.finished, p < 1 else { return }
+                        self.status = "आवाज़ पहचानने वाला मॉडल डाउनलोड हो रहा है (सिर्फ़ पहली बार)… \(Int(p * 100))%"
+                    }
+                }
+            }
+            let samples = try await AudioExtractor.extract16kMono(url: url)
+            let sr = Double(AudioExtractor.sampleRate)
+            duration = Double(samples.count) / sr
+            if !modelReady && !(await Transcriber.shared.isLoaded(model)) {
+                status = "आवाज़ पहचानने वाला मॉडल तैयार हो रहा है… (पहली बार 1–2 मिनट)"
+            }
+            try await loader.value
 
             var language: String?
             var translate = false
