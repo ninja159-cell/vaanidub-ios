@@ -275,6 +275,10 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
 /** Any other site: browse it and offer to dub videos that have a real file address. */
 @SuppressLint("SetJavaScriptEnabled")
 class WebFinder(private val context: Context, val start: String) {
+    /** receives the live-capture messages (pcm / tick / attached / capfail) */
+    var onLive: ((JSONObject) -> Unit)? = null
+    var web: WebView? = null
+        private set
     val videos = MutableStateFlow<List<String>>(emptyList())
     val onlyStreams = MutableStateFlow(false)
     val youtubeId = MutableStateFlow<String?>(null)
@@ -291,11 +295,12 @@ class WebFinder(private val context: Context, val start: String) {
             fun post(channel: String, json: String) {
                 if (channel != "vdweb") return
                 val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+                if (o.optString("type") != "videos") { main.post { onLive?.invoke(o) }; return }
                 val urls = o.optJSONArray("urls")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
-                main.post { videos.value = urls; onlyStreams.value = urls.isEmpty() && o.optBoolean("blob") }
+                main.post { videos.value = urls; onlyStreams.value = urls.isEmpty() && (o.optBoolean("blob") || o.optInt("count") > 0) }
             }
         }, "VDAndroid")
-        val script = Assets.SHIM + Assets.js(context, "web-find")
+        val script = Assets.SHIM + Assets.js(context, "web-find") + "\n" + Assets.js(context, "web-capture")
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
@@ -306,6 +311,139 @@ class WebFinder(private val context: Context, val start: String) {
             override fun onPageFinished(view: WebView, url: String?) { view.evaluateJavascript(script, null) }
         }
         w.loadUrl(start)
+        web = w
         return w
+    }
+
+    fun js(code: String) { web?.evaluateJavascript(code, null) }
+}
+
+/**
+ * Live dub for any website (Instagram reels etc.): the page streams the playing video's sound
+ * (16 kHz) into the app; VAD cuts it into sentences, Whisper writes them, ML Kit translates and the
+ * voices speak them a moment after they were said — like a live interpreter. Nothing is saved.
+ */
+class LiveDubSession(context: Context, prefs: Prefs, private val finder: WebFinder) : DubSession(context, prefs) {
+    val active = MutableStateFlow(false)
+    private val translate = Translate()
+    private var vad: com.k2fsa.sherpa.onnx.Vad? = null
+    private var ready = false
+    private var baseTime = -1.0          // video time at sample 0 of the current stream
+    private var fed = 0L                 // samples fed since baseTime
+    private var pending = FloatList()
+    private var lastT = -1.0
+    private var lastSrc = ""
+    private var lang: String? = null
+    private var doTranslate = false
+    private var pivot = false
+    private var nextId = 0
+    private val queue = kotlinx.coroutines.channels.Channel<Triple<Double, Double, FloatArray>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+
+    init {
+        engine.live = true
+        finder.onLive = { onMessage(it) }
+        scope.launch { worker() }
+    }
+
+    fun start() {
+        if (active.value) return
+        active.value = true
+        status.value = "आवाज़ पहचानने वाला मॉडल तैयार हो रहा है…"
+        scope.launch {
+            runCatching {
+                Asr.ensure(context, prefs.model) { status.value = it }
+                vad = Asr.newVad()
+                ready = true
+                status.value = "सुन रहा हूँ… वीडियो चलाइए"
+                finder.js("window.__vdCap && __vdCap.start()")
+            }.onFailure { warning.value = it.message; active.value = false; status.value = "" }
+        }
+    }
+
+    fun stop() {
+        active.value = false
+        finder.js("window.__vdCap && __vdCap.stop(); window.__vdCap && __vdCap.setGain(1)")
+        engine.stop()
+        status.value = ""
+    }
+
+    override fun setOriginalLevel(level: Float) { finder.js("window.__vdCap && __vdCap.setGain($level)") }
+    override fun setRate(rate: Float) { finder.js("window.__vdCap && __vdCap.setRate($rate)") }
+
+    private fun resetStream() {
+        vad?.reset(); pending = FloatList(); baseTime = -1.0; fed = 0
+        engine.setLines(emptyList())
+    }
+
+    private fun onMessage(m: JSONObject) {
+        when (m.optString("type")) {
+            "tick" -> {
+                val t = m.optDouble("t", 0.0)
+                val src = m.optString("src")
+                // another reel / a jump back: start over
+                if ((lastSrc.isNotEmpty() && src != lastSrc) || (lastT >= 0 && t < lastT - 2.0)) resetStream()
+                lastSrc = src; lastT = t
+                if (active.value) engine.tick(t, m.optBoolean("playing"))
+            }
+            "capfail" -> warning.value = "इस साइट की आवाज़ नहीं पकड़ पाया: " + m.optString("message")
+            "pcm" -> if (active.value && ready) feed(m.optDouble("t", 0.0), m.optString("data"))
+        }
+    }
+
+    private fun feed(tEnd: Double, b64: String) {
+        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+        val sb = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val n = sb.remaining()
+        val chunk = FloatArray(n) { sb.get(it) / 32768f }
+        if (baseTime < 0) baseTime = tEnd - n / 16000.0
+        for (x in chunk) pending.add(x)
+        val v = vad ?: return
+        val all = pending.toArray()
+        var i = 0
+        while (i + 512 <= all.size) {
+            v.acceptWaveform(all.copyOfRange(i, i + 512))
+            i += 512
+        }
+        pending = FloatList().also { p -> for (k in i until all.size) p.add(all[k]) }
+        fed += i
+        while (!v.empty()) {
+            val seg = v.front(); v.pop()
+            val start = baseTime + seg.start / 16000.0
+            queue.trySend(Triple(start, start + seg.samples.size / 16000.0, seg.samples))
+        }
+    }
+
+    private suspend fun worker() {
+        for ((start, end, samples) in queue) {
+            if (!active.value) continue
+            runCatching {
+                var (text, l) = Asr.transcribe(context, prefs.model, samples, pivot)
+                if (text.isBlank()) return@runCatching
+                if (lang == null) {
+                    lang = l.ifBlank { "en" }
+                    if (!LangUtil.same(lang, target.code)) {
+                        doTranslate = translate.prepare(lang!!, target) { status.value = it }
+                        if (!doTranslate) {
+                            pivot = true
+                            doTranslate = target != DubLanguage.EN && translate.prepare("en", target) { status.value = it }
+                            text = Asr.transcribe(context, prefs.model, samples, true).first
+                        }
+                    }
+                    status.value = "लाइव डब चल रहा है (${LangUtil.displayName(lang!!)} → ${target.hindiName})"
+                }
+                var out = if (doTranslate) translate.translate(listOf(text)).first() else text
+                if (target == DubLanguage.HI && prefs.hinglish) out = Hinglish.convert(out, if (pivot || LangUtil.same(lang, "en")) text else null)
+                engine.append(listOf(DubLine(nextId++, start, end, text, out,
+                    if (prefs.voiceMode == VoiceMode.PER_CHAR) AudioDecode.medianPitch(samples, 0, samples.size) else null)))
+            }
+        }
+    }
+
+    override fun close() {
+        stop()
+        queue.close()
+        vad?.release()
+        translate.close()
+        super.close()
     }
 }

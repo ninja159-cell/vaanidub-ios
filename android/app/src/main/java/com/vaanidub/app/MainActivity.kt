@@ -277,20 +277,31 @@ fun YouTubeScreen(prefs: Prefs, id: String, back: () -> Unit) {
 fun WebScreen(prefs: Prefs, url: String, go: (Route) -> Unit, back: () -> Unit) {
     val context = LocalContext.current
     val finder = remember { WebFinder(context, url) }
+    val live = remember { LiveDubSession(context, prefs, finder) }
+    DisposableEffect(Unit) { onDispose { live.close() } }
     val videos by finder.videos.collectAsState()
     val streams by finder.onlyStreams.collectAsState()
     val yt by finder.youtubeId.collectAsState()
+    val active by live.active.collectAsState()
+    val status by live.status.collectAsState()
+    val warning by live.warning.collectAsState()
     LaunchedEffect(yt) { yt?.let { go(Route.YouTube(it)) } }
     Column(Modifier.fillMaxSize()) {
         TopBar(Uri.parse(url).host ?: "वेब", back)
         AndroidView(factory = { finder.makeWebView() }, modifier = Modifier.weight(1f).fillMaxWidth())
-        Column(Modifier.fillMaxWidth().background(Deep).padding(14.dp)) {
-            when {
-                videos.isNotEmpty() -> Button(onClick = { go(Route.Download(videos.first())) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("यह वीडियो ${prefs.target.hindiName} में डब करें")
+        if (active) DubStrip(live.engine, status, warning)
+        Column(Modifier.fillMaxWidth().background(Deep).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (active) {
+                OutlinedButton(onClick = { live.stop() }, modifier = Modifier.fillMaxWidth()) { Text("लाइव डब बंद करें") }
+            } else {
+                Button(onClick = { live.start() }, modifier = Modifier.fillMaxWidth()) { Text("लाइव ${prefs.target.hindiName} डब शुरू करें") }
+                if (videos.isNotEmpty()) OutlinedButton(onClick = { go(Route.Download(videos.first())) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("पूरा वीडियो डाउनलोड करके डब करें")
                 }
-                streams -> Text("यह साइट वीडियो की सीधी फाइल नहीं देती। वीडियो डाउनलोड करके Share → VaaniDub करें।", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
-                else -> Text("वीडियो चलाइए — सीधी फाइल मिलते ही यहाँ “डब करें” बटन आएगा।", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                Text(if (streams || videos.isEmpty()) "वीडियो चलाइए और “लाइव डब” दबाइए — बोलने के एक-दो सेकंड बाद ${prefs.target.hindiName} आवाज़ आएगी।"
+                     else "इस पेज का वीडियो डाउनलोड करके भी पूरा डब हो सकता है।",
+                    color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                warning?.let { Text("⚠ $it", color = Gold, fontSize = 13.sp) }
             }
         }
     }

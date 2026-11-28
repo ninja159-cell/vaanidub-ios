@@ -270,6 +270,13 @@ object Asr {
         require(File(wdir, "encoder.onnx").exists() && File(wdir, "tokens.txt").exists()) { "मॉडल फाइल अधूरी है" }
     }
 
+    /** A VAD for streaming (live) audio. */
+    fun newVad(): Vad = Vad(config = VadModelConfig(
+        sileroVadModelConfig = SileroVadModelConfig(
+            model = vadPath, threshold = 0.5f, minSilenceDuration = 0.3f, minSpeechDuration = 0.25f,
+            windowSize = 512, maxSpeechDuration = 8f),
+        sampleRate = 16000, numThreads = 1))
+
     /** Speech segments of the whole file (times in seconds). */
     suspend fun segments(samples: FloatArray): List<Pair<Int, Int>> = withContext(Dispatchers.Default) {
         val vad = Vad(config = VadModelConfig(

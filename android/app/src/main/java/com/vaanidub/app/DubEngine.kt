@@ -97,6 +97,8 @@ class DubEngine(private val context: Context) {
     var originalLevel = 0.25f
     var autoSlow = true
     var voiceId = ""
+    /** Live mode: lines arrive a little after they were said; speak them as soon as they come. */
+    var live = false
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val pcm = PcmPlayer()
@@ -155,8 +157,9 @@ class DubEngine(private val context: Context) {
                 return
             }
             if (pausedByVideo) { pcm.resume(); pausedByVideo = false }
-            if (lastTime >= 0 && (t < lastTime - 0.6 || t > lastTime + 2.5)) { stop(); resync(t) }
-            while (next < l.size && l[next].end < t - 0.4 && !busy) next++
+            if (!live && lastTime >= 0 && (t < lastTime - 0.6 || t > lastTime + 2.5)) { stop(); resync(t) }
+            val late = if (live) 8.0 else 0.4
+            while (next < l.size && l[next].end < t - late && !busy) next++
             if (next < l.size && l[next].start <= t + 0.1) {
                 if (!busy) { speak(l[next], t); next++ }
                 else if (autoSlow && t - l[next].start > 0.6 && !_slowed.value) { playback?.setRate(0.9f); _slowed.value = true }
@@ -199,7 +202,7 @@ class DubEngine(private val context: Context) {
     private fun speak(line: DubLine, t: Double) {
         val following = _lines.value.firstOrNull { it.start > line.start + 0.05 }
         val until = following?.start ?: (line.end + 0.8)
-        val available = maxOf(0.8, until - maxOf(t, line.start))
+        val available = if (live) maxOf(0.8, line.end - line.start + 0.3) else maxOf(0.8, until - maxOf(t, line.start))
         val estimate = line.text.length / language.charsPerSecond
         val factor = (estimate / available).coerceIn(1.0, 1.45).toFloat()
         _current.value = line
