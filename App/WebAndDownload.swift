@@ -10,16 +10,21 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     @Published var count = 0
     @Published var title = ""
     @Published var youtubeID: String?
+    /// Live-dub messages (tick / cue / capmode / pcm / panel) are handed to the live session.
+    var onLive: (([String: Any]) -> Void)?
     weak var webView: WKWebView?
     let start: URL
 
     init(start: URL) { self.start = start }
+
+    func js(_ code: String) { webView?.evaluateJavaScript(code) }
 
     func makeWebView() -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         let ucc = WKUserContentController()
         ucc.addUserScript(WKUserScript(source: ScriptLoader.js("web-find"), injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+        ucc.addUserScript(WKUserScript(source: ScriptLoader.js("web-capture"), injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         ucc.add(WeakScriptHandler(self), name: "vdweb")
         cfg.userContentController = ucc
         let wv = WKWebView(frame: .zero, configuration: cfg)
@@ -31,7 +36,8 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let m = message.body as? [String: Any], (m["type"] as? String) == "videos" else { return }
+        guard let m = message.body as? [String: Any] else { return }
+        guard (m["type"] as? String) == "videos" else { onLive?(m); return }
         let urls = (m["urls"] as? [String] ?? []).compactMap(URL.init(string:))
         videos = urls
         onlyStreams = urls.isEmpty && ((m["blob"] as? Bool) ?? false)
@@ -53,35 +59,152 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     }
 }
 
+/// Live dub for a video on any website: dubs straight from the page's own subtitles the instant they
+/// appear (no download, no listening). Reuses the dub engine and Apple translation.
+@MainActor
+final class WebLiveDubSession: ObservableObject, DubPlayback {
+    @Published var active = false
+    @Published var status = ""
+    @Published var warning: String?
+    @Published var captions = false
+
+    let engine = DubEngine()
+    let translator = TranslatorBridge()
+    private let finder: WebFinder
+    private var target: DubLanguage = .hi
+    private var hinglish = true
+    private var muteWhileSpeaking = true
+    private var nextID = 0
+    private var capLang = ""
+    private var prepared = false
+    private var canTranslate = false
+    private var lastSrc = ""
+
+    init(finder: WebFinder) {
+        self.finder = finder
+        engine.playback = self
+        finder.onLive = { [weak self] m in self?.handle(m) }
+    }
+
+    func configure(state: AppState) {
+        target = state.target
+        hinglish = state.hinglish
+        muteWhileSpeaking = state.ytMuteWhileSpeaking
+        engine.language = target
+        engine.voiceMode = state.voiceMode
+        engine.originalLevel = Float(state.origVolume)
+        engine.autoSlow = state.autoSlow
+        engine.preferredVoiceID = state.voiceIDs[target.rawValue]
+    }
+
+    func start() {
+        guard !active else { return }
+        active = true
+        status = "वीडियो चलाइए…"
+        finder.js("window.__vdCap && __vdCap.start()")
+        syncPanel()
+    }
+
+    func stop() {
+        active = false
+        prepared = false; capLang = ""; captions = false
+        finder.js("window.__vdCap && (__vdCap.stop(), __vdCap.setGain(1))")
+        engine.stop()
+        status = ""
+        syncPanel()
+    }
+
+    func toggle() { active ? stop() : start() }
+
+    private func syncPanel() { finder.js("window.__vdPanelSet && __vdPanelSet({on:\(active)})") }
+
+    // MARK: DubPlayback
+    func setOriginalLevel(_ level: Float) { if muteWhileSpeaking { finder.js("window.__vdCap && __vdCap.setGain(\(level))") } }
+    func setRate(_ rate: Float) { finder.js("window.__vdCap && __vdCap.setRate(\(rate))") }
+
+    private func handle(_ m: [String: Any]) {
+        switch m["type"] as? String {
+        case "tick":
+            let t = (m["t"] as? NSNumber)?.doubleValue ?? 0
+            let src = m["src"] as? String ?? ""
+            if (!lastSrc.isEmpty && src != lastSrc) { engine.setLines([]); prepared = false }
+            lastSrc = src
+            if active { engine.tick(time: t, playing: (m["playing"] as? Bool) ?? false) }
+        case "capmode":
+            capLang = m["lang"] as? String ?? ""
+            captions = true
+            if active { status = "सबटाइटल से डब हो रहा है…" }
+        case "cue":
+            if active { Task { await speakCue(m) } }
+        case "capfail":
+            warning = "इस वीडियो की आवाज़ नहीं पकड़ पाया।"
+        case "panel":
+            switch m["action"] as? String {
+            case "toggle": toggle()
+            case "pick": finder.pickVideo()
+            default: break
+            }
+        default:
+            break
+        }
+    }
+
+    private func speakCue(_ m: [String: Any]) async {
+        guard let text = (m["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        let start = (m["start"] as? NSNumber)?.doubleValue ?? 0
+        let end = (m["end"] as? NSNumber)?.doubleValue ?? (start + 3)
+        let src = (m["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (capLang.isEmpty ? "en" : capLang)
+        if !prepared {
+            prepared = true
+            canTranslate = !LangUtil.same(src, target.rawValue)
+                && (await translator.prepare(source: LangUtil.appleLanguage(fromWhisper: src), target: target.localeLanguage))
+            status = "सबटाइटल से \(target.hindiName) डब चल रहा है"
+        }
+        var out = text
+        if canTranslate { out = (try? await translator.translate([text]))?.first ?? text }
+        if target == .hi && hinglish { out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? text : nil) }
+        engine.append([DubLine(id: nextID, start: start, end: end, source: text, text: out, pitch: nil)])
+        nextID += 1
+    }
+}
+
 struct WebBrowserView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var finder: WebFinder
+    @StateObject private var live: WebLiveDubSession
 
-    init(url: URL) { _finder = StateObject(wrappedValue: WebFinder(start: url)) }
+    init(url: URL) {
+        let f = WebFinder(start: url)
+        _finder = StateObject(wrappedValue: f)
+        _live = StateObject(wrappedValue: WebLiveDubSession(finder: f))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             WebViewHost { finder.makeWebView() }
+            if live.active { DubStrip(engine: live.engine, status: live.status, warning: live.warning) }
             VStack(alignment: .leading, spacing: 8) {
-                if let first = finder.videos.first {
-                    Button {
-                        state.path.append(.download(first))
-                    } label: {
-                        Label(finder.picked ? "चुनी हुई वीडियो डब करें" : "यह वीडियो \(state.target.hindiName) में डब करें", systemImage: "waveform.badge.plus")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent).tint(Theme.accent)
-                    Text(finder.picked ? "आपकी चुनी हुई वीडियो ली जाएगी।" : "जो वीडियो स्क्रीन पर चल रही है वही ली जाएगी।")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if finder.onlyStreams {
-                    Text(finder.picked ? "यह वीडियो सीधी फाइल नहीं देती — डाउनलोड करके “फाइल से चलाएँ” से खोलें।"
-                                       : "यह साइट वीडियो की सीधी फाइल नहीं देती। वीडियो डाउनलोड करें (या Telegram में भेजें), फिर Share → VaaniDub या “फाइल से चलाएँ”।")
-                        .font(.footnote).foregroundStyle(.white.opacity(0.85))
+                // Live dub: reads the video's subtitles and speaks them as they appear — no download.
+                if live.active {
+                    Button { live.stop() } label: {
+                        Label("लाइव डब बंद करें", systemImage: "stop.circle").frame(maxWidth: .infinity)
+                    }.buttonStyle(.bordered).tint(Theme.gold)
                 } else {
-                    Text("वीडियो चलाइए — सीधी फाइल मिलते ही यहाँ “डब करें” बटन आएगा।")
-                        .font(.footnote).foregroundStyle(.white.opacity(0.7))
+                    Button { live.start() } label: {
+                        Label("लाइव \(state.target.hindiName) डब (सबटाइटल से)", systemImage: "captions.bubble").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).tint(Theme.accent)
                 }
-                // Let the person point at the exact video (useful when ads or several videos confuse the app).
+                // Full download, when the site exposes a direct file.
+                if let first = finder.videos.first {
+                    Button { state.path.append(.download(first)) } label: {
+                        Label(finder.picked ? "चुनी हुई वीडियो डाउनलोड करके डब करें" : "पूरा वीडियो डाउनलोड करके डब करें", systemImage: "arrow.down.circle")
+                            .frame(maxWidth: .infinity)
+                    }.buttonStyle(.bordered)
+                }
+                Text(live.active ? (live.captions ? "वीडियो की सबटाइटल से डब हो रहा है।" : "अगर इस वीडियो में सबटाइटल नहीं हैं, तो डाउनलोड करके डब करें।")
+                     : "वीडियो चलाइए और “लाइव डब” दबाइए — सबटाइटल से तुरंत \(state.target.hindiName) आवाज़ आएगी।")
+                    .font(.footnote).foregroundStyle(.white.opacity(0.7))
+                // Point at the exact video when ads or several videos confuse the app.
                 if finder.count > 1 || finder.onlyStreams {
                     HStack(spacing: 10) {
                         Button { finder.pickVideo() } label: {
@@ -89,8 +212,7 @@ struct WebBrowserView: View {
                         }
                         .buttonStyle(.bordered).tint(Theme.gold)
                         if finder.picked {
-                            Button("अपने-आप चुनें") { finder.clearPick() }
-                                .buttonStyle(.bordered)
+                            Button("अपने-आप चुनें") { finder.clearPick() }.buttonStyle(.bordered)
                         }
                     }
                     .font(.footnote)
@@ -100,9 +222,11 @@ struct WebBrowserView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.deep)
         }
+        .translationHost(live.translator)
         .navigationTitle(finder.title.isEmpty ? (finder.start.host ?? "वेब") : finder.title)
         .navigationBarTitleDisplayMode(.inline)
         .keepScreenAwake()
+        .onAppear { live.configure(state: state) }
         .onChange(of: finder.youtubeID) { _, id in
             if let id { state.path.append(.youtube(id)); finder.youtubeID = nil }
         }

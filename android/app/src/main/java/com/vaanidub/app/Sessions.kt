@@ -23,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -364,23 +365,27 @@ class LiveDubSession(context: Context, prefs: Prefs, private val finder: WebFind
     fun start() {
         if (active.value) return
         active.value = true
-        status.value = "आवाज़ पहचानने वाला मॉडल तैयार हो रहा है…"
+        status.value = "वीडियो चलाइए…"
+        // Begin capturing now: if the video has subtitles we dub from them instantly. The speech
+        // model loads in the background only for videos that have no captions.
+        finder.js("window.__vdCap && __vdCap.start()")
+        syncPanel()
         scope.launch {
             runCatching {
-                Asr.ensure(context, prefs.model) { status.value = it }
+                Asr.ensure(context, prefs.model) { if (!capPrepared) status.value = it }
                 vad = Asr.newVad()
                 ready = true
-                status.value = "सुन रहा हूँ… वीडियो चलाइए"
-                finder.js("window.__vdCap && __vdCap.start()")
-            }.onFailure { warning.value = it.message; active.value = false; status.value = "" }
+            }.onFailure { if (!capPrepared) warning.value = it.message }
         }
     }
 
     fun stop() {
         active.value = false
+        capPrepared = false; capLang = null
         finder.js("window.__vdCap && __vdCap.stop(); window.__vdCap && __vdCap.setGain(1)")
         engine.stop()
         status.value = ""
+        syncPanel()
     }
 
     override fun setOriginalLevel(level: Float) { finder.js("window.__vdCap && __vdCap.setGain($level)") }
@@ -390,6 +395,11 @@ class LiveDubSession(context: Context, prefs: Prefs, private val finder: WebFind
         vad?.reset(); pending = FloatList(); baseTime = -1.0; fed = 0
         engine.setLines(emptyList())
     }
+
+    private var capLang: String? = null
+    private var capPrepared = false
+    private var capTranslate = false
+    private val capMutex = kotlinx.coroutines.sync.Mutex()
 
     private fun onMessage(m: JSONObject) {
         when (m.optString("type")) {
@@ -401,10 +411,32 @@ class LiveDubSession(context: Context, prefs: Prefs, private val finder: WebFind
                 lastSrc = src; lastT = t
                 if (active.value) engine.tick(t, m.optBoolean("playing"))
             }
+            // the video has its own subtitles — dub straight from them, no listening needed
+            "capmode" -> { capLang = m.optString("lang").ifBlank { null }; if (active.value) status.value = "सबटाइटल से डब हो रहा है…" }
+            "cue" -> if (active.value) scope.launch { speakCue(m.optDouble("start"), m.optDouble("end"), m.optString("text"), m.optString("lang")) }
             "capfail" -> warning.value = "इस साइट की आवाज़ नहीं पकड़ पाया: " + m.optString("message")
             "pcm" -> if (active.value && ready) feed(m.optDouble("t", 0.0), m.optString("data"))
+            "panel" -> when (m.optString("action")) {
+                "toggle" -> { if (active.value) stop() else start() }
+                "pick" -> finder.pickVideo()
+            }
         }
     }
+
+    private suspend fun speakCue(start: Double, end: Double, text: String, lang0: String) = capMutex.withLock {
+        if (text.isBlank()) return@withLock
+        val src = lang0.ifBlank { capLang ?: "en" }
+        if (!capPrepared) {
+            capPrepared = true
+            capTranslate = !LangUtil.same(src, target.code) && translate.prepare(src, target) { status.value = it }
+            status.value = "सबटाइटल से ${target.hindiName} डब चल रहा है"
+        }
+        var out = if (capTranslate) translate.translate(listOf(text)).firstOrNull() ?: text else text
+        if (target == DubLanguage.HI && prefs.hinglish) out = Hinglish.convert(out, if (LangUtil.same(src, "en")) text else null)
+        engine.append(listOf(DubLine(nextId++, start, end, text, out)))
+    }
+
+    private fun syncPanel() { finder.js("window.__vdPanelSet && __vdPanelSet({on:${active.value}})") }
 
     private fun feed(tEnd: Double, b64: String) {
         val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
