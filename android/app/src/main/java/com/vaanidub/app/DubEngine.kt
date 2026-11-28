@@ -110,6 +110,16 @@ class DubEngine(private val context: Context) {
     private var pausedByVideo = false
     private var restore: Runnable? = null
 
+    // Auto-slow tuning (same as iOS): a gentler slowdown with a minimum dwell + catch-up margin and
+    // no redundant rate changes, so the picture doesn't judder each time speed switches.
+    private var slowedSince = 0.0
+    private var lastRate = 1f
+    private fun setRate(r: Float) {
+        if (kotlin.math.abs(r - lastRate) < 0.001f) return
+        lastRate = r
+        playback?.setRate(r)
+    }
+
     fun setLines(new: List<DubLine>) {
         _lines.value = new.sortedBy { it.start }
         resync(maxOf(lastTime, 0.0))
@@ -124,7 +134,7 @@ class DubEngine(private val context: Context) {
     fun stop() {
         silence()
         _current.value = null
-        if (_slowed.value) { playback?.setRate(1f); _slowed.value = false }
+        if (_slowed.value) { setRate(1f); _slowed.value = false }
         playback?.setOriginalLevel(1f)
     }
 
@@ -162,10 +172,15 @@ class DubEngine(private val context: Context) {
             while (next < l.size && l[next].end < t - late && !busy) next++
             if (next < l.size && l[next].start <= t + 0.1) {
                 if (!busy) { speak(l[next], t); next++ }
-                else if (autoSlow && t - l[next].start > 0.6 && !_slowed.value) { playback?.setRate(0.9f); _slowed.value = true }
+                else if (autoSlow && t - l[next].start > 0.7 && !_slowed.value) {
+                    setRate(0.93f); _slowed.value = true; slowedSince = t
+                }
             }
-            if (_slowed.value && (!busy || next >= l.size || l[next].start > t + 0.3)) {
-                playback?.setRate(1f); _slowed.value = false
+            // Return to normal speed only once comfortably caught up AND after a short hold, so the
+            // rate doesn't flicker between slow and normal (which is what looked like stutter).
+            if (_slowed.value) {
+                val caughtUp = !busy || next >= l.size || l[next].start > t + 0.5
+                if (caughtUp && t - slowedSince > 0.5) { setRate(1f); _slowed.value = false }
             }
         } finally { lastTime = t }
     }

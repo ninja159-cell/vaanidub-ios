@@ -121,6 +121,11 @@ class VoicePack(val name: String, val dir: File, val dataDir: File, val model: F
                         model = model.absolutePath,
                         tokens = File(dir, "tokens.txt").absolutePath,
                         dataDir = dataDir.absolutePath,
+                        // Warmer, more conversational delivery (same as iOS): a touch more rhythm
+                        // variation and a slightly quicker pace so it sounds like talking, not a story.
+                        noiseScale = 0.70f,
+                        noiseScaleW = 0.9f,
+                        lengthScale = 0.94f,
                     ),
                     numThreads = 2,
                 ),

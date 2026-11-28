@@ -28,6 +28,8 @@
                 <data android:mimeType="video/*" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="text/plain" />
+                <!-- Telegram often hands a downloaded video over as a generic file -->
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
             <!-- "Open with VaaniDub" -->
             <intent-filter>
@@ -37,6 +39,7 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:mimeType="video/*" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
     </application>

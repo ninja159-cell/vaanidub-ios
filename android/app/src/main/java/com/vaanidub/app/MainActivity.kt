@@ -140,6 +140,17 @@ private fun TopBar(title: String, onBack: () -> Unit, actions: @Composable RowSc
     }
 }
 
+/** While on screen, stops the phone from dimming or locking during playback. */
+@Composable
+private fun KeepScreenOn() {
+    val context = LocalContext.current
+    DisposableEffect(Unit) {
+        val window = (context as? android.app.Activity)?.window
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+}
+
 @Composable
 fun HomeScreen(prefs: Prefs, go: (Route) -> Unit, openFile: (Uri) -> Unit) {
     val context = LocalContext.current
@@ -227,6 +238,7 @@ private fun DubStrip(engine: DubEngine, status: String, warning: String?, note: 
 fun LocalScreen(prefs: Prefs, path: String, back: () -> Unit) {
     val context = LocalContext.current
     val session = remember { LocalDubSession(context, prefs, path) }
+    KeepScreenOn()
     DisposableEffect(Unit) { session.start(); onDispose { session.close() } }
     val status by session.status.collectAsState()
     val warning by session.warning.collectAsState()
@@ -261,6 +273,7 @@ fun LocalScreen(prefs: Prefs, path: String, back: () -> Unit) {
 fun YouTubeScreen(prefs: Prefs, id: String, back: () -> Unit) {
     val context = LocalContext.current
     val session = remember { YouTubeDubSession(context, prefs, id) }
+    KeepScreenOn()
     DisposableEffect(Unit) { onDispose { session.close() } }
     val status by session.status.collectAsState()
     val warning by session.warning.collectAsState()
@@ -278,6 +291,7 @@ fun WebScreen(prefs: Prefs, url: String, go: (Route) -> Unit, back: () -> Unit) 
     val context = LocalContext.current
     val finder = remember { WebFinder(context, url) }
     val live = remember { LiveDubSession(context, prefs, finder) }
+    KeepScreenOn()
     DisposableEffect(Unit) { onDispose { live.close() } }
     val videos by finder.videos.collectAsState()
     val streams by finder.onlyStreams.collectAsState()
