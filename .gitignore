@@ -1,0 +1,6 @@
+android/app/src/main/assets/js/
+android/app/libs/*.aar
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

@@ -32,3 +32,13 @@ Pushing to `main` builds `.github/workflows/ios.yml` on a macOS runner and produ
 
 ## VaaniDub's own Hindi voices (private)
 The 5 Vaani voices (narrator man, deep man, young man, woman, girl) come from VaaniDub's own Piper model. That model is for personal use only, so it is **not** in this repo or in the public IPA. It is added on the owner's computer before installing (`scripts/inject_voices.py`), into a `voices/` folder inside the app (packs: rohan, pratham — real recorded Hindi men, CC BY-NC-SA / IndicTTS licence — and vaani). Without it, the app uses the iPhone voices.
+
+## Android app (`android/`)
+Kotlin + Jetpack Compose, built by `.github/workflows/android.yml` into `VaaniDub.apk` (release `android-<n>`). It does the same job as the iPhone app:
+- YouTube and other links in a WebView; the JS in `App/Resources/js` is shared with the iPhone app.
+- Share from Telegram, WhatsApp or the gallery → VaaniDub.
+- Silero VAD + Whisper (sherpa-onnx) on the phone for videos without captions.
+- Google ML Kit translation on the phone.
+- Voices: the Android voices (Google TTS, male and female), plus voice packs imported as a zip in Settings (sherpa-onnx VITS).
+
+The APK is signed with a development key kept in `android/keystore/`, so new builds install over old ones. For the Play Store, create a private upload key and use Play App Signing.

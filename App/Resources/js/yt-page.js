@@ -202,6 +202,8 @@
     start: function (target) { start(target); return true; },
     stop: function () { token++; release(false); var v = video(); if (v) { v.muted = false; v.playbackRate = 1; } return true; },
     setMuted: function (m) { var v = video(); if (v) v.muted = !!m; return true; },
+    // Android WebView honours volume (iOS ignores it, so iOS uses setMuted)
+    setVolume: function (x) { var v = video(); if (v) { v.muted = false; v.volume = Math.max(0, Math.min(1, x)); } return true; },
     setRate: function (r) { var v = video(); if (v) v.playbackRate = r; return true; },
   };
   post({ type: 'ready' });
