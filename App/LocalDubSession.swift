@@ -145,7 +145,8 @@ final class LocalDubSession: ObservableObject, DubPlayback {
             let samples = try await AudioExtractor.extract16kMono(url: url)
             let sr = Double(AudioExtractor.sampleRate)
             duration = Double(samples.count) / sr
-            if !modelReady && !(await Transcriber.shared.isLoaded(model)) {
+            let readyNow = await Transcriber.shared.isLoaded(model)
+            if !modelReady && !readyNow {
                 status = "आवाज़ पहचानने वाला मॉडल तैयार हो रहा है… (पहली बार 1–2 मिनट)"
             }
             try await loader.value
