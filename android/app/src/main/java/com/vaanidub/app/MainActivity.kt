@@ -237,9 +237,11 @@ private fun DubStrip(engine: DubEngine, status: String, warning: String?, note: 
 @Composable
 fun LocalScreen(prefs: Prefs, path: String, back: () -> Unit) {
     val context = LocalContext.current
-    val session = remember { LocalDubSession(context, prefs, path) }
+    var dubLang by remember { mutableStateOf(prefs.target) }
+    val session = remember(dubLang) { LocalDubSession(context, prefs, path) }
     KeepScreenOn()
-    DisposableEffect(Unit) { session.start(); onDispose { session.close() } }
+    DisposableEffect(session) { session.start(); onDispose { session.close() } }
+    val caps by session.usingCaptions.collectAsState()
     val status by session.status.collectAsState()
     val warning by session.warning.collectAsState()
     val done by session.finished.collectAsState()
@@ -256,8 +258,19 @@ fun LocalScreen(prefs: Prefs, path: String, back: () -> Unit) {
         if (!done && dur > 0) LinearProgressIndicator(progress = { (until / dur).toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), color = Accent)
         DubStrip(session.engine, status, warning)
-        Text(listOfNotNull(lang?.let { "वीडियो की भाषा: ${LangUtil.displayName(it)}" }, "डब: ${prefs.target.hindiName}").joinToString(" · "),
+        Text(listOfNotNull(lang?.let { "वीडियो की भाषा: ${LangUtil.displayName(it)}" }, if (caps) "सबटाइटल से (तेज़)" else null).joinToString(" · "),
             color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp))
+        // Dub language, changeable right here.
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("डब भाषा:", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+            DubLanguage.entries.forEach { l ->
+                val sel = dubLang == l
+                Text(l.hindiName,
+                    color = if (sel) Accent else Color.White.copy(alpha = 0.75f),
+                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal, fontSize = 13.sp,
+                    modifier = Modifier.clickable { if (l != dubLang) { prefs.changeTarget(l); dubLang = l } })
+            }
+        }
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
             items(lines, key = { it.id }) { l ->
                 Column(Modifier.padding(vertical = 4.dp)) {

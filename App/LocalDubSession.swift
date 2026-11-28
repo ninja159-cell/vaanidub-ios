@@ -2,6 +2,18 @@ import AVFoundation
 import Foundation
 import SwiftUI
 
+/// Receives the video's own subtitle cues as they display, so we can dub straight from them.
+final class LegibleReader: NSObject, AVPlayerItemLegibleOutputPushDelegate {
+    private let onCue: (Double, String) -> Void
+    init(onCue: @escaping (Double, String) -> Void) { self.onCue = onCue; super.init() }
+    func legibleOutput(_ output: AVPlayerItemLegibleOutput,
+                       didOutputAttributedStrings strings: [NSAttributedString],
+                       nativeSampleBuffers: [Any], forItemTime itemTime: CMTime) {
+        let text = strings.map { $0.string }.joined(separator: " ")
+        onCue(itemTime.seconds, text)
+    }
+}
+
 /// Dubs a video file: decode audio -> Whisper (on device) -> Apple Translation (on device)
 /// -> Hinglish touch-up -> spoken by iOS voices in time with the video.
 /// Works chunk by chunk, so playback starts after the first ~30 seconds are ready.
@@ -28,6 +40,17 @@ final class LocalDubSession: ObservableObject, DubPlayback {
     private var fadeTimer: Timer?
     private var target: DubLanguage = .hi
 
+    // Caption-based dub: if the video carries its own subtitles, dub straight from them (no listening,
+    // far faster than Whisper).
+    @Published var usingCaptions = false
+    private var legibleOutput: AVPlayerItemLegibleOutput?
+    private var legibleReader: LegibleReader?
+    private var capPrepared = false
+    private var capTranslate = false
+    private var capHinglish = true
+    private var lastCueText = ""
+    private var nextCapID = 0
+
     init(url: URL) {
         self.url = url
         self.player = AVPlayer(url: url)
@@ -48,6 +71,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
 
+        if let timeObserver { player.removeTimeObserver(timeObserver); self.timeObserver = nil }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in
             MainActor.assumeIsolated { self?.onTick(time.seconds) }
         }
@@ -68,6 +92,18 @@ final class LocalDubSession: ObservableObject, DubPlayback {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         fadeTimer?.invalidate()
+    }
+
+    /// Re-dub in a different language (from the in-player language menu).
+    func restart(state: AppState) {
+        work?.cancel(); work = nil
+        engine.stop(); engine.setLines([])
+        if let out = legibleOutput { player.currentItem?.remove(out) }
+        legibleOutput = nil; legibleReader = nil
+        usingCaptions = false; capPrepared = false; capTranslate = false; lastCueText = ""; nextCapID = 0
+        finished = false; waiting = true; processedUntil = 0; status = ""; error = nil; warning = nil; sourceLanguage = nil
+        player.seek(to: .zero)
+        start(state: state)
     }
 
     // MARK: playback helpers
@@ -131,6 +167,10 @@ final class LocalDubSession: ObservableObject, DubPlayback {
                 status = ""
                 return
             }
+
+            // If the video has its own subtitles, dub from them — instant, no listening needed.
+            capHinglish = hinglish
+            if await trySubtitleDub() { return }
 
             // load the speech model while the audio is being decoded
             let modelReady = await Transcriber.shared.isLoaded(model)
@@ -200,6 +240,48 @@ final class LocalDubSession: ObservableObject, DubPlayback {
             status = ""
             finished = true
         }
+    }
+
+    // MARK: caption-based dub
+
+    /// If the file has an embedded subtitle/caption track, drive the dub from it and return true.
+    private func trySubtitleDub() async -> Bool {
+        let asset = (player.currentItem?.asset as? AVURLAsset) ?? AVURLAsset(url: url)
+        guard let group = try? await asset.loadMediaSelectionGroup(for: .legible), !group.options.isEmpty else { return false }
+        let option = group.options.first { $0.mediaType == .subtitle } ?? group.options.first { $0.mediaType == .closedCaption } ?? group.options[0]
+        player.currentItem?.select(option, in: group)
+        let out = AVPlayerItemLegibleOutput()
+        let reader = LegibleReader { [weak self] t, text in
+            Task { @MainActor in await self?.handleCue(t, text) }
+        }
+        out.setDelegate(reader, queue: .main)
+        player.currentItem?.add(out)
+        legibleOutput = out; legibleReader = reader
+        usingCaptions = true
+        duration = (try? await asset.load(.duration).seconds) ?? 0
+        sourceLanguage = option.extendedLanguageTag ?? option.locale?.language.languageCode?.identifier
+        processedUntil = (duration.isFinite ? duration : 0) + 1   // never gate playback on "processing"
+        finished = true
+        status = "सबटाइटल से डब हो रहा है…"
+        return true
+    }
+
+    private func handleCue(_ t: Double, _ raw: String) async {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text != lastCueText else { return }
+        lastCueText = text
+        let src = sourceLanguage ?? "en"
+        if !capPrepared {
+            capPrepared = true
+            if LangUtil.same(src, target.rawValue) { capTranslate = false }
+            else { capTranslate = await translator.prepare(source: LangUtil.appleLanguage(fromWhisper: src), target: target.localeLanguage) }
+            status = "सबटाइटल से \(target.hindiName) डब चल रहा है"
+        }
+        var out = text
+        if capTranslate { out = (try? await translator.translate([text]))?.first ?? text }
+        if target == .hi && capHinglish { out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? text : nil) }
+        engine.append([DubLine(id: nextCapID, start: t, end: t + 3.0, source: text, text: out, pitch: nil)])
+        nextCapID += 1
     }
 
     /// Returns (needs Apple translation, use Whisper→English first).

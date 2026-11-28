@@ -69,6 +69,55 @@ class LocalDubSession(context: Context, prefs: Prefs, val path: String) : DubSes
     private var rate = 1f
     private val translate = Translate()
     private var work: Job? = null
+    // Caption-based dub (the video's own subtitles).
+    val usingCaptions = MutableStateFlow(false)
+    private var capPrepared = false
+    private var capTranslate = false
+    private var capLang: String? = null
+    private var lastCue = ""
+    private var capId = 0
+    private val capMutex = kotlinx.coroutines.sync.Mutex()
+    private var capListener: androidx.media3.common.Player.Listener? = null
+
+    private fun hasTextTrack(): Boolean =
+        player.currentTracks.groups.any { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT && it.isSupported }
+
+    private fun startCaptionDub(): Boolean {
+        if (!hasTextTrack()) return false
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+            .setSelectUndeterminedTextLanguage(true)
+            .build()
+        val grp = player.currentTracks.groups.firstOrNull { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
+        capLang = grp?.mediaTrackGroup?.getFormat(0)?.language
+        val l = object : androidx.media3.common.Player.Listener {
+            override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                val text = cueGroup.cues.joinToString(" ") { it.text?.toString() ?: "" }.trim()
+                if (text.isNotBlank()) scope.launch { speakCue(player.currentPosition / 1000.0, text) }
+            }
+        }
+        capListener = l
+        player.addListener(l)
+        usingCaptions.value = true
+        finished.value = true                 // cues drive it live; never gate playback
+        processedUntil.value = Double.MAX_VALUE
+        status.value = "सबटाइटल से डब हो रहा है…"
+        return true
+    }
+
+    private suspend fun speakCue(t: Double, text: String) = capMutex.withLock {
+        if (text == lastCue) return@withLock
+        lastCue = text
+        val src = capLang?.ifBlank { null } ?: "en"
+        if (!capPrepared) {
+            capPrepared = true
+            capTranslate = !LangUtil.same(src, target.code) && translate.prepare(src, target) { status.value = it }
+            status.value = "सबटाइटल से ${target.hindiName} डब चल रहा है"
+        }
+        var out = if (capTranslate) translate.translate(listOf(text)).firstOrNull() ?: text else text
+        if (target == DubLanguage.HI && prefs.hinglish) out = Hinglish.convert(out, if (LangUtil.same(src, "en")) text else null)
+        engine.append(listOf(DubLine(capId++, t, t + 3.0, text, out)))
+    }
 
     fun start() {
         scope.launch { clock() }
@@ -97,6 +146,10 @@ class LocalDubSession(context: Context, prefs: Prefs, val path: String) : DubSes
     override fun setRate(rate: Float) { this.rate = rate; player.playbackParameters = PlaybackParameters(rate) }
 
     private suspend fun pipeline() {
+        // Prefer the video's own subtitles — instant dub, no listening. Wait briefly for the track list.
+        repeat(15) { if (!hasTextTrack()) delay(150) }
+        if (startCaptionDub()) return
+
         val model = prefs.model
         status.value = if (Asr.isDownloaded(context, model)) "वीडियो की आवाज़ निकाल रहा हूँ…" else "मॉडल तैयार हो रहा है…"
         val modelJob = scope.launch { Asr.ensure(context, model) { status.value = it } }

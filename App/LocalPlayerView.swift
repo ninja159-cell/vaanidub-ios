@@ -27,7 +27,19 @@ struct LocalPlayerView: View {
                 if let lang = session.sourceLanguage {
                     LabeledContent("वीडियो की भाषा", value: LangUtil.displayName(lang))
                 }
-                LabeledContent("डब की भाषा", value: state.target.hindiName)
+                if session.usingCaptions {
+                    LabeledContent("तरीका", value: "वीडियो की सबटाइटल से (तेज़)")
+                }
+                // Dub language, changeable right here.
+                Picker("डब की भाषा", selection: Binding(
+                    get: { state.target },
+                    set: { newLang in
+                        guard newLang != state.target else { return }
+                        state.target = newLang
+                        session.restart(state: state)
+                    })) {
+                    ForEach(DubLanguage.allCases, id: \.self) { l in Text(l.hindiName).tag(l) }
+                }
                 Toggle("मूल लाइन भी दिखाएँ", isOn: $showSource)
                 Section("लाइनें") {
                     LinesList(engine: session.engine)
