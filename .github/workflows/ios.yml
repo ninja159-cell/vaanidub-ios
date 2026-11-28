@@ -59,6 +59,7 @@ jobs:
             echo "$k = $v"
           done
           ls build/Build/Products/Release-iphoneos/VaaniDub.app | head -40
+          if [ -d build/Build/Products/Release-iphoneos/VaaniDub.app/Resources ]; then echo "ERROR: top-level Resources dir breaks iOS bundles"; exit 1; fi
 
       - name: Package IPA
         run: |
