@@ -156,8 +156,11 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         let src = (m["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (capLang.isEmpty ? "en" : capLang)
         if !prepared {
             prepared = true
-            canTranslate = !LangUtil.same(src, target.rawValue)
-                && (await translator.prepare(source: LangUtil.appleLanguage(fromWhisper: src), target: target.localeLanguage))
+            if LangUtil.same(src, target.rawValue) {
+                canTranslate = false
+            } else {
+                canTranslate = await translator.prepare(source: LangUtil.appleLanguage(fromWhisper: src), target: target.localeLanguage)
+            }
             status = "सबटाइटल से \(target.hindiName) डब चल रहा है"
         }
         var out = text
