@@ -39,6 +39,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
     func start(state: AppState) {
         guard work == nil else { return }
         target = state.target
+        if state.target == .hi && VaaniVoice.isAvailable { VaaniVoice.shared.warmUp() }
         engine.language = state.target
         engine.voiceMode = state.voiceMode
         engine.originalLevel = Float(state.origVolume)

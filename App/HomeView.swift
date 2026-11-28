@@ -19,8 +19,8 @@ struct RootView: View {
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
         .task {
-            // get the voices and the speech model ready in the background, so dubbing starts fast
-            if VaaniVoice.isAvailable { VaaniVoice.shared.warmUp() }
+            // get the speech model ready in the background, so dubbing starts fast
+            // (the Vaani voices load when the first Hindi dub starts, not at launch)
             let m = state.model.rawValue
             if Transcriber.downloadedFolder(m) != nil {
                 Task.detached(priority: .utility) { try? await Transcriber.shared.load(model: m) }

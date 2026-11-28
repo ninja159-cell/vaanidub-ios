@@ -43,8 +43,7 @@ targets:
         LSRequiresIPhoneOS: true
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        UILaunchScreen:
-          UIColorName: ""
+        UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations:
@@ -80,8 +79,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vaanidub.app
         PRODUCT_NAME: VaaniDub
-        MARKETING_VERSION: 0.2.0
-        CURRENT_PROJECT_VERSION: 4
+        MARKETING_VERSION: 0.2.1
+        CURRENT_PROJECT_VERSION: 5
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -45,7 +45,14 @@ final class VaaniVoice: @unchecked Sendable {
         }
     }
 
-    static var isAvailable: Bool { folder != nil }
+    /// Available = the model is installed and it did not crash the app the last time it loaded.
+    static var isAvailable: Bool { folder != nil && !crashedBefore }
+
+    // If the app dies while the native engine is loading, the flag stays set and the next launch
+    // falls back to the iPhone voices instead of crashing again.
+    private static let loadingKey = "vaani.loading"
+    static var crashedBefore: Bool { UserDefaults.standard.bool(forKey: loadingKey) }
+    static func resetCrashFlag() { UserDefaults.standard.set(false, forKey: loadingKey) }
 
     private static func modelFile(in dir: URL) -> URL? {
         let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
@@ -60,7 +67,7 @@ final class VaaniVoice: @unchecked Sendable {
     private func engine() -> SherpaOnnxOfflineTtsWrapper? {
         if let tts { return tts }
         if failed { return nil }
-        guard let dir = Self.folder, let model = Self.modelFile(in: dir) else { failed = true; return nil }
+        guard !Self.crashedBefore, let dir = Self.folder, let model = Self.modelFile(in: dir) else { failed = true; return nil }
         let modelPath = model.path
         let tokens = dir.appendingPathComponent("tokens.txt").path
         let data = dir.appendingPathComponent("espeak-ng-data").path
@@ -69,8 +76,13 @@ final class VaaniVoice: @unchecked Sendable {
                                                        noiseScale: 0.667, noiseScaleW: 0.8, lengthScale: 1.0)
         let modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
         var config = sherpaOnnxOfflineTtsConfig(model: modelConfig)
+        UserDefaults.standard.set(true, forKey: Self.loadingKey)
+        UserDefaults.standard.synchronize()
         let t = SherpaOnnxOfflineTtsWrapper(config: &config)
-        if t.tts == nil { failed = true; return nil }
+        if t.tts == nil { failed = true; UserDefaults.standard.set(false, forKey: Self.loadingKey); return nil }
+        // a first test sentence: if this crashes, the flag stays set too
+        _ = t.generate(text: "नमस्ते", sid: 0, speed: 1)
+        UserDefaults.standard.set(false, forKey: Self.loadingKey)
         tts = t
         return t
     }

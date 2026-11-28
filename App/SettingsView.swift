@@ -40,6 +40,9 @@ struct SettingsView: View {
                         }
                     }
                     Button("आवाज़ सुनें") { preview() }
+                    if state.target == .hi && VaaniVoice.folder != nil && VaaniVoice.crashedBefore {
+                        Button("वाणी की आवाज़ें फिर से आज़माएँ") { VaaniVoice.resetCrashFlag() }
+                    }
                 } header: {
                     Text("\(state.target.hindiName) की आवाज़ (कहानीकार)")
                 } footer: {
