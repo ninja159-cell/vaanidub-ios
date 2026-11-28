@@ -75,24 +75,25 @@ final class VoicePack: @unchecked Sendable {
         if let tts { return tts }
         if failed || crashedBefore { return nil }
         let tokens = dir.appendingPathComponent("tokens.txt").path
-        let modelConfig: SherpaOnnxOfflineTtsModelConfig
-        if isKokoro {
-            // Kokoro (studio-quality neural TTS). Hindi is phonemized through espeak-ng; the
-            // English lexicon helps Hinglish words. Speaker is chosen per line by its sid.
-            let lex = dir.appendingPathComponent("lexicon-us-en.txt")
-            let lexicon = FileManager.default.fileExists(atPath: lex.path) ? lex.path : ""
-            let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
-                model: model.path, voices: dir.appendingPathComponent("voices.bin").path,
-                tokens: tokens, dataDir: dataDir.path, lengthScale: 1.0, dictDir: "", lexicon: lexicon, lang: "hi")
-            modelConfig = sherpaOnnxOfflineTtsModelConfig(kokoro: kokoro, numThreads: 2, debug: 0)
-        } else {
-            // Piper/VITS. Prosody tuned so the narrator sounds like a man talking, not reading a
-            // story: a quicker base pace and more rhythm variation break the sing-song cadence.
-            let vits = sherpaOnnxOfflineTtsVitsModelConfig(
-                model: model.path, lexicon: "", tokens: tokens,
-                dataDir: dataDir.path, noiseScale: 0.70, noiseScaleW: 0.9, lengthScale: 0.94)
-            modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
-        }
+        // Built in a closure so the sherpa C-struct type is inferred (its Swift type name isn't
+        // directly referenceable). Kokoro packs (voices.bin present) use the Kokoro config;
+        // everything else uses Piper/VITS.
+        let modelConfig = {
+            if self.isKokoro {
+                let lex = self.dir.appendingPathComponent("lexicon-us-en.txt")
+                let lexicon = FileManager.default.fileExists(atPath: lex.path) ? lex.path : ""
+                let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
+                    model: self.model.path, voices: self.dir.appendingPathComponent("voices.bin").path,
+                    tokens: tokens, dataDir: self.dataDir.path, lengthScale: 1.0, dictDir: "", lexicon: lexicon, lang: "hi")
+                return sherpaOnnxOfflineTtsModelConfig(kokoro: kokoro, numThreads: 2, debug: 0)
+            } else {
+                // Prosody tuned so the narrator sounds like a man talking, not reading a story.
+                let vits = sherpaOnnxOfflineTtsVitsModelConfig(
+                    model: self.model.path, lexicon: "", tokens: tokens,
+                    dataDir: self.dataDir.path, noiseScale: 0.70, noiseScaleW: 0.9, lengthScale: 0.94)
+                return sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
+            }
+        }()
         var config = sherpaOnnxOfflineTtsConfig(model: modelConfig)
         UserDefaults.standard.set(true, forKey: loadingKey)
         UserDefaults.standard.synchronize()
