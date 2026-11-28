@@ -5,10 +5,11 @@ struct LocalPlayerView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var session: LocalDubSession
     @State private var showSource = false
-    @State private var restartKey = 0
+    var onSwitchToVLC: (() -> Void)? = nil
 
-    init(url: URL) {
+    init(url: URL, onSwitchToVLC: (() -> Void)? = nil) {
         _session = StateObject(wrappedValue: LocalDubSession(url: url))
+        self.onSwitchToVLC = onSwitchToVLC
     }
 
     var body: some View {
@@ -52,8 +53,32 @@ struct LocalPlayerView: View {
         .translationHost(session.translator)
         .navigationTitle(session.url.deletingPathExtension().lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let onSwitchToVLC {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        session.close()
+                        onSwitchToVLC()
+                    } label: {
+                        Label("VLC मोड", systemImage: "film")
+                    }
+                }
+            }
+        }
         .keepScreenAwake()
-        .onAppear { session.start(state: state) }
+        .onAppear {
+            session.start(state: state)
+            // Auto-route to VLC if AVPlayer cannot decode this mp4/mov container's video/audio stream
+            if let onSwitchToVLC {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if session.player.currentItem?.status == .failed {
+                        session.close()
+                        onSwitchToVLC()
+                    }
+                }
+            }
+        }
         .onDisappear { session.close() }
     }
 }

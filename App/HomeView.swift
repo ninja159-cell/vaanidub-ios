@@ -3,21 +3,38 @@ import UniformTypeIdentifiers
 
 struct RootView: View {
     @EnvironmentObject var state: AppState
+    @State private var showSettings = false
 
     var body: some View {
         NavigationStack(path: $state.path) {
-            HomeView()
-                .navigationDestination(for: Route.self) { route in
-                    switch route {
-                    case .local(let url): LocalPlayerView(url: url)
-                    case .youtube(let id): YouTubeDubView(videoId: id)
-                    case .web(let url): WebBrowserView(url: url)
-                    case .download(let url): DownloadView(url: url)
-                    }
+            TabView(selection: $state.selectedTab) {
+                HomeView()
+                    .tabItem { Label("होम", systemImage: "house.fill") }
+                    .tag(AppTab.home)
+
+                MyVideosView()
+                    .tabItem { Label("My Videos", systemImage: "film.stack.fill") }
+                    .tag(AppTab.videos)
+            }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
+            }
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .local(let url): UniversalPlayerView(url: url)
+                case .youtube(let id): YouTubeDubView(videoId: id)
+                case .web(let url): WebBrowserView(url: url)
+                case .download(let url): DownloadView(url: url)
+                }
+            }
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showSettings) { SettingsView().environmentObject(state) }
         .task {
             // get the speech model ready in the background, so dubbing starts fast
             // (the Vaani voices load when the first Hindi dub starts, not at launch)
@@ -39,7 +56,6 @@ struct HomeView: View {
     @State private var link = ""
     @State private var picking = false
     @State private var recent: [URL] = []
-    @State private var showSettings = false
     @FocusState private var linkFocused: Bool
 
     var body: some View {
@@ -55,18 +71,18 @@ struct HomeView: View {
             .padding(20)
         }
         .background(Theme.deep.ignoresSafeArea())
-        .navigationTitle("")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showSettings = true } label: { Image(systemName: "gearshape") }
+        .sheet(isPresented: $picking) {
+            DocumentVideoPicker { urls in
+                if let first = urls.first {
+                    state.open(url: first)
+                }
+                recent = VideoLibrary.list()
             }
         }
-        .sheet(isPresented: $showSettings) { SettingsView().environmentObject(state) }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.movie, .video, .audiovisualContent, .audio], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let u = urls.first { state.open(url: u) }
+        .onAppear { recent = VideoLibrary.list() }
+        .onChange(of: state.libraryVersion) { _, _ in
             recent = VideoLibrary.list()
         }
-        .onAppear { recent = VideoLibrary.list() }
     }
 
     private var header: some View {
@@ -119,7 +135,7 @@ struct HomeView: View {
                 Image(systemName: "folder.fill").font(.title2)
                 VStack(alignment: .leading) {
                     Text("फाइल से चलाएँ").font(.headline)
-                    Text("Files, Telegram से सेव किए या डाउनलोड किए वीडियो").font(.caption).opacity(0.75)
+                    Text("MKV, MP4, AVI, MOV, TS — Files या Telegram से सेव किए वीडियो").font(.caption).opacity(0.75)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -132,20 +148,30 @@ struct HomeView: View {
 
     private var recentList: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("आपके वीडियो").font(.headline).foregroundStyle(.white)
-            ForEach(recent.prefix(12), id: \.self) { u in
+            HStack {
+                Text("आपके वीडियो").font(.headline).foregroundStyle(.white)
+                Spacer()
+                Button("My Videos →") { state.selectedTab = .videos }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            ForEach(recent.prefix(8), id: \.self) { u in
                 Button { state.path.append(.local(u)) } label: {
                     HStack {
                         Image(systemName: "play.rectangle.fill").foregroundStyle(Theme.accent)
                         Text(u.deletingPathExtension().lastPathComponent).lineLimit(1).foregroundStyle(.white)
                         Spacer()
+                        Text(u.pathExtension.uppercased())
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.55))
                     }
                     .padding(.vertical, 6)
                 }
                 .contextMenu {
                     Button(role: .destructive) {
-                        try? FileManager.default.removeItem(at: u)
+                        VideoLibrary.delete(u)
                         recent = VideoLibrary.list()
+                        state.libraryVersion += 1
                     } label: { Label("हटाएँ", systemImage: "trash") }
                 }
             }
@@ -154,8 +180,8 @@ struct HomeView: View {
 
     private var shareHelp: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Telegram या किसी और ऐप से").font(.headline).foregroundStyle(.white)
-            Text("वीडियो खोलें → Share (⤴︎) → ऐप की लिस्ट में VaaniDub चुनें। VaaniDub न दिखे तो “Save to Files” करें और यहाँ “फाइल से चलाएँ” दबाएँ।")
+            Text("Telegram या Files से सीधा खोलें (MKV / MP4 / AVI)").font(.headline).foregroundStyle(.white)
+            Text("वीडियो खोलें → Share (⤴︎) → “Copy to VaaniDub” / “Open in VaaniDub” चुनें। वीडियो अपने-आप खुलेगा और “My Videos” में सेव रहेगा।")
                 .font(.footnote).foregroundStyle(.white.opacity(0.7))
         }
         .padding(14)

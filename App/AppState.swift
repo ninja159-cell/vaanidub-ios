@@ -1,11 +1,49 @@
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum Route: Hashable {
-    case local(URL)          // a video file on the phone
+    case local(URL)          // a video file on the phone (mp4/mov via AVPlayer, mkv/avi/ts/flv/wmv/… via VLC)
     case youtube(String)     // YouTube video id
     case web(URL)            // any other web page (in-app browser)
     case download(URL)       // a direct video link: download, then play as local
+}
+
+enum AppTab: String, Hashable {
+    case home
+    case videos
+}
+
+enum MediaFormat {
+    /// Formats iOS AVFoundation decodes natively and lightly.
+    static let nativeExtensions: Set<String> = [
+        "mp4", "m4v", "mov", "qt", "3gp", "3g2",
+        "m4a", "mp3", "wav", "aac", "caf", "aif", "aiff"
+    ]
+
+    /// Additional container/codec formats decoded by MobileVLCKit.
+    static let vlcExtensions: Set<String> = [
+        "mkv", "mk3d", "avi", "divx", "ts", "mts", "m2ts",
+        "flv", "f4v", "wmv", "asf", "webm", "ogv", "ogg",
+        "mpg", "mpeg", "mpe", "vob", "rm", "rmvb", "dat",
+        "flac", "opus", "wma", "mka"
+    ]
+
+    static let allPlayableExtensions: Set<String> = nativeExtensions.union(vlcExtensions)
+
+    static func usesNativeAVPlayer(_ url: URL) -> Bool {
+        nativeExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isSupportedFile(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if allPlayableExtensions.contains(ext) { return true }
+        if let ut = UTType(filenameExtension: ext),
+           ut.conforms(to: .audiovisualContent) || ut.conforms(to: .movie) || ut.conforms(to: .video) || ut.conforms(to: .audio) {
+            return true
+        }
+        return false
+    }
 }
 
 enum VoiceMode: String, CaseIterable, Identifiable {
@@ -32,9 +70,12 @@ enum WhisperModel: String, CaseIterable, Identifiable {
 @MainActor
 final class AppState: ObservableObject {
     @Published var path: [Route] = []
+    @Published var selectedTab: AppTab = .home
+    @Published var libraryVersion: Int = 0
     @Published var banner: String?
 
     private static let d = UserDefaults.standard
+    private var lastHandledIncoming: (path: String, date: Date)?
 
     @Published var target: DubLanguage = DubLanguage(rawValue: AppState.d.string(forKey: "target") ?? "") ?? .hi {
         didSet { AppState.d.set(target.rawValue, forKey: "target") }
@@ -64,13 +105,17 @@ final class AppState: ObservableObject {
 
     // MARK: - Opening things
 
-    /// Formats iPhone's own player (AVFoundation) can actually play. .mkv / .webm / .avi are not
-    /// among them, so we tell the person instead of opening something that would never play.
-    static let playableExtensions: Set<String> = ["mp4", "m4v", "mov", "qt", "m4a", "mp3", "wav", "aac", "caf", "aif", "aiff", "3gp"]
+    static let playableExtensions: Set<String> = MediaFormat.allPlayableExtensions
 
-    /// Entry point for anything arriving from outside: the share extension (vaanidub://…), an
-    /// "Open in VaaniDub" file, or a link.
+    /// Entry point for anything arriving from outside: "Open in / Copy to VaaniDub", Files, AirDrop,
+    /// Telegram share, or a `vaanidub://` URL.
     func handleIncoming(_ url: URL) {
+        let key = url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+        if let prev = lastHandledIncoming, prev.path == key, Date().timeIntervalSince(prev.date) < 1.2 {
+            return
+        }
+        lastHandledIncoming = (key, Date())
+
         if url.scheme == "vaanidub" {
             if let link = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value {
                 open(link: link)
@@ -81,37 +126,47 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Files the share extension dropped into the shared App Group inbox. Called when the app
-    /// becomes active, so a video shared from Telegram is waiting to play the next time VaaniDub opens.
+    /// Imports any waiting files from the shared inbox or `Documents/Inbox` (e.g. "Copy to VaaniDub").
     func drainSharedInbox() {
-        let files = SharedBox.drain()
+        var files = SharedBox.drain()
+        let docsInbox = VideoLibrary.documentsRoot.appendingPathComponent("Inbox", isDirectory: true)
+        let inboxItems = ((try? FileManager.default.contentsOfDirectory(at: docsInbox, includingPropertiesForKeys: nil)) ?? [])
+            .filter { !$0.lastPathComponent.hasPrefix(".") }
+        files.append(contentsOf: inboxItems)
+
         guard !files.isEmpty else { return }
         var firstPlayable: URL?
         var skipped: [String] = []
         for f in files {
-            if Self.playableExtensions.contains(f.pathExtension.lowercased()) {
-                if let local = try? VideoLibrary.importFile(f) { firstPlayable = firstPlayable ?? local }
+            if MediaFormat.isSupportedFile(f) {
+                if let local = try? VideoLibrary.importFile(f) {
+                    firstPlayable = firstPlayable ?? local
+                }
             } else {
                 skipped.append(f.pathExtension.uppercased())
             }
             try? FileManager.default.removeItem(at: f)
         }
+        libraryVersion += 1
         if let local = firstPlayable {
+            selectedTab = .videos
             path = [.local(local)]
-        } else if let ext = skipped.first {
-            banner = "यह फॉर्मैट (.\(ext.lowercased())) iPhone पर नहीं चलता — कृपया वीडियो mp4 में भेजें।"
+        } else if let ext = skipped.first, !ext.isEmpty {
+            banner = "यह फाइल (.\(ext.lowercased())) वीडियो या ऑडियो नहीं लगती।"
         }
     }
 
     /// Called for files shared/opened from other apps (Telegram, Files, …) and for links.
     func open(url: URL) {
         if url.isFileURL {
-            if !Self.playableExtensions.contains(url.pathExtension.lowercased()) {
-                banner = "यह फॉर्मैट (.\(url.pathExtension.lowercased())) iPhone पर नहीं चलता — कृपया वीडियो mp4 में भेजें।"
+            guard MediaFormat.isSupportedFile(url) else {
+                banner = "यह फाइल (.\(url.pathExtension.lowercased())) वीडियो या ऑडियो फॉर्मैट नहीं है।"
                 return
             }
             do {
                 let local = try VideoLibrary.importFile(url)
+                libraryVersion += 1
+                selectedTab = .videos
                 path = [.local(local)]
             } catch {
                 banner = "फाइल नहीं खुल पाई: \(error.localizedDescription)"
@@ -159,7 +214,7 @@ enum LinkRouter {
         return nil
     }
 
-    static let mediaExtensions: Set<String> = ["mp4", "m4v", "mov", "m4a", "mp3", "wav", "aac", "3gp"]
+    static let mediaExtensions: Set<String> = MediaFormat.allPlayableExtensions
 
     static func route(for url: URL) -> Route? {
         if let id = youtubeID(url) { return .youtube(id) }
@@ -168,43 +223,107 @@ enum LinkRouter {
     }
 }
 
-/// The app's own video folder (Documents/Videos). Shared files are copied here.
+/// The app's own video library in Documents (`Documents/Videos` + files dropped into `Documents/`).
 enum VideoLibrary {
+    static var documentsRoot: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
     static var folder: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let f = docs.appendingPathComponent("Videos", isDirectory: true)
+        let f = documentsRoot.appendingPathComponent("Videos", isDirectory: true)
         try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
         return f
     }
 
     static func importFile(_ url: URL) throws -> URL {
+        let fm = FileManager.default
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        if url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL { return url }
-        var dest = folder.appendingPathComponent(url.lastPathComponent)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            // same name: keep the existing copy if it is the same size
-            let a = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? -1
-            let b = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? -2
-            if a == b { return dest }
-            let stem = url.deletingPathExtension().lastPathComponent
-            dest = folder.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970)).\(url.pathExtension)")
+
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        let videosDir = folder.standardizedFileURL
+        let docsDir = documentsRoot.standardizedFileURL
+
+        // Already stored in Documents/Videos or top-level Documents (not temporary Inbox)
+        if parent == videosDir || (parent == docsDir && !url.path.contains("/Inbox/")) {
+            return url
         }
-        try FileManager.default.copyItem(at: url, to: dest)
-        // files opened from other apps land in Documents/Inbox: remove that copy
-        if url.path.contains("/Inbox/") { try? FileManager.default.removeItem(at: url) }
+
+        let cleanName = url.lastPathComponent.isEmpty ? "video.\(url.pathExtension)" : url.lastPathComponent
+        var dest = folder.appendingPathComponent(cleanName)
+        if fm.fileExists(atPath: dest.path) {
+            let a = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? -1
+            let b = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? -2
+            if a > 0 && a == b {
+                if url.path.contains("/Inbox/") { try? fm.removeItem(at: url) }
+                return dest
+            }
+            let stem = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
+            let suffix = ext.isEmpty ? "" : ".\(ext)"
+            dest = folder.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970))\(suffix)")
+        }
+
+        // Fast O(1) move when iOS drops an "Open in / Copy to VaaniDub" file into Documents/Inbox
+        if url.path.contains("/Inbox/") {
+            if (try? fm.moveItem(at: url, to: dest)) != nil {
+                return dest
+            }
+        }
+
+        do {
+            try fm.copyItem(at: url, to: dest)
+        } catch {
+            // Coordinated fallback for external FileProviders / iCloud Drive documents opened in-place
+            var coordErr: NSError?
+            var copyErr: Error?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordErr) { coordinatedURL in
+                do {
+                    try fm.copyItem(at: coordinatedURL, to: dest)
+                } catch {
+                    copyErr = error
+                }
+            }
+            if let e = copyErr ?? coordErr {
+                throw e
+            }
+        }
+
+        if url.path.contains("/Inbox/") {
+            try? fm.removeItem(at: url)
+        }
         return dest
     }
 
     static func list() -> [URL] {
-        let keys: [URLResourceKey] = [.contentModificationDateKey]
-        let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? []
-        return items
-            .filter { !$0.lastPathComponent.hasPrefix(".") && !$0.pathExtension.lowercased().hasSuffix("json") }
-            .sorted {
-                let a = (try? $0.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
-                let b = (try? $1.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
-                return a > b
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isDirectoryKey]
+        var seen = Set<String>()
+        var result: [URL] = []
+
+        for dir in [folder, documentsRoot] {
+            let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? []
+            for u in items {
+                let name = u.lastPathComponent
+                if name.hasPrefix(".") { continue }
+                let vals = try? u.resourceValues(forKeys: Set(keys))
+                if vals?.isDirectory == true { continue }
+                guard MediaFormat.isSupportedFile(u) else { continue }
+                let std = u.standardizedFileURL.path
+                if seen.insert(std).inserted {
+                    result.append(u)
+                }
             }
+        }
+
+        return result.sorted {
+            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return a > b
+        }
+    }
+
+    static func delete(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
     }
 }

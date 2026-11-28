@@ -31,6 +31,9 @@ targets:
         product: WhisperKit
       - package: SherpaOnnx
         product: sherpa-onnx
+      - framework: Vendor/MobileVLCKit.xcframework
+        embed: true
+        codeSign: false
     info:
       path: App/Info.plist
       properties:
@@ -55,6 +58,7 @@ targets:
           - audio
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryUsageDescription: "कैमरा रोल के वीडियो चुनने और अपनी भाषा में डब करने के लिए फोटो लाइब्रेरी की अनुमति चाहिए।"
         CFBundleURLTypes:
           - CFBundleURLName: com.vaanidub.app
             CFBundleURLSchemes:
@@ -62,6 +66,64 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: org.matroska.mkv
+            UTTypeDescription: Matroska Video
+            UTTypeConformsTo:
+              - public.movie
+              - public.audiovisual-content
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - mkv
+                - mk3d
+              public.mime-type:
+                - video/x-matroska
+                - video/mkv
+          - UTTypeIdentifier: org.webmproject.webm
+            UTTypeDescription: WebM Video
+            UTTypeConformsTo:
+              - public.movie
+              - public.audiovisual-content
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - webm
+              public.mime-type:
+                - video/webm
+          - UTTypeIdentifier: com.microsoft.windows-media-wmv
+            UTTypeDescription: Windows Media Video
+            UTTypeConformsTo:
+              - public.movie
+              - public.audiovisual-content
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - wmv
+                - asf
+              public.mime-type:
+                - video/x-ms-wmv
+                - video/x-ms-asf
+          - UTTypeIdentifier: com.adobe.flash.video
+            UTTypeDescription: Flash Video
+            UTTypeConformsTo:
+              - public.movie
+              - public.audiovisual-content
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - flv
+                - f4v
+              public.mime-type:
+                - video/x-flv
+          - UTTypeIdentifier: org.videolan.ogg-video
+            UTTypeDescription: Ogg Video
+            UTTypeConformsTo:
+              - public.movie
+              - public.audiovisual-content
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - ogv
+                - ogg
+              public.mime-type:
+                - video/ogg
+                - application/ogg
         CFBundleDocumentTypes:
           - CFBundleTypeName: Video
             CFBundleTypeRole: Viewer
@@ -73,7 +135,16 @@ targets:
               - com.apple.quicktime-movie
               - com.apple.m4v-video
               - public.3gpp
+              - public.3gpp2
               - public.avi
+              - public.mpeg
+              - public.mpeg-2-video
+              - public.mpeg-2-transport-stream
+              - org.matroska.mkv
+              - org.webmproject.webm
+              - com.microsoft.windows-media-wmv
+              - com.adobe.flash.video
+              - org.videolan.ogg-video
               - public.audiovisual-content
           - CFBundleTypeName: Audio
             CFBundleTypeRole: Viewer
@@ -86,8 +157,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vaanidub.app
         PRODUCT_NAME: VaaniDub
-        MARKETING_VERSION: 0.6.3
-        CURRENT_PROJECT_VERSION: 13
+        MARKETING_VERSION: 0.6.4
+        CURRENT_PROJECT_VERSION: 14
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -1,0 +1,622 @@
+import Compression
+import Foundation
+
+struct SubtitleCue: Sendable {
+    var start: Double
+    var end: Double
+    var text: String
+}
+
+struct ExtractedSubtitles: Sendable {
+    var language: String?
+    var cues: [SubtitleCue]
+}
+
+/// Extracts text subtitles (sidecar .srt/.vtt/.ass/.ssa or embedded Matroska .mkv/.webm S_TEXT/* tracks)
+/// and container duration without spinning up a full video decode pass.
+enum SubtitleExtractor {
+
+    /// Fast header-only duration lookup for .mkv / .webm containers (reads first ~64 KB).
+    static func mkvDuration(url: URL) -> Double? {
+        let ext = url.pathExtension.lowercased()
+        guard ["mkv", "mk3d", "webm", "mka"].contains(ext),
+              let reader = EBMLReader(url: url) else { return nil }
+        defer { reader.close() }
+        let fileEnd = min(reader.fileSize, 512 * 1024)
+        var scale: UInt64 = 1_000_000
+        var rawDuration: Double?
+
+        while reader.position < fileEnd, let el = reader.readElementHeader() {
+            let contentStart = reader.position
+            let contentEnd = el.unknownSize ? fileEnd : min(reader.fileSize, contentStart + el.size)
+            switch el.id {
+            case 0x18538067, 0x1549A966: // Segment, Info -> step inside
+                continue
+            case 0x2AD7B1: // TimestampScale
+                if let v = reader.readUInt(Int(el.size)) { scale = v }
+                reader.seek(to: contentEnd)
+            case 0x4489: // Duration (float)
+                rawDuration = reader.readFloat(Int(el.size))
+                reader.seek(to: contentEnd)
+            case 0x1F43B675: // Hit first Cluster: Info is behind us
+                if let d = rawDuration {
+                    let secs = (d * Double(scale)) / 1_000_000_000.0
+                    return secs.isFinite && secs > 0 ? secs : nil
+                }
+                return nil
+            default:
+                if el.unknownSize { continue }
+                reader.seek(to: contentEnd)
+            }
+            if let d = rawDuration, el.id == 0x4489 {
+                // Keep scanning Info in case TimestampScale comes right after Duration
+                _ = d
+            }
+        }
+        if let d = rawDuration {
+            let secs = (d * Double(scale)) / 1_000_000_000.0
+            return secs.isFinite && secs > 0 ? secs : nil
+        }
+        return nil
+    }
+
+    /// Finds sidecar or embedded text subtitles for `videoURL`.
+    static func extract(for videoURL: URL, preferredLang: String) async -> ExtractedSubtitles? {
+        await Task.detached(priority: .userInitiated) {
+            if let sidecar = findSidecar(for: videoURL, preferredLang: preferredLang) {
+                return sidecar
+            }
+            let ext = videoURL.pathExtension.lowercased()
+            if ["mkv", "mk3d", "webm"].contains(ext) {
+                return extractMKV(url: videoURL, preferredLang: preferredLang)
+            }
+            return nil
+        }.value
+    }
+
+    // MARK: - Sidecar (.srt / .vtt / .ass / .ssa)
+
+    private static func findSidecar(for videoURL: URL, preferredLang: String) -> ExtractedSubtitles? {
+        let dir = videoURL.deletingLastPathComponent()
+        let stem = videoURL.deletingPathExtension().lastPathComponent.lowercased()
+        let subExts: Set<String> = ["srt", "vtt", "ass", "ssa"]
+        guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        let matches = items.filter { u in
+            let ext = u.pathExtension.lowercased()
+            guard subExts.contains(ext) else { return false }
+            let name = u.deletingPathExtension().lastPathComponent.lowercased()
+            return name == stem || name.hasPrefix(stem + ".") || name.hasPrefix(stem + "_")
+        }
+        guard !matches.isEmpty else { return nil }
+
+        let chosen = matches.sorted { a, b in
+            scoreSidecar(a, stem: stem, preferredLang: preferredLang) > scoreSidecar(b, stem: stem, preferredLang: preferredLang)
+        }.first!
+
+        guard let data = try? Data(contentsOf: chosen),
+              let text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .utf16)
+                ?? String(data: data, encoding: .isoLatin1) else { return nil }
+
+        let ext = chosen.pathExtension.lowercased()
+        let cues: [SubtitleCue]
+        if ext == "ass" || ext == "ssa" {
+            cues = parseASSFile(text)
+        } else if ext == "vtt" {
+            cues = parseSRTorVTT(text)
+        } else {
+            cues = parseSRTorVTT(text)
+        }
+        guard !cues.isEmpty else { return nil }
+
+        let mid = chosen.deletingPathExtension().lastPathComponent
+        let suffix = mid.count > stem.count ? String(mid.dropFirst(stem.count + 1)) : ""
+        let lang = normalizeISO(suffix)
+        return ExtractedSubtitles(language: lang, cues: mergeShortCues(cues))
+    }
+
+    private static func scoreSidecar(_ url: URL, stem: String, preferredLang: String) -> Int {
+        let name = url.deletingPathExtension().lastPathComponent.lowercased()
+        let suffix = name.count > stem.count ? String(name.dropFirst(stem.count + 1)) : ""
+        let lang = normalizeISO(suffix) ?? ""
+        if LangUtil.same(lang, preferredLang) { return 100 }
+        if LangUtil.same(lang, "en") { return 80 }
+        if suffix.isEmpty { return 60 }
+        return 40
+    }
+
+    static func parseSRTorVTT(_ raw: String) -> [SubtitleCue] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var cues: [SubtitleCue] = []
+        var i = 0
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespaces)
+            if line.contains("-->") {
+                let parts = line.components(separatedBy: "-->")
+                if parts.count >= 2,
+                   let start = parseTimestamp(parts[0]),
+                   let end = parseTimestamp(parts[1].split(separator: " ").first.map(String.init) ?? parts[1]) {
+                    i += 1
+                    var body: [String] = []
+                    while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                        body.append(lines[i])
+                        i += 1
+                    }
+                    let cleaned = cleanCueText(body.joined(separator: " "), isASSBlock: false)
+                    if !cleaned.isEmpty && end > start {
+                        cues.append(SubtitleCue(start: start, end: end, text: cleaned))
+                    }
+                    continue
+                }
+            }
+            i += 1
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    static func parseASSFile(_ raw: String) -> [SubtitleCue] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var cues: [SubtitleCue] = []
+        for line in lines {
+            guard line.hasPrefix("Dialogue:") else { continue }
+            let rest = line.dropFirst("Dialogue:".count).trimmingCharacters(in: .whitespaces)
+            // Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            guard let fields = splitCSV(String(rest), maxSplits: 9), fields.count == 10,
+                  let start = parseTimestamp(fields[1]),
+                  let end = parseTimestamp(fields[2]) else { continue }
+            let rawText = fields[9]
+            if isASSVectorDrawing(rawText) { continue }
+            let cleaned = cleanCueText(rawText, isASSBlock: false)
+            if !cleaned.isEmpty && end > start {
+                cues.append(SubtitleCue(start: start, end: end, text: cleaned))
+            }
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    private static func parseTimestamp(_ s: String) -> Double? {
+        let trimmed = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        let parts = trimmed.split(separator: ":")
+        switch parts.count {
+        case 3:
+            guard let h = Double(parts[0]), let m = Double(parts[1]), let sec = Double(parts[2]) else { return nil }
+            return h * 3600 + m * 60 + sec
+        case 2:
+            guard let m = Double(parts[0]), let sec = Double(parts[1]) else { return nil }
+            return m * 60 + sec
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Embedded Matroska (.mkv / .webm) S_TEXT/* Extractor
+
+    private struct MKVTrack {
+        var number: UInt64 = 0
+        var type: UInt64 = 0
+        var codecID: String = ""
+        var language: String?
+        var name: String = ""
+        var zlibCompressed = false
+    }
+
+    private static func extractMKV(url: URL, preferredLang: String) -> ExtractedSubtitles? {
+        guard let reader = EBMLReader(url: url) else { return nil }
+        defer { reader.close() }
+
+        let supportedCodecs: Set<String> = [
+            "S_TEXT/UTF8", "S_UTF8", "S_TEXT/ASS", "S_ASS",
+            "S_TEXT/SSA", "S_SSA", "S_TEXT/WEBVTT", "S_WEBVTT"
+        ]
+
+        var timestampScale: UInt64 = 1_000_000
+        var tracks: [MKVTrack] = []
+        var chosen: MKVTrack?
+        var clusterTime: UInt64 = 0
+        var cues: [SubtitleCue] = []
+
+        while !reader.atEOF, let el = reader.readElementHeader() {
+            if Task.isCancelled { return nil }
+            let contentStart = reader.position
+            let contentEnd = el.unknownSize ? reader.fileSize : min(reader.fileSize, contentStart + el.size)
+
+            switch el.id {
+            case 0x18538067, 0x1549A966, 0x1654AE6B: // Segment, Info, Tracks
+                continue
+
+            case 0x2AD7B1: // TimestampScale
+                if let v = reader.readUInt(Int(el.size)) { timestampScale = v }
+                reader.seek(to: contentEnd)
+
+            case 0xAE: // TrackEntry
+                if let t = parseTrackEntry(reader: reader, end: contentEnd),
+                   t.type == 0x11, supportedCodecs.contains(t.codecID) {
+                    tracks.append(t)
+                }
+                reader.seek(to: contentEnd)
+
+            case 0x1F43B675: // Cluster
+                if chosen == nil {
+                    chosen = pickBestTrack(tracks, preferredLang: preferredLang)
+                    if chosen == nil { return nil } // No text subtitle track -> exit in <1 ms
+                }
+                continue
+
+            case 0xE7: // Cluster Timestamp
+                if let v = reader.readUInt(Int(el.size)) { clusterTime = v }
+                reader.seek(to: contentEnd)
+
+            case 0xA3: // SimpleBlock
+                if let track = chosen {
+                    readSubtitleBlock(reader: reader, blockEnd: contentEnd, track: track,
+                                      clusterTime: clusterTime, scale: timestampScale,
+                                      explicitDuration: nil, into: &cues)
+                }
+                reader.seek(to: contentEnd)
+
+            case 0xA0: // BlockGroup
+                if let track = chosen {
+                    parseBlockGroup(reader: reader, groupEnd: contentEnd, track: track,
+                                    clusterTime: clusterTime, scale: timestampScale, into: &cues)
+                }
+                reader.seek(to: contentEnd)
+
+            default:
+                if el.unknownSize { continue }
+                reader.seek(to: contentEnd)
+            }
+        }
+
+        guard let track = chosen, !cues.isEmpty else { return nil }
+        cues.sort { $0.start < $1.start }
+        // Clamp overlapping end times when BlockDuration wasn't specified
+        for i in 0..<(cues.count - 1) {
+            if cues[i].end > cues[i + 1].start && cues[i + 1].start > cues[i].start + 0.25 {
+                cues[i].end = cues[i + 1].start
+            }
+        }
+        return ExtractedSubtitles(language: track.language, cues: mergeShortCues(cues))
+    }
+
+    private static func parseTrackEntry(reader: EBMLReader, end: UInt64) -> MKVTrack? {
+        var t = MKVTrack()
+        var lang3: String?
+        var langBCP: String?
+        while reader.position < end, let el = reader.readElementHeader() {
+            let cStart = reader.position
+            let cEnd = el.unknownSize ? end : min(end, cStart + el.size)
+            switch el.id {
+            case 0xD7:
+                if let v = reader.readUInt(Int(el.size)) { t.number = v }
+            case 0x83:
+                if let v = reader.readUInt(Int(el.size)) { t.type = v }
+            case 0x86:
+                t.codecID = reader.readString(Int(el.size)) ?? ""
+            case 0x536E:
+                t.name = reader.readString(Int(el.size)) ?? ""
+            case 0x22B59C:
+                lang3 = reader.readString(Int(el.size))
+            case 0x22B59D:
+                langBCP = reader.readString(Int(el.size))
+            case 0x6D80, 0x6240: // ContentEncodings -> ContentEncoding
+                continue
+            case 0x5034: // ContentCompression (empty payload means default algo 0 = zlib)
+                if el.size == 0 {
+                    t.zlibCompressed = true
+                } else {
+                    continue
+                }
+            case 0x4254: // ContentCompAlgo (0 = zlib)
+                let algo = reader.readUInt(Int(el.size)) ?? 0
+                if algo == 0 { t.zlibCompressed = true }
+            default:
+                break
+            }
+            reader.seek(to: cEnd)
+        }
+        // If ContentCompression element was present with default algo (0 omitted), handle empty 0x5034 too
+        t.language = normalizeISO(langBCP) ?? normalizeISO(lang3)
+        return t.number > 0 ? t : nil
+    }
+
+    private static func pickBestTrack(_ tracks: [MKVTrack], preferredLang: String) -> MKVTrack? {
+        guard !tracks.isEmpty else { return nil }
+        return tracks.max { a, b in trackScore(a, preferredLang: preferredLang) < trackScore(b, preferredLang: preferredLang) }
+    }
+
+    private static func trackScore(_ t: MKVTrack, preferredLang: String) -> Int {
+        var s = 50
+        let lname = t.name.lowercased()
+        if lname.contains("sign") || lname.contains("song") { s -= 35 }
+        if lname.contains("forced") { s -= 25 }
+        if lname.contains("full") || lname.contains("dialogue") { s += 15 }
+        if let lang = t.language {
+            if LangUtil.same(lang, preferredLang) { s += 100 }
+            else if LangUtil.same(lang, "en") { s += 60 }
+        }
+        return s
+    }
+
+    private static func parseBlockGroup(reader: EBMLReader, groupEnd: UInt64, track: MKVTrack,
+                                        clusterTime: UInt64, scale: UInt64, into cues: inout [SubtitleCue]) {
+        var blockOffset: UInt64?
+        var blockEnd: UInt64 = 0
+        var durationTicks: UInt64?
+
+        while reader.position < groupEnd, let el = reader.readElementHeader() {
+            let cStart = reader.position
+            let cEnd = el.unknownSize ? groupEnd : min(groupEnd, cStart + el.size)
+            if el.id == 0xA1 { // Block
+                // Peek track number first so we immediately skip video/audio BlockGroups
+                if let trackNum = reader.readVINTValue() {
+                    if trackNum != track.number {
+                        reader.seek(to: groupEnd)
+                        return
+                    }
+                    blockOffset = cStart
+                    blockEnd = cEnd
+                }
+            } else if el.id == 0x9B { // BlockDuration
+                durationTicks = reader.readUInt(Int(el.size))
+            }
+            reader.seek(to: cEnd)
+        }
+
+        if let bStart = blockOffset {
+            reader.seek(to: bStart)
+            let durSec = durationTicks.map { Double($0) * Double(scale) / 1_000_000_000.0 }
+            readSubtitleBlock(reader: reader, blockEnd: blockEnd, track: track,
+                              clusterTime: clusterTime, scale: scale, explicitDuration: durSec, into: &cues)
+        }
+    }
+
+    private static func readSubtitleBlock(reader: EBMLReader, blockEnd: UInt64, track: MKVTrack,
+                                          clusterTime: UInt64, scale: UInt64, explicitDuration: Double?,
+                                          into cues: inout [SubtitleCue]) {
+        guard let trackNum = reader.readVINTValue() else { return }
+        guard trackNum == track.number else { return } // Fast path: skip non-subtitle blocks immediately
+        guard reader.position + 3 <= blockEnd,
+              let header = reader.readBytes(3) else { return }
+        let relTime = Int16(bitPattern: (UInt16(header[0]) << 8) | UInt16(header[1]))
+        let flags = header[2]
+        let lacing = (flags & 0x06) >> 1
+        if lacing != 0 { return } // Text subtitles don't lace frames
+
+        let remaining = Int(blockEnd - reader.position)
+        guard remaining > 0, remaining < 65_536,
+              var payload = reader.readBytes(remaining) else { return }
+
+        if track.zlibCompressed, let inflated = decompressZlib(payload) {
+            payload = inflated
+        }
+        guard let rawStr = String(data: payload, encoding: .utf8) else { return }
+        let isASS = track.codecID.contains("ASS") || track.codecID.contains("SSA")
+        if isASS && isASSVectorDrawing(rawStr) { return }
+
+        let cleaned = cleanCueText(rawStr, isASSBlock: isASS)
+        guard !cleaned.isEmpty else { return }
+
+        let absTicks = max(0, Int64(clusterTime) + Int64(relTime))
+        let startSec = Double(absTicks) * Double(scale) / 1_000_000_000.0
+        let dur = max(0.8, min(10.0, explicitDuration ?? max(1.8, Double(cleaned.count) / 14.0)))
+        cues.append(SubtitleCue(start: startSec, end: startSec + dur, text: cleaned))
+    }
+
+    // MARK: - Cleaning & Language Helpers
+
+    private static func isASSVectorDrawing(_ s: String) -> Bool {
+        s.range(of: "\\{\\\\[^}]*\\\\p[1-9]", options: .regularExpression) != nil
+    }
+
+    private static func cleanCueText(_ raw: String, isASSBlock: Bool) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
+        if isASSBlock {
+            // Matroska S_TEXT/ASS block format: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+            if let fields = splitCSV(s, maxSplits: 8), fields.count == 9 {
+                let style = fields[2].lowercased()
+                if style.contains("sign") || style.contains("op") && style.contains("kara") { return "" }
+                s = fields[8]
+            }
+        }
+        s = s.replacingOccurrences(of: "\\\\N|\\\\n|\\\\h", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\{[^}]*\\}", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\[[^\\]]*\\]|\\([^)]*\\)|[♪♫]+", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }) else {
+            return ""
+        }
+        return s
+    }
+
+    private static func splitCSV(_ s: String, maxSplits: Int) -> [String]? {
+        var out: [String] = []
+        var cur = s.startIndex
+        for _ in 0..<maxSplits {
+            guard let comma = s[cur...].firstIndex(of: ",") else { return nil }
+            out.append(String(s[cur..<comma]))
+            cur = s.index(after: comma)
+        }
+        out.append(String(s[cur...]))
+        return out
+    }
+
+    private static func mergeShortCues(_ cues: [SubtitleCue]) -> [SubtitleCue] {
+        var deduped: [SubtitleCue] = []
+        for c in cues {
+            if let last = deduped.last, last.text == c.text, abs(c.start - last.end) < 0.5 {
+                deduped[deduped.count - 1].end = max(last.end, c.end)
+                continue
+            }
+            deduped.append(c)
+        }
+        return deduped
+    }
+
+    private static func decompressZlib(_ data: Data) -> Data? {
+        let cap = max(4096, data.count * 8)
+        var dst = Data(count: cap)
+        let written = data.withUnsafeBytes { srcPtr -> Int in
+            guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return dst.withUnsafeMutableBytes { dstPtr -> Int in
+                guard let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(dstBase, cap, srcBase, data.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        dst.count = written
+        return dst
+    }
+
+    static func normalizeISO(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let c = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))).lowercased()
+        guard !c.isEmpty, c != "und", c != "mul", c != "zxx" else { return nil }
+        let base = c.split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == "." }).first.map(String.init) ?? c
+        let map3to2: [String: String] = [
+            "eng": "en", "hin": "hi", "jpn": "ja", "chi": "zh", "zho": "zh",
+            "spa": "es", "fra": "fr", "fre": "fr", "deu": "de", "ger": "de",
+            "rus": "ru", "kor": "ko", "por": "pt", "ita": "it", "ara": "ar",
+            "tur": "tr", "ind": "id", "vie": "vi", "tha": "th", "tam": "ta",
+            "tel": "te", "ben": "bn", "mar": "mr", "urd": "ur", "guj": "gu",
+            "kan": "kn", "mal": "ml", "pan": "pa"
+        ]
+        if let two = map3to2[base] { return two }
+        if base.count == 2 { return base }
+        return nil
+    }
+}
+
+// MARK: - Buffered FileHandle EBML Reader
+
+private final class EBMLReader {
+    private let handle: FileHandle
+    let fileSize: UInt64
+    private var buffer = Data()
+    private var bufferStart: UInt64 = 0
+    private(set) var position: UInt64 = 0
+    private let chunkSize = 65_536
+
+    struct ElementHeader {
+        let id: UInt64
+        let size: UInt64
+        let unknownSize: Bool
+    }
+
+    init?(url: URL) {
+        guard let h = try? FileHandle(forReadingFrom: url),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sz = attrs[.size] as? UInt64, sz > 4 else { return nil }
+        self.handle = h
+        self.fileSize = sz
+    }
+
+    var atEOF: Bool { position >= fileSize }
+
+    func close() { try? handle.close() }
+
+    func seek(to offset: UInt64) {
+        position = min(offset, fileSize)
+    }
+
+    private func readByte() -> UInt8? {
+        guard position < fileSize else { return nil }
+        if position < bufferStart || position >= bufferStart + UInt64(buffer.count) {
+            do {
+                try handle.seek(toOffset: position)
+                let data = try handle.read(upToCount: chunkSize) ?? Data()
+                if data.isEmpty { position = fileSize; return nil }
+                buffer = data
+                bufferStart = position
+            } catch {
+                position = fileSize
+                return nil
+            }
+        }
+        let idx = buffer.startIndex + Int(position - bufferStart)
+        position += 1
+        return buffer[idx]
+    }
+
+    func readBytes(_ count: Int) -> Data? {
+        guard count > 0, position + UInt64(count) <= fileSize else { return nil }
+        if position >= bufferStart && position + UInt64(count) <= bufferStart + UInt64(buffer.count) {
+            let s = buffer.startIndex + Int(position - bufferStart)
+            position += UInt64(count)
+            return Data(buffer[s..<(s + count)])
+        }
+        do {
+            try handle.seek(toOffset: position)
+            guard let d = try handle.read(upToCount: count), d.count == count else { return nil }
+            position += UInt64(count)
+            return d
+        } catch {
+            return nil
+        }
+    }
+
+    func readElementHeader() -> ElementHeader? {
+        guard let b0 = readByte(), b0 != 0 else { return nil }
+        let idWidth = b0.leadingZeroBitCount + 1
+        guard idWidth <= 4 else { return nil }
+        var id = UInt64(b0)
+        for _ in 1..<idWidth {
+            guard let b = readByte() else { return nil }
+            id = (id << 8) | UInt64(b)
+        }
+        guard let s0 = readByte(), s0 != 0 else { return nil }
+        let szWidth = s0.leadingZeroBitCount + 1
+        guard szWidth <= 8 else { return nil }
+        let mask = UInt8(0xFF >> szWidth)
+        var size = UInt64(s0 & mask)
+        var allOnes = (s0 & mask) == mask
+        for _ in 1..<szWidth {
+            guard let b = readByte() else { return nil }
+            if b != 0xFF { allOnes = false }
+            size = (size << 8) | UInt64(b)
+        }
+        return ElementHeader(id: id, size: size, unknownSize: allOnes)
+    }
+
+    func readVINTValue() -> UInt64? {
+        guard let s0 = readByte(), s0 != 0 else { return nil }
+        let w = s0.leadingZeroBitCount + 1
+        guard w <= 8 else { return nil }
+        let mask = UInt8(0xFF >> w)
+        var val = UInt64(s0 & mask)
+        for _ in 1..<w {
+            guard let b = readByte() else { return nil }
+            val = (val << 8) | UInt64(b)
+        }
+        return val
+    }
+
+    func readUInt(_ len: Int) -> UInt64? {
+        guard len > 0, len <= 8, let d = readBytes(len) else { return nil }
+        var v: UInt64 = 0
+        for b in d { v = (v << 8) | UInt64(b) }
+        return v
+    }
+
+    func readFloat(_ len: Int) -> Double? {
+        if len == 4, let v = readUInt(4) {
+            return Double(Float(bitPattern: UInt32(v)))
+        } else if len == 8, let v = readUInt(8) {
+            return Double(bitPattern: v)
+        }
+        return nil
+    }
+
+    func readString(_ len: Int) -> String? {
+        guard len > 0, len <= 4096, let d = readBytes(len) else { return nil }
+        let trimmed = d.prefix { $0 != 0 }
+        return String(data: trimmed, encoding: .utf8) ?? String(data: trimmed, encoding: .ascii)
+    }
+}
