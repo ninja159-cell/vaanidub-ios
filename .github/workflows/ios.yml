@@ -50,6 +50,16 @@ jobs:
           name: build-log
           path: build.log
 
+      - name: Check Info.plist
+        run: |
+          P=build/Build/Products/Release-iphoneos/VaaniDub.app/Info.plist
+          plutil -p "$P" | head -60
+          for k in CFBundleIdentifier CFBundleExecutable CFBundleShortVersionString; do
+            v=$(/usr/libexec/PlistBuddy -c "Print :$k" "$P") || { echo "MISSING $k"; exit 1; }
+            echo "$k = $v"
+          done
+          ls build/Build/Products/Release-iphoneos/VaaniDub.app | head -40
+
       - name: Package IPA
         run: |
           mkdir -p out/Payload
