@@ -76,8 +76,15 @@
   }
 
   setInterval(function () {
-    var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
-    var v = vids.filter(function (x) { return !x.paused && x.readyState > 2; })[0];
+    // Capture the SAME video web-find.js chose (the focused/tapped one), so we never dub an ad or a
+    // thumbnail instead of what the person is watching. Fall back to the first playing video.
+    var v = (window.__vdMain && window.__vdMain());
+    if (!v || v.paused || v.readyState <= 2) {
+      var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+      var playing = vids.filter(function (x) { return !x.paused && x.readyState > 2; });
+      if (window.__vdMain && window.__vdMain() && playing.indexOf(window.__vdMain()) >= 0) v = window.__vdMain();
+      else v = playing[0] || v;
+    }
     if (v && on) attach(v);
     var c = current;
     if (c) watchdog(c);

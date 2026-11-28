@@ -286,6 +286,8 @@ class WebFinder(private val context: Context, val start: String) {
         private set
     val videos = MutableStateFlow<List<String>>(emptyList())
     val onlyStreams = MutableStateFlow(false)
+    val picked = MutableStateFlow(false)
+    val count = MutableStateFlow(0)
     val youtubeId = MutableStateFlow<String?>(null)
     private val main = Handler(Looper.getMainLooper())
 
@@ -302,7 +304,12 @@ class WebFinder(private val context: Context, val start: String) {
                 val o = runCatching { JSONObject(json) }.getOrNull() ?: return
                 if (o.optString("type") != "videos") { main.post { onLive?.invoke(o) }; return }
                 val urls = o.optJSONArray("urls")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
-                main.post { videos.value = urls; onlyStreams.value = urls.isEmpty() && (o.optBoolean("blob") || o.optInt("count") > 0) }
+                main.post {
+                    videos.value = urls
+                    onlyStreams.value = urls.isEmpty() && o.optBoolean("blob")
+                    picked.value = o.optBoolean("picked")
+                    count.value = o.optInt("count")
+                }
             }
         }, "VDAndroid")
         val script = Assets.SHIM + Assets.js(context, "web-find") + "\n" + Assets.js(context, "web-capture")
@@ -321,6 +328,10 @@ class WebFinder(private val context: Context, val start: String) {
     }
 
     fun js(code: String) { web?.evaluateJavascript(code, null) }
+
+    /** Let the person tap the exact video they want (instead of the app guessing). */
+    fun pickVideo() { js("window.__vdPick && __vdPick()") }
+    fun clearPick() { js("window.__vdClearPick && __vdClearPick()") }
 }
 
 /**

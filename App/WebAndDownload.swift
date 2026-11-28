@@ -6,6 +6,8 @@ import WebKit
 final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     @Published var videos: [URL] = []
     @Published var onlyStreams = false
+    @Published var picked = false
+    @Published var count = 0
     @Published var title = ""
     @Published var youtubeID: String?
     weak var webView: WKWebView?
@@ -33,8 +35,14 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
         let urls = (m["urls"] as? [String] ?? []).compactMap(URL.init(string:))
         videos = urls
         onlyStreams = urls.isEmpty && ((m["blob"] as? Bool) ?? false)
+        picked = (m["picked"] as? Bool) ?? false
+        count = (m["count"] as? Int) ?? 0
         if let t = m["title"] as? String { title = t }
     }
+
+    /// Let the person tap the exact video they want (instead of the app guessing).
+    func pickVideo() { webView?.evaluateJavaScript("window.__vdPick && __vdPick()") }
+    func clearPick() { webView?.evaluateJavaScript("window.__vdClearPick && __vdClearPick()") }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         if let url = navigationAction.request.url, let id = LinkRouter.youtubeID(url), navigationAction.targetFrame?.isMainFrame ?? true {
@@ -59,19 +67,33 @@ struct WebBrowserView: View {
                     Button {
                         state.path.append(.download(first))
                     } label: {
-                        Label("यह वीडियो \(state.target.hindiName) में डब करें", systemImage: "waveform.badge.plus")
+                        Label(finder.picked ? "चुनी हुई वीडियो डब करें" : "यह वीडियो \(state.target.hindiName) में डब करें", systemImage: "waveform.badge.plus")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent).tint(Theme.accent)
-                    if finder.videos.count > 1 {
-                        Text("इस पेज पर \(finder.videos.count) वीडियो मिले — पहला लिया जाएगा।").font(.caption).foregroundStyle(.secondary)
-                    }
+                    Text(finder.picked ? "आपकी चुनी हुई वीडियो ली जाएगी।" : "जो वीडियो स्क्रीन पर चल रही है वही ली जाएगी।")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else if finder.onlyStreams {
-                    Text("यह साइट वीडियो की सीधी फाइल नहीं देती। वीडियो डाउनलोड करें (या Telegram में भेजें), फिर Share → VaaniDub या “फाइल से चलाएँ”।")
+                    Text(finder.picked ? "यह वीडियो सीधी फाइल नहीं देती — डाउनलोड करके “फाइल से चलाएँ” से खोलें।"
+                                       : "यह साइट वीडियो की सीधी फाइल नहीं देती। वीडियो डाउनलोड करें (या Telegram में भेजें), फिर Share → VaaniDub या “फाइल से चलाएँ”।")
                         .font(.footnote).foregroundStyle(.white.opacity(0.85))
                 } else {
                     Text("वीडियो चलाइए — सीधी फाइल मिलते ही यहाँ “डब करें” बटन आएगा।")
                         .font(.footnote).foregroundStyle(.white.opacity(0.7))
+                }
+                // Let the person point at the exact video (useful when ads or several videos confuse the app).
+                if finder.count > 1 || finder.onlyStreams {
+                    HStack(spacing: 10) {
+                        Button { finder.pickVideo() } label: {
+                            Label(finder.picked ? "दूसरी वीडियो चुनें" : "वीडियो खुद चुनें (टैप करें)", systemImage: "hand.tap")
+                        }
+                        .buttonStyle(.bordered).tint(Theme.gold)
+                        if finder.picked {
+                            Button("अपने-आप चुनें") { finder.clearPick() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .font(.footnote)
                 }
             }
             .padding(14)

@@ -295,6 +295,8 @@ fun WebScreen(prefs: Prefs, url: String, go: (Route) -> Unit, back: () -> Unit) 
     DisposableEffect(Unit) { onDispose { live.close() } }
     val videos by finder.videos.collectAsState()
     val streams by finder.onlyStreams.collectAsState()
+    val picked by finder.picked.collectAsState()
+    val vcount by finder.count.collectAsState()
     val yt by finder.youtubeId.collectAsState()
     val active by live.active.collectAsState()
     val status by live.status.collectAsState()
@@ -316,6 +318,17 @@ fun WebScreen(prefs: Prefs, url: String, go: (Route) -> Unit, back: () -> Unit) 
                      else "इस पेज का वीडियो डाउनलोड करके भी पूरा डब हो सकता है।",
                     color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
                 warning?.let { Text("⚠ $it", color = Gold, fontSize = 13.sp) }
+            }
+            // Point at the exact video when ads / several videos confuse the app (works during live dub too).
+            if (vcount > 1 || streams) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { finder.pickVideo() }) {
+                        Text(if (picked) "दूसरी वीडियो चुनें" else "वीडियो खुद चुनें (टैप करें)")
+                    }
+                    if (picked) OutlinedButton(onClick = { finder.clearPick() }) { Text("अपने-आप") }
+                }
+                Text(if (picked) "आपकी चुनी हुई वीडियो ली जा रही है।" else "अगर यह ऐड या गलत वीडियो पकड़ ले, तो सही वीडियो पर टैप करें।",
+                    color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
             }
         }
     }
