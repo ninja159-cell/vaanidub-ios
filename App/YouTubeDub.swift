@@ -55,7 +55,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
     func configure(state: AppState) {
         target = state.target
-        if state.target == .hi && VaaniVoice.isAvailable { VaaniVoice.shared.warmUp() }
+        if state.target == .hi { VoiceLibrary.warmUp(state.voiceIDs["hi"]) }
         hinglish = state.hinglish
         muteWhileSpeaking = state.ytMuteWhileSpeaking
         engine.language = state.target

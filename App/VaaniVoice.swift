@@ -2,87 +2,76 @@ import AVFoundation
 import Foundation
 import SherpaOnnx
 
-/// VaaniDub's own Hindi voices (the 5-speaker Piper model trained for the desktop app), run on
-/// the phone with sherpa-onnx. The model files are NOT part of the public build: they are added
-/// to the app (folder "vaani") on the owner's computer before installing, or copied into the
-/// app's Documents/vaani folder. Without them the app uses the iPhone voices.
-final class VaaniVoice: @unchecked Sendable {
-    static let shared = VaaniVoice()
-
-    struct Speaker: Identifiable, Hashable { let id: Int; let name: String }
-
-    static let speakers: [Speaker] = [
-        Speaker(id: 0, name: "कहानीकार (आदमी)"),
-        Speaker(id: 1, name: "गंभीर आदमी"),
-        Speaker(id: 2, name: "जवान आदमी"),
-        Speaker(id: 3, name: "औरत"),
-        Speaker(id: 4, name: "लड़की"),
-    ]
-
-    /// Voice ids used in settings: "vaani:0" … "vaani:4".
-    static func voiceID(_ sid: Int) -> String { "vaani:\(sid)" }
-    static func sid(from voiceID: String?) -> Int? {
-        guard let v = voiceID, v.hasPrefix("vaani:") else { return nil }
-        return Int(v.dropFirst(6))
+/// Offline Piper/VITS voices run on the phone with sherpa-onnx ("voice packs").
+/// Packs are NOT part of the public build: they are added on the owner's computer before
+/// installing (folder `voices/<pack>/` inside the app, espeak data in `voices/espeak-ng-data`),
+/// or copied into Documents/voices. Without packs the app uses the iPhone voices.
+///
+/// Known packs: rohan, pratham (real recorded Hindi men), vaani (VaaniDub's own 5 voices).
+final class VoicePack: @unchecked Sendable {
+    struct Speaker: Identifiable, Hashable {
+        let id: String      // voice id used in settings, e.g. "pack:rohan:0"
+        let sid: Int
+        let name: String
     }
 
-    private let queue = DispatchQueue(label: "vaani.tts", qos: .userInitiated)
+    let name: String
+    let dir: URL
+    let dataDir: URL
+    let model: URL
+    let speakers: [Speaker]
+
+    private let queue: DispatchQueue
     private var tts: SherpaOnnxOfflineTtsWrapper?
     private var failed = false
-    // keep the C strings' Swift owners alive for as long as the engine exists
-    private var keep: [String] = []
 
-    /// The folder holding the model (*.onnx + tokens.txt + espeak-ng-data), if any.
-    static var folder: URL? {
-        var candidates: [URL] = []
-        if let b = Bundle.main.url(forResource: "vaani", withExtension: nil) { candidates.append(b) }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        candidates.append(docs.appendingPathComponent("vaani", isDirectory: true))
-        return candidates.first { dir in
-            FileManager.default.fileExists(atPath: dir.appendingPathComponent("tokens.txt").path) &&
-                FileManager.default.fileExists(atPath: dir.appendingPathComponent("espeak-ng-data").path) &&
-                modelFile(in: dir) != nil
+    init(name: String, dir: URL, dataDir: URL, model: URL) {
+        self.name = name
+        self.dir = dir
+        self.dataDir = dataDir
+        self.model = model
+        self.queue = DispatchQueue(label: "voicepack.\(name)", qos: .userInitiated)
+        self.speakers = VoicePack.speakerNames(for: name).enumerated().map {
+            Speaker(id: "pack:\(name):\($0.offset)", sid: $0.offset, name: $0.element)
         }
     }
 
-    /// Available = the model is installed and it did not crash the app the last time it loaded.
-    static var isAvailable: Bool { folder != nil && !crashedBefore }
-
-    // If the app dies while the native engine is loading, the flag stays set and the next launch
-    // falls back to the iPhone voices instead of crashing again.
-    private static let loadingKey = "vaani.loading"
-    static var crashedBefore: Bool { UserDefaults.standard.bool(forKey: loadingKey) }
-    static func resetCrashFlag() { UserDefaults.standard.set(false, forKey: loadingKey) }
-
-    private static func modelFile(in dir: URL) -> URL? {
-        let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        return items.first { $0.pathExtension.lowercased() == "onnx" }
+    static func speakerNames(for pack: String) -> [String] {
+        switch pack {
+        case "vaani": return ["वाणी · कहानीकार (आदमी)", "वाणी · गंभीर आदमी", "वाणी · जवान आदमी", "वाणी · औरत", "वाणी · लड़की"]
+        case "rohan": return ["रोहन · असली आदमी की आवाज़"]
+        case "pratham": return ["प्रथम · असली आदमी की आवाज़"]
+        default: return ["\(pack)"]
+        }
     }
 
-    /// Loads the model once (≈0.5 s). Safe to call repeatedly.
-    func warmUp() {
-        queue.async { _ = self.engine() }
-    }
+    // If the app dies while this pack's native engine loads, the flag stays set and the next
+    // launch skips the pack instead of crashing again.
+    private var loadingKey: String { "voicepack.loading.\(name)" }
+    var crashedBefore: Bool { UserDefaults.standard.bool(forKey: loadingKey) }
+    func resetCrashFlag() { UserDefaults.standard.set(false, forKey: loadingKey); failed = false }
+    var usable: Bool { !crashedBefore && !failed }
+
+    func warmUp() { queue.async { _ = self.engine() } }
 
     private func engine() -> SherpaOnnxOfflineTtsWrapper? {
         if let tts { return tts }
-        if failed { return nil }
-        guard !Self.crashedBefore, let dir = Self.folder, let model = Self.modelFile(in: dir) else { failed = true; return nil }
-        let modelPath = model.path
-        let tokens = dir.appendingPathComponent("tokens.txt").path
-        let data = dir.appendingPathComponent("espeak-ng-data").path
-        keep = [modelPath, tokens, data]
-        let vits = sherpaOnnxOfflineTtsVitsModelConfig(model: modelPath, lexicon: "", tokens: tokens, dataDir: data,
-                                                       noiseScale: 0.667, noiseScaleW: 0.8, lengthScale: 1.0)
+        if failed || crashedBefore { return nil }
+        let vits = sherpaOnnxOfflineTtsVitsModelConfig(
+            model: model.path, lexicon: "", tokens: dir.appendingPathComponent("tokens.txt").path,
+            dataDir: dataDir.path, noiseScale: 0.667, noiseScaleW: 0.8, lengthScale: 1.0)
         let modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
         var config = sherpaOnnxOfflineTtsConfig(model: modelConfig)
-        UserDefaults.standard.set(true, forKey: Self.loadingKey)
+        UserDefaults.standard.set(true, forKey: loadingKey)
         UserDefaults.standard.synchronize()
         let t = SherpaOnnxOfflineTtsWrapper(config: &config)
-        if t.tts == nil { failed = true; UserDefaults.standard.set(false, forKey: Self.loadingKey); return nil }
-        // a first test sentence: if this crashes, the flag stays set too
-        _ = t.generate(text: "नमस्ते", sid: 0, speed: 1)
-        UserDefaults.standard.set(false, forKey: Self.loadingKey)
+        guard t.tts != nil else {
+            failed = true
+            UserDefaults.standard.set(false, forKey: loadingKey)
+            return nil
+        }
+        _ = t.generate(text: "नमस्ते", sid: 0, speed: 1) // first test sentence, still guarded
+        UserDefaults.standard.set(false, forKey: loadingKey)
         tts = t
         return t
     }
@@ -100,7 +89,84 @@ final class VaaniVoice: @unchecked Sendable {
     }
 }
 
-/// Plays synthesized audio (Vaani voices) through one AVAudioEngine.
+enum VoiceLibrary {
+    /// Preferred order for the Hindi storyteller: real recorded men first.
+    static let narratorOrder = ["rohan", "pratham", "vaani"]
+
+    static let packs: [VoicePack] = discover()
+
+    private static func discover() -> [VoicePack] {
+        let fm = FileManager.default
+        var roots: [URL] = []
+        if let b = Bundle.main.url(forResource: "voices", withExtension: nil) { roots.append(b) }
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        roots.append(docs.appendingPathComponent("voices", isDirectory: true))
+        var out: [VoicePack] = []
+        for root in roots {
+            let shared = root.appendingPathComponent("espeak-ng-data")
+            let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+            for dir in dirs where dir.lastPathComponent != "espeak-ng-data" {
+                guard fm.fileExists(atPath: dir.appendingPathComponent("tokens.txt").path) else { continue }
+                let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+                guard let model = items.first(where: { $0.pathExtension.lowercased() == "onnx" }) else { continue }
+                let own = dir.appendingPathComponent("espeak-ng-data")
+                let data = fm.fileExists(atPath: own.path) ? own : shared
+                guard fm.fileExists(atPath: data.path) else { continue }
+                let name = dir.lastPathComponent.lowercased()
+                if out.contains(where: { $0.name == name }) { continue }
+                out.append(VoicePack(name: name, dir: dir, dataDir: data, model: model))
+            }
+        }
+        return out.sorted {
+            (narratorOrder.firstIndex(of: $0.name) ?? 99) < (narratorOrder.firstIndex(of: $1.name) ?? 99)
+        }
+    }
+
+    static func pack(_ name: String) -> VoicePack? { packs.first { $0.name == name && $0.usable } }
+
+    static var usablePacks: [VoicePack] { packs.filter(\.usable) }
+    static var hasHindiVoices: Bool { !usablePacks.isEmpty }
+
+    /// "pack:rohan:0" (or the older "vaani:3") -> (pack, sid)
+    static func resolve(_ id: String?) -> (VoicePack, Int)? {
+        guard let id else { return nil }
+        if id.hasPrefix("vaani:"), let sid = Int(id.dropFirst(6)), let p = pack("vaani") { return (p, sid) }
+        let parts = id.split(separator: ":")
+        guard parts.count == 3, parts[0] == "pack", let sid = Int(parts[2]), let p = pack(String(parts[1])) else { return nil }
+        return (p, sid)
+    }
+
+    /// The default Hindi storyteller: a real recorded man when available.
+    static var defaultNarrator: (VoicePack, Int)? {
+        for n in narratorOrder { if let p = pack(n) { return (p, 0) } }
+        return usablePacks.first.map { ($0, 0) }
+    }
+
+    /// Per-character choice by pitch class (deep man, young man, woman, girl).
+    static func forPitch(_ f0: Double) -> (VoicePack, Int)? {
+        switch f0 {
+        case ..<110:
+            if let p = pack("rohan") { return (p, 0) }
+            if let p = pack("vaani") { return (p, 1) }
+            if let p = pack("pratham") { return (p, 0) }
+        case ..<165:
+            if let p = pack("pratham") { return (p, 0) }
+            if let p = pack("vaani") { return (p, 2) }
+            if let p = pack("rohan") { return (p, 0) }
+        case ..<260:
+            if let p = pack("vaani") { return (p, 3) }
+        default:
+            if let p = pack("vaani") { return (p, 4) }
+        }
+        return nil
+    }
+
+    static func warmUp(_ id: String?) {
+        (resolve(id) ?? defaultNarrator)?.0.warmUp()
+    }
+}
+
+/// Plays synthesized audio through one AVAudioEngine.
 @MainActor
 final class PCMPlayer {
     private let engine = AVAudioEngine()

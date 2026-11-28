@@ -31,4 +31,4 @@ Pushing to `main` builds `.github/workflows/ios.yml` on a macOS runner and produ
 - `App/Resources/js` (copied into the app as `js/`): `tracks.js`, `captions.js` and `hinglish.js` are the desktop app's files, unchanged; `yt-hook.js` and `yt-page.js` are for the YouTube page; `web-find.js` is for other sites
 
 ## VaaniDub's own Hindi voices (private)
-The 5 Vaani voices (narrator man, deep man, young man, woman, girl) come from VaaniDub's own Piper model. That model is for personal use only, so it is **not** in this repo or in the public IPA. It is added on the owner's computer before installing (`scripts/inject_vaani.py`), into a `vaani/` folder inside the app. Without it, the app uses the iPhone voices.
+The 5 Vaani voices (narrator man, deep man, young man, woman, girl) come from VaaniDub's own Piper model. That model is for personal use only, so it is **not** in this repo or in the public IPA. It is added on the owner's computer before installing (`scripts/inject_voices.py`), into a `voices/` folder inside the app (packs: rohan, pratham — real recorded Hindi men, CC BY-NC-SA / IndicTTS licence — and vaani). Without it, the app uses the iPhone voices.

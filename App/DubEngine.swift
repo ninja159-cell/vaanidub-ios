@@ -49,7 +49,7 @@ enum VoiceCatalog {
 /// Speaks dub lines in time with a playing video: picks the line for the current time,
 /// fits its speed into the gap, lowers the original audio while it talks, and slows the video
 /// a little when the dub falls behind. Hindi uses VaaniDub's own voices when the model is
-/// installed (male narrator by default), otherwise the iPhone voices.
+/// installed (a real recorded man as narrator by default), otherwise the iPhone voices.
 @MainActor
 final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var lines: [DubLine] = []
@@ -160,7 +160,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     // MARK: speaking
 
     private enum Voice {
-        case vaani(Int)
+        case pack(VoicePack, Int)
         case system(AVSpeechSynthesisVoice?, Float)
     }
 
@@ -176,9 +176,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         let token = speakToken
 
         switch chooseVoice(for: line) {
-        case .vaani(let sid):
+        case .pack(let pack, let sid):
             Task { @MainActor in
-                let audio = await VaaniVoice.shared.synthesize(line.text, sid: sid, speed: Float(factor))
+                let audio = await pack.synthesize(line.text, sid: sid, speed: Float(factor))
                 guard token == self.speakToken else { return }
                 guard let audio else {
                     self.speakSystem(line.text, voice: self.systemVoices().first, pitch: 1, factor: factor)
@@ -211,18 +211,11 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func chooseVoice(for line: DubLine) -> Voice {
         let all = systemVoices()
-        let vaaniOK = language == .hi && VaaniVoice.isAvailable
+        let packsOK = language == .hi && VoiceLibrary.hasHindiVoices
         let preferredSystem = preferredVoiceID.flatMap { id in all.first { $0.identifier == id } }
 
         if voiceMode == .perChar, let f0 = line.pitch {
-            if vaaniOK {
-                switch f0 {
-                case ..<110: return .vaani(1)
-                case ..<165: return .vaani(2)
-                case ..<260: return .vaani(3)
-                default: return .vaani(4)
-                }
-            }
+            if packsOK, let v = VoiceLibrary.forPitch(f0) { return .pack(v.0, v.1) }
             let male = all.first { $0.gender == .male }
             let female = all.first { $0.gender == .female }
             let fallback = preferredSystem ?? female ?? male ?? all.first
@@ -233,9 +226,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             default: return female.map { .system($0, 1.25) } ?? .system(fallback, 1.45)
             }
         }
-        if vaaniOK {
-            if let sid = VaaniVoice.sid(from: preferredVoiceID) { return .vaani(sid) }
-            if preferredSystem == nil { return .vaani(0) } // default: the male storyteller
+        if packsOK {
+            if let v = VoiceLibrary.resolve(preferredVoiceID) { return .pack(v.0, v.1) }
+            if preferredSystem == nil, let v = VoiceLibrary.defaultNarrator { return .pack(v.0, v.1) }
         }
         return .system(preferredSystem ?? all.first, 1.0)
     }

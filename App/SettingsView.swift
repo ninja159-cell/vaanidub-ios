@@ -25,31 +25,29 @@ struct SettingsView: View {
 
                 Section {
                     let voices = VoiceCatalog.voices(for: state.target)
-                    let vaani = state.target == .hi && VaaniVoice.isAvailable
+                    let packs = state.target == .hi ? VoiceLibrary.usablePacks : []
                     Picker("आवाज़", selection: Binding(
                         get: { state.voiceIDs[state.target.rawValue] ?? "" },
                         set: { state.voiceIDs[state.target.rawValue] = $0 })) {
-                        Text(vaani ? "अपने आप (वाणी – कहानीकार आदमी)" : "अपने आप (सबसे अच्छी)").tag("")
-                        if vaani {
-                            ForEach(VaaniVoice.speakers) { sp in
-                                Text("वाणी · \(sp.name)").tag(VaaniVoice.voiceID(sp.id))
-                            }
+                        Text(defaultLabel).tag("")
+                        ForEach(packs, id: \.name) { p in
+                            ForEach(p.speakers) { sp in Text(sp.name).tag(sp.id) }
                         }
                         ForEach(voices, id: \.identifier) { v in
                             Text("iPhone · \(v.name) · \(VoiceCatalog.qualityName(v)) \(VoiceCatalog.genderName(v))").tag(v.identifier)
                         }
                     }
                     Button("आवाज़ सुनें") { preview() }
-                    if state.target == .hi && VaaniVoice.folder != nil && VaaniVoice.crashedBefore {
-                        Button("वाणी की आवाज़ें फिर से आज़माएँ") { VaaniVoice.resetCrashFlag() }
+                    if state.target == .hi && VoiceLibrary.packs.contains(where: { $0.crashedBefore }) {
+                        Button("बंद हुई आवाज़ें फिर से आज़माएँ") { VoiceLibrary.packs.forEach { $0.resetCrashFlag() } }
                     }
                 } header: {
                     Text("\(state.target.hindiName) की आवाज़ (कहानीकार)")
                 } footer: {
                     if state.target == .hi {
-                        Text(VaaniVoice.isAvailable
-                             ? "वाणी की 5 असली-जैसी आवाज़ें लगी हैं: कहानीकार आदमी, गंभीर आदमी, जवान आदमी, औरत, लड़की। “किरदार के हिसाब से” में ये अपने आप चुनी जाती हैं।"
-                             : "वाणी की आवाज़ें इस ऐप में नहीं लगीं — iPhone की आवाज़ इस्तेमाल हो रही है।")
+                        Text(VoiceLibrary.hasHindiVoices
+                             ? "रोहन और प्रथम असली आदमियों की रिकॉर्डिंग से बनी आवाज़ें हैं। “किरदार के हिसाब से” में आदमी/औरत/लड़की की आवाज़ अपने आप चुनी जाती है।"
+                             : "फोन वाली आवाज़ें इस ऐप में नहीं लगीं — iPhone की आवाज़ इस्तेमाल हो रही है।")
                     } else {
                         Text("और अच्छी आवाज़ें: iPhone Settings → Accessibility → Spoken Content → Voices → \(state.target.hindiName) → “Enhanced/Premium” आवाज़ डाउनलोड करें। पुरुष/महिला आवाज़ यहीं चुनें।")
                     }
@@ -91,6 +89,13 @@ struct SettingsView: View {
         .preferredColorScheme(.dark)
     }
 
+    private var defaultLabel: String {
+        if state.target == .hi, let v = VoiceLibrary.defaultNarrator {
+            return "अपने आप (\(v.0.speakers[min(v.1, v.0.speakers.count - 1)].name))"
+        }
+        return "अपने आप (सबसे अच्छी)"
+    }
+
     private func preview() {
         let samples: [DubLanguage: String] = [
             .hi: "नमस्ते दोस्तों, आज हम एक नई कहानी शुरू करते हैं।",
@@ -102,11 +107,11 @@ struct SettingsView: View {
         let id = state.voiceIDs[state.target.rawValue] ?? ""
         previewSynth.stopSpeaking(at: .immediate)
         previewPCM.stop()
-        let vaaniSid: Int? = state.target == .hi && VaaniVoice.isAvailable
-            ? (VaaniVoice.sid(from: id) ?? (id.isEmpty ? 0 : nil)) : nil
-        if let sid = vaaniSid {
+        let packVoice: (VoicePack, Int)? = state.target == .hi
+            ? (VoiceLibrary.resolve(id) ?? (id.isEmpty ? VoiceLibrary.defaultNarrator : nil)) : nil
+        if let pv = packVoice {
             Task { @MainActor in
-                if let a = await VaaniVoice.shared.synthesize(text, sid: sid, speed: 1) {
+                if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1) {
                     previewPCM.play(a.samples, sampleRate: a.sampleRate) {}
                 }
             }
