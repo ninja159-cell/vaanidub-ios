@@ -28,10 +28,14 @@ final class LocalDubSession: ObservableObject, DubPlayback {
     @Published var warning: String?
     @Published var error: String?
     @Published var duration: Double = 0
+    @Published var currentTime: Double = 0
+    @Published var playingNow = false
     @Published var processedUntil: Double = 0
     @Published var finished = false
     @Published var waiting = true
     @Published var sourceLanguage: String?
+    @Published var dubEnabled = true
+    @Published var userSpeed: Float = 1.0
 
     private var timeObserver: Any?
     private var work: Task<Void, Never>?
@@ -109,22 +113,73 @@ final class LocalDubSession: ObservableObject, DubPlayback {
     // MARK: playback helpers
 
     private var isPlaying: Bool { player.timeControlStatus == .playing || player.rate > 0 }
+    private var effectiveRate: Float { max(0.25, min(3.0, currentRate * userSpeed)) }
 
     private func onTick(_ t: Double) {
         guard t.isFinite else { return }
-        if !finished && t > processedUntil - 0.5 && isPlaying {
-            player.pause()
-            waiting = true
+        currentTime = max(0, t)
+        let pl = isPlaying
+        if playingNow != pl { playingNow = pl }
+        if duration <= 0, let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 {
+            duration = d
         }
-        if waiting && (finished || processedUntil > t + 6) {
+        if dubEnabled {
+            if !finished && t > processedUntil - 0.5 && pl {
+                player.pause()
+                waiting = true
+            }
+            if waiting && (finished || processedUntil > t + 6) {
+                waiting = false
+                if !userPaused { player.playImmediately(atRate: effectiveRate) }
+            }
+            engine.tick(time: t, playing: isPlaying)
+        } else if waiting {
             waiting = false
-            if !userPaused { player.playImmediately(atRate: currentRate) }
+            if !userPaused { player.playImmediately(atRate: effectiveRate) }
         }
-        engine.tick(time: t, playing: isPlaying)
     }
 
     func userTogglePlay() {
-        if isPlaying { player.pause(); userPaused = true } else { userPaused = false; player.playImmediately(atRate: currentRate) }
+        if isPlaying {
+            player.pause()
+            userPaused = true
+            playingNow = false
+        } else {
+            userPaused = false
+            player.playImmediately(atRate: effectiveRate)
+            playingNow = true
+        }
+    }
+
+    func skip(by seconds: Double) {
+        let targetSec = max(0, min(duration > 0 ? duration : Double.greatestFiniteMagnitude, currentTime + seconds))
+        player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600))
+        currentTime = targetSec
+    }
+
+    func seek(to fraction: Double) {
+        guard duration > 0 else { return }
+        let targetSec = max(0, min(duration, fraction * duration))
+        player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600))
+        currentTime = targetSec
+    }
+
+    func setDubEnabled(_ enabled: Bool, state: AppState) {
+        dubEnabled = enabled
+        if !enabled {
+            engine.stop()
+            fadeTimer?.invalidate()
+            player.volume = 1
+            currentRate = 1
+            if isPlaying { player.rate = effectiveRate }
+        } else if work == nil && engine.lines.isEmpty && !usingCaptions {
+            start(state: state)
+        }
+    }
+
+    func setUserSpeed(_ speed: Float) {
+        userSpeed = speed
+        if isPlaying { player.rate = effectiveRate }
     }
 
     private var fadeFrom: Float = 1
@@ -132,9 +187,10 @@ final class LocalDubSession: ObservableObject, DubPlayback {
     private var fadeStep = 0
 
     func setOriginalLevel(_ level: Float) {
+        let targetLevel = dubEnabled ? level : 1
         fadeTimer?.invalidate()
         fadeFrom = player.volume
-        fadeTo = level
+        fadeTo = targetLevel
         fadeStep = 0
         fadeTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] tm in
             MainActor.assumeIsolated {
@@ -149,7 +205,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
 
     func setRate(_ rate: Float) {
         currentRate = rate
-        if isPlaying { player.rate = rate }
+        if isPlaying { player.rate = effectiveRate }
     }
 
     // MARK: pipeline

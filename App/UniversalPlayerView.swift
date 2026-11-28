@@ -26,6 +26,7 @@ struct VLCPlayerScreen: View {
     @State private var showSource = false
     @State private var showControls = true
     @State private var isFullScreen = false
+    @State private var orbPanelOpen = false
     @State private var hideTask: Task<Void, Never>?
 
     init(url: URL) {
@@ -75,6 +76,17 @@ struct VLCPlayerScreen: View {
                     ForEach(DubLanguage.allCases, id: \.self) { l in Text(l.hindiName).tag(l) }
                 }
 
+                Picker("स्पीड (Speed)", selection: Binding(
+                    get: { session.userSpeed },
+                    set: { session.setUserSpeed($0) }
+                )) {
+                    Text("0.75×").tag(Float(0.75))
+                    Text("1×").tag(Float(1.0))
+                    Text("1.25×").tag(Float(1.25))
+                    Text("1.5×").tag(Float(1.5))
+                    Text("2×").tag(Float(2.0))
+                }
+
                 if session.audioTracks.count > 1 {
                     Picker("वीडियो ऑडियो ट्रैक", selection: Binding(
                         get: { session.selectedAudioTrack },
@@ -116,7 +128,7 @@ struct VLCPlayerScreen: View {
                 Color.black.ignoresSafeArea()
                 videoPlayerArea(fullScreen: true)
                     .ignoresSafeArea()
-                if let line = session.engine.current, session.dubEnabled {
+                if session.showCaptionsOverlay, let line = session.engine.current, session.dubEnabled {
                     VStack {
                         Spacer()
                         Text(line.text)
@@ -130,6 +142,24 @@ struct VLCPlayerScreen: View {
                     }
                     .allowsHitTesting(false)
                 }
+
+                FullscreenAssistantOrb(
+                    controlsVisible: showControls,
+                    panelOpen: $orbPanelOpen,
+                    dubEnabled: session.dubEnabled,
+                    onToggleDub: { session.setDubEnabled($0, state: state) },
+                    dubLanguage: state.target,
+                    onSelectLanguage: { newLang in
+                        state.target = newLang
+                        session.restart(state: state)
+                    },
+                    captionsEnabled: session.showCaptionsOverlay,
+                    onToggleCaptions: { session.setCaptionsOverlay($0) },
+                    playbackSpeed: session.userSpeed,
+                    onSelectSpeed: { session.setUserSpeed($0) },
+                    statusText: !session.status.isEmpty ? session.status : (session.dubEnabled ? "डब चालू · \(state.target.hindiName)" : "डब बंद"),
+                    onInteract: { scheduleHideControls() }
+                )
             }
             .keepScreenAwake()
         }
@@ -174,7 +204,11 @@ struct VLCPlayerScreen: View {
             Color.black.opacity(0.38)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.18)) { showControls = false }
+                    if orbPanelOpen {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) { orbPanelOpen = false }
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) { showControls = false }
+                    }
                 }
 
             HStack(spacing: 38) {
@@ -210,6 +244,7 @@ struct VLCPlayerScreen: View {
                 if fullScreen {
                     HStack {
                         Button {
+                            orbPanelOpen = false
                             isFullScreen = false
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -248,6 +283,7 @@ struct VLCPlayerScreen: View {
                         .foregroundStyle(.white)
 
                     Button {
+                        orbPanelOpen = false
                         isFullScreen.toggle()
                         scheduleHideControls()
                     } label: {
@@ -267,7 +303,7 @@ struct VLCPlayerScreen: View {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled, session.isPlaying, !session.isScrubbing else { return }
+            guard !Task.isCancelled, session.isPlaying, !session.isScrubbing, !orbPanelOpen else { return }
             withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
         }
     }
@@ -335,6 +371,8 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     @Published var sourceLanguage: String?
     @Published var usingCaptions = false
     @Published var dubEnabled = true
+    @Published var userSpeed: Float = 1.0
+    @Published var showCaptionsOverlay = true
 
     @Published var audioTracks: [TrackItem] = []
     @Published var selectedAudioTrack: Int = -1
@@ -461,9 +499,29 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             audioExtractor?.cancel(); audioExtractor = nil
             engine.stop()
             applyVolumeImmediate(1.0)
-            if abs(player.rate - 1.0) > 0.01 { player.rate = 1.0 }
+            currentRate = 1.0
+            applyEffectiveRate()
         } else if engine.lines.isEmpty {
             restart(state: state)
+        }
+    }
+
+    func setUserSpeed(_ speed: Float) {
+        userSpeed = speed
+        applyEffectiveRate()
+    }
+
+    func setCaptionsOverlay(_ enabled: Bool) {
+        showCaptionsOverlay = enabled
+        if !enabled && selectedSubtitleTrack != -1 {
+            selectSubtitleTrack(-1)
+        }
+    }
+
+    private func applyEffectiveRate() {
+        let targetRate = max(0.25, min(3.0, currentRate * userSpeed))
+        if abs(player.rate - targetRate) > 0.01 {
+            player.rate = targetRate
         }
     }
 
@@ -493,7 +551,7 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
                 engine.stop()
             }
             _ = player.play()
-            if abs(currentRate - 1.0) > 0.01 { player.rate = currentRate }
+            applyEffectiveRate()
             isPlaying = true
         }
     }
@@ -645,7 +703,7 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     func setRate(_ rate: Float) {
         currentRate = rate
         if player.isPlaying {
-            player.rate = rate
+            applyEffectiveRate()
         }
     }
 
@@ -885,21 +943,35 @@ final class VLCAudioExtractor {
         let okWav = try await runSout(
             input: url,
             output: wavURL,
-            sout: "#transcode{acodec=s16l,channels=1,samplerate=16000}:standard{access=file,mux=wav,dst=\(wavURL.path)}"
+            sout: "#transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:standard{access=file,mux=wav,dst=\(wavURL.path)}"
         )
         if okWav, let samples = try? await Self.readPCM16Wav(url: wavURL), !samples.isEmpty {
             return samples
         }
         if cancelled || Task.isCancelled { throw CancellationError() }
 
-        // 3. Secondary container fallback: AAC in MP4 -> AVAssetReader
+        // 3. Secondary container fallback: AAC in MPEG-TS (MobileVLCKit's most resilient iOS muxer) -> AVAssetReader
+        let tsURL = tmp.appendingPathComponent("vd_vlc_\(UUID().uuidString).ts")
+        defer { try? FileManager.default.removeItem(at: tsURL) }
+
+        let okTS = try await runSout(
+            input: url,
+            output: tsURL,
+            sout: "#transcode{vcodec=none,acodec=mp4a,ab=96,channels=1,samplerate=16000}:file{dst=\(tsURL.path),mux=ts}"
+        )
+        if okTS, let samples = try? await AudioExtractor.extract16kMono(url: tsURL), !samples.isEmpty {
+            return samples
+        }
+        if cancelled || Task.isCancelled { throw CancellationError() }
+
+        // 4. Tertiary container fallback: AAC in MP4 -> AVAssetReader
         let m4aURL = tmp.appendingPathComponent("vd_vlc_\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: m4aURL) }
 
         let okM4A = try await runSout(
             input: url,
             output: m4aURL,
-            sout: "#transcode{acodec=mp4a,ab=96,channels=1,samplerate=16000}:standard{access=file,mux=mp4,dst=\(m4aURL.path)}"
+            sout: "#transcode{vcodec=none,acodec=mp4a,ab=96,channels=1,samplerate=16000}:standard{access=file,mux=mp4,dst=\(m4aURL.path)}"
         )
         if okM4A {
             return try await AudioExtractor.extract16kMono(url: m4aURL)
@@ -945,20 +1017,28 @@ final class VLCAudioExtractor {
             }
 
             if st == .ended {
+                p.stop()
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 return sz > 128
             }
             if st == .error {
+                p.stop()
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 return sz > 4096
             }
             if st == .stopped && (sawActive || ticks > 8) {
+                try? await Task.sleep(nanoseconds: 100_000_000)
                 return sz > 128
             }
             // Fail fast if nothing is written after 6 seconds so we can try the secondary mux
             if ticks >= 24 && sz <= 44 {
+                p.stop()
                 return false
             }
             // Guard against stuck stream at EOF after data stopped growing for 8 seconds
             if sz > 4096 && stagnantTicks >= 32 && !p.isPlaying {
+                p.stop()
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 return true
             }
         }

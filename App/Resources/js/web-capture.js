@@ -1,37 +1,332 @@
-// Live dub for any website (Instagram, Facebook, …): the playing <video>'s sound is routed through
-// Web Audio inside the page, down-sampled to 16 kHz and handed to the app in small chunks, so the
-// app can listen and dub while the person watches. Nothing is downloaded or saved.
+// Live dub + fullscreen assistant orb for any website (main frame + iframes):
+// 1. Detects subtitles from HTML5 <video>.textTracks, intercepted .vtt/.srt files, AND custom DOM
+//    caption overlays (Video.js, JWPlayer, Plyr, Shaka, Artplayer, etc.) and posts live cues to the app.
+// 2. Broadcasts start/stop/gain/rate/panel state across cross-origin iframes via postMessage.
+// 3. Provides a draggable, auto-hiding floating assistant orb + slide-out control panel in fullscreen.
+// 4. Preserves Web Audio 16 kHz PCM capture on Android when a video has no captions.
 (function () {
   if (window.__vdCap) return;
-  var post = function (m) { try { window.webkit.messageHandlers.vdweb.postMessage(m); } catch (e) {} };
-  var ctx = null, on = false, gainValue = 1, current = null;
-  var attached = new WeakMap(); // video -> {gain}
-  var audioFailed = new WeakSet(); // videos whose audio can't be captured (cross-origin, iOS) — captions still work
-  var captionsActive = false;   // true once we're reading the video's own subtitles
 
+  var isAndroid = !!window.VDAndroid;
+  var post = function (m) {
+    try { window.webkit.messageHandlers.vdweb.postMessage(m); } catch (e) {}
+  };
+
+  var ctx = null, on = false, gainValue = 1, userSpeed = 1, engineRate = 1, current = null;
+  var showCaptions = true;
+  var panelState = { on: false, lang: 'hi', captions: true, speed: 1, status: '', line: '' };
+  var attached = new WeakMap();
+  var audioFailed = new WeakSet();
+  var captionsActive = false;
+
+  // Store intercepted .vtt / .srt cue lists so even custom JS players have exact cue timestamps.
+  var parsedTracks = []; // [{ url, lang, cues: [{start, end, text}] }]
+  var seenSubUrls = {};
+  var emittedCues = {};  // dedupe key -> timestamp
+
+  function broadcastFrames(cmd) {
+    for (var i = 0; i < window.frames.length; i++) {
+      try { window.frames[i].postMessage({ __vdCapCmd: cmd }, '*'); } catch (e) {}
+    }
+  }
+
+  function stripTags(raw) {
+    return String(raw || '')
+      .replace(/\\N|\\n/g, ' ')
+      .replace(/\{[^}]*\}/g, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function parseTime(s) {
+    var t = String(s || '').trim().replace(',', '.');
+    var p = t.split(':');
+    if (p.length === 3) return (+p[0]) * 3600 + (+p[1]) * 60 + (+p[2]);
+    if (p.length === 2) return (+p[0]) * 60 + (+p[1]);
+    return NaN;
+  }
+
+  function parseVttOrSrt(text, url, langHint) {
+    if (!text || text.length < 10) return;
+    var lines = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    var cues = [];
+    var lang = langHint || '';
+    for (var i = 0; i < Math.min(lines.length, 8); i++) {
+      var lm = lines[i].match(/^Language:\s*([a-zA-Z-]+)/i);
+      if (lm) lang = lm[1];
+    }
+    var idx = 0;
+    while (idx < lines.length) {
+      var l = lines[idx].trim();
+      if (l.indexOf('-->') > 0) {
+        var parts = l.split('-->');
+        var st = parseTime(parts[0]);
+        var en = parseTime((parts[1] || '').trim().split(/\s+/)[0]);
+        idx++;
+        var body = [];
+        while (idx < lines.length && lines[idx].trim() !== '') {
+          body.push(lines[idx]);
+          idx++;
+        }
+        var clean = stripTags(body.join(' '));
+        if (clean && isFinite(st) && isFinite(en) && en > st) {
+          cues.push({ start: st, end: en, text: clean });
+        }
+        continue;
+      }
+      idx++;
+    }
+    if (cues.length) {
+      parsedTracks.unshift({ url: url || '', lang: lang, cues: cues });
+      if (parsedTracks.length > 6) parsedTracks.pop();
+      if (!captionsActive) {
+        captionsActive = true;
+        post({ type: 'capmode', on: true, lang: lang });
+      }
+    }
+  }
+
+  function looksLikeSubUrl(u) {
+    return /\.(vtt|srt|webvtt)(\?|#|$)/i.test(u || '') || /[?&](format|fmt)=(vtt|srv3|srt)/i.test(u || '');
+  }
+
+  // Intercept .vtt / .srt network responses so custom players (Shaka, hls.js, JWPlayer, etc.) work seamlessly.
+  try {
+    var origFetch = window.fetch;
+    if (origFetch) {
+      window.fetch = function () {
+        var a0 = arguments[0];
+        var reqUrl = typeof a0 === 'string' ? a0 : (a0 && a0.url) || '';
+        var p = origFetch.apply(this, arguments);
+        if (looksLikeSubUrl(reqUrl) && !seenSubUrls[reqUrl]) {
+          seenSubUrls[reqUrl] = 1;
+          p.then(function (r) {
+            try { return r.clone().text(); } catch (e) { return ''; }
+          }).then(function (txt) {
+            if (txt && (txt.indexOf('-->') > 0)) parseVttOrSrt(txt, reqUrl, '');
+          }).catch(function () {});
+        }
+        return p;
+      };
+    }
+  } catch (e) {}
+
+  try {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) {
+      this.__vdSubUrl = typeof u === 'string' ? u : String(u || '');
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      var xhr = this;
+      var u = xhr.__vdSubUrl || '';
+      if (looksLikeSubUrl(u) && !seenSubUrls[u]) {
+        seenSubUrls[u] = 1;
+        xhr.addEventListener('load', function () {
+          try {
+            var txt = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+            if (txt && txt.indexOf('-->') > 0) parseVttOrSrt(txt, u, '');
+          } catch (e) {}
+        });
+      }
+      return origSend.apply(this, arguments);
+    };
+  } catch (e) {}
+
+  function emitCue(start, end, rawText, lang) {
+    var text = stripTags(rawText);
+    if (!text) return;
+    var s = isFinite(start) ? Math.max(0, start) : (current ? current.currentTime || 0 : 0);
+    var e = isFinite(end) && end > s ? end : (s + Math.max(2.2, text.length / 13));
+    var key = Math.round(s * 4) + '|' + text;
+    if (emittedCues[key]) return;
+    emittedCues[key] = Date.now();
+    if (!captionsActive) {
+      captionsActive = true;
+      post({ type: 'capmode', on: true, lang: lang || '' });
+    }
+    post({ type: 'cue', start: s, end: e, text: text, lang: lang || '' });
+  }
+
+  // Also fetch <track src="...vtt"> elements directly when accessible
+  var checkedTrackEls = new WeakSet();
+  function inspectTrackElements(v) {
+    var els = v.querySelectorAll ? v.querySelectorAll('track') : [];
+    for (var i = 0; i < els.length; i++) {
+      var tr = els[i];
+      if (checkedTrackEls.has(tr)) continue;
+      checkedTrackEls.add(tr);
+      var kind = (tr.kind || 'subtitles').toLowerCase();
+      if (kind !== 'subtitles' && kind !== 'captions' && kind !== '') continue;
+      var src = tr.src || tr.getAttribute('src');
+      var srclang = tr.srclang || tr.getAttribute('srclang') || tr.label || '';
+      if (src && !seenSubUrls[src]) {
+        seenSubUrls[src] = 1;
+        try {
+          fetch(src, { credentials: 'include' })
+            .then(function (r) { return r.ok ? r.text() : ''; })
+            .then(function (txt) { if (txt && txt.indexOf('-->') > 0) parseVttOrSrt(txt, src, srclang); })
+            .catch(function () {});
+        } catch (e) {}
+      }
+    }
+  }
+
+  // Layer 1: HTML5 v.textTracks (both cuechange listener AND activeCues/cues polling for WebKit HLS)
+  var hookedTracks = new WeakSet();
+  function pickBestTextTrack(tt) {
+    if (!tt || !tt.length) return null;
+    var best = null, bestScore = -1;
+    var targetCode = (panelState.lang || 'hi').toLowerCase();
+    for (var i = 0; i < tt.length; i++) {
+      var t = tt[i];
+      var k = String(t.kind || '').toLowerCase();
+      if (k === 'chapters' || k === 'metadata') continue;
+      var sc = 10;
+      if (k === 'subtitles' || k === 'captions') sc += 30;
+      if (t.mode === 'showing') sc += 50;
+      else if (t.mode === 'hidden') sc += 25;
+      if (t.cues && t.cues.length > 0) sc += 40;
+      var l = String(t.language || t.label || '').toLowerCase();
+      if (l.indexOf(targetCode) === 0) sc += 35;
+      else if (l.indexOf('en') === 0 || l.indexOf('english') >= 0) sc += 20;
+      if (sc > bestScore) { bestScore = sc; best = t; }
+    }
+    return best;
+  }
+
+  function watchCaptions(v) {
+    inspectTrackElements(v);
+    var tt = v.textTracks;
+    var track = pickBestTextTrack(tt);
+    if (track) {
+      // Enable disabled subtitle track so WebKit actually loads its .vtt / HLS subtitle fragments!
+      if (track.mode === 'disabled') {
+        try { track.mode = showCaptions ? 'showing' : 'hidden'; } catch (e) {}
+      }
+      var lang = track.language || track.label || '';
+      if (!hookedTracks.has(track)) {
+        hookedTracks.add(track);
+        captionsActive = true;
+        post({ type: 'capmode', on: true, lang: lang });
+        track.addEventListener('cuechange', function () {
+          if (!on) return;
+          readActiveFromTrack(track, lang);
+        });
+      }
+      if (on) {
+        readActiveFromTrack(track, lang);
+        // Pre-feed upcoming cues within the next 2.0s so translation finishes ahead of speech!
+        if (track.cues && track.cues.length) {
+          var now = v.currentTime || 0;
+          for (var ci = 0; ci < track.cues.length; ci++) {
+            var c = track.cues[ci];
+            if (c.startTime >= now - 0.3 && c.startTime <= now + 2.0 && c.endTime > now) {
+              emitCue(c.startTime, c.endTime, c.text, lang);
+            }
+          }
+        }
+      }
+    }
+
+    // Layer 2: Check intercepted .vtt / .srt cue lists
+    if (on && parsedTracks.length) {
+      var tNow = v.currentTime || 0;
+      var pt = parsedTracks[0];
+      for (var k = 0; k < pt.cues.length; k++) {
+        var cue = pt.cues[k];
+        if (cue.start <= tNow + 1.5 && cue.end > tNow + 0.15) {
+          emitCue(cue.start, cue.end, cue.text, pt.lang);
+        }
+      }
+    }
+
+    // Layer 3: Custom DOM subtitle overlay fallback (Video.js, JWPlayer, Plyr, Shaka, Artplayer, etc.)
+    if (on) pollDomCaptions(v);
+  }
+
+  function readActiveFromTrack(track, lang) {
+    var ac = track.activeCues;
+    if (!ac || !ac.length) return;
+    var parts = [];
+    var minStart = Infinity, maxEnd = 0;
+    for (var i = 0; i < ac.length; i++) {
+      var txt = stripTags(ac[i].text || '');
+      if (txt) parts.push(txt);
+      if (isFinite(ac[i].startTime) && ac[i].startTime < minStart) minStart = ac[i].startTime;
+      if (isFinite(ac[i].endTime) && ac[i].endTime > maxEnd) maxEnd = ac[i].endTime;
+    }
+    var joined = parts.join(' ').trim();
+    if (joined) emitCue(minStart, maxEnd, joined, lang);
+  }
+
+  var domSelectors = [
+    '.vjs-text-track-display',
+    '.jw-captions',
+    '.jw-text-track-container',
+    '.plyr__captions',
+    '.shaka-text-container',
+    '.mejs__captions-text',
+    '.art-subtitle',
+    '.dplayer-subtitle',
+    '.fp-captions',
+    '[class*="subtitle-text" i]',
+    '[class*="caption-text" i]',
+    '[class*="captions-display" i]',
+    '[data-testid*="caption" i]',
+    '[data-testid*="subtitle" i]'
+  ].join(',');
+
+  var lastDomText = '';
+  function pollDomCaptions(v) {
+    if (v.paused || v.ended) return;
+    var nodes = document.querySelectorAll(domSelectors);
+    if (!nodes.length) return;
+    var vr = v.getBoundingClientRect();
+    if (vr.width * vr.height < 400) return;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.id === 'vd-fs-caption' || (panel && panel.contains(el))) continue;
+      var st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+      var txt = stripTags(el.innerText || el.textContent || '');
+      if (!txt || txt.length > 260) continue;
+      if (txt !== lastDomText) {
+        lastDomText = txt;
+        var now = v.currentTime || 0;
+        emitCue(now, now + Math.max(2.4, txt.length / 13), txt, '');
+      }
+      return;
+    }
+  }
+
+  // Web Audio PCM path (used on Android only when no captions exist; skipped on iOS so AudioContext
+  // never suspends or silences cross-origin WKWebView <video> playback).
   function b64(int16) {
     var bytes = new Uint8Array(int16.buffer), s = '';
     for (var i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(s);
   }
-
   function unmute(v) {
     if (v.muted) v.muted = false;
     if (v.volume === 0) v.volume = 1;
   }
-
-  function attach(v) {
-    // Even if we can't capture the audio, keep tracking this video so captions, timing and ducking
-    // still work (caption-based dub needs no audio at all).
-    if (attached.has(v) || audioFailed.has(v)) { current = v; return; }
+  function attachAudioIfNeeded(v) {
+    current = v;
+    if (!isAndroid || captionsActive) return;
+    if (attached.has(v) || audioFailed.has(v)) return;
     try {
       ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
       if (ctx.state === 'suspended') ctx.resume();
-      // A muted <video> feeds silence into Web Audio, and Instagram/Facebook start reels muted and
-      // re-mute them on their own. While listening we keep the element unmuted; what the person
-      // actually hears is set by our gain node (the app's "original sound" slider).
       unmute(v);
-      v.addEventListener('volumechange', function () { if (on && v === current) unmute(v); });
       var src = ctx.createMediaElementSource(v);
       var gain = ctx.createGain();
       gain.gain.value = gainValue;
@@ -47,140 +342,405 @@
         var out = new Int16Array(n);
         for (var i = 0; i < n; i++) {
           var p = carry + i * ratio, a = Math.floor(p);
-          var s = x[a];
-          out[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767)));
+          out[i] = Math.max(-32768, Math.min(32767, Math.round(x[a] * 32767)));
         }
-        carry = (carry + n * ratio) - x.length;
-        if (carry < 0) carry = 0;
+        carry = Math.max(0, (carry + n * ratio) - x.length);
         post({ type: 'pcm', t: v.currentTime, data: b64(out) });
       };
       attached.set(v, { gain: gain });
-      current = v;
       post({ type: 'attached', duration: v.duration || 0 });
     } catch (e) {
       audioFailed.add(v);
-      current = v;                 // still the chosen video — captions/ticks keep flowing
-      post({ type: 'capfail', message: String(e) });
     }
   }
 
-  // If the element was routed into Web Audio while the context was still suspended, the video can
-  // freeze on one frame even though it reports "playing". Seen on Instagram in testing; a resume plus
-  // pause/play gets it moving again.
-  var lastT = -1, stuckFor = 0;
-  function watchdog(c) {
-    if (!on || c.paused || c.ended || c.readyState < 2) { stuckFor = 0; lastT = c.currentTime; return; }
-    if (Math.abs(c.currentTime - lastT) < 0.01) stuckFor += 150; else stuckFor = 0;
-    lastT = c.currentTime;
-    if (stuckFor >= 1200) {
-      stuckFor = 0;
-      if (ctx && ctx.state === 'suspended') ctx.resume();
-      c.pause();
-      setTimeout(function () { var p = c.play(); if (p && p.catch) p.catch(function () {}); }, 50);
-      post({ type: 'kick', t: c.currentTime });
+  function applyEffectiveRate(v) {
+    if (!v) return;
+    var target = Math.max(0.25, Math.min(3.0, userSpeed * engineRate));
+    if (Math.abs((v.playbackRate || 1) - target) > 0.01) {
+      try { v.playbackRate = target; } catch (e) {}
     }
-  }
-
-  // If the chosen video carries its own subtitles, read them and hand the app the text the instant
-  // it appears — then it can dub straight from the captions, no listening or downloading needed.
-  var capTrack = null, capVideo = null;
-  function watchCaptions(v) {
-    var tt = v.textTracks;
-    if (!tt || !tt.length) return;
-    var track = null;
-    for (var i = 0; i < tt.length; i++) if (tt[i].mode === 'showing') { track = tt[i]; break; }
-    if (!track) for (var j = 0; j < tt.length; j++) {
-      var k = tt[j].kind;
-      if ((tt[j].cues && tt[j].cues.length) || k === 'subtitles' || k === 'captions') { track = tt[j]; break; }
-    }
-    if (!track || (track === capTrack && v === capVideo)) return;
-    capTrack = track; capVideo = v;
-    try { track.mode = 'hidden'; } catch (e) {}   // cues fire; we show our own dubbed line instead
-    captionsActive = true;
-    var lang = track.language || '';
-    post({ type: 'capmode', on: true, lang: lang });
-    track.addEventListener('cuechange', function () {
-      if (!on) return;
-      var ac = track.activeCues;
-      if (!ac || !ac.length) return;
-      var parts = [];
-      for (var i = 0; i < ac.length; i++) parts.push(String(ac[i].text || '').replace(/<[^>]+>/g, '').trim());
-      var last = ac[ac.length - 1];
-      var text = parts.join(' ').trim();
-      if (text) post({ type: 'cue', start: last.startTime, end: last.endTime, text: text, lang: lang });
-    });
   }
 
   setInterval(function () {
-    // Capture the SAME video web-find.js chose (the focused/tapped one), so we never dub an ad or a
-    // thumbnail instead of what the person is watching. Fall back to the first playing video.
     var v = (window.__vdMain && window.__vdMain());
-    if (!v || v.paused || v.readyState <= 2) {
+    if (!v || v.paused || v.readyState <= 1) {
       var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
-      var playing = vids.filter(function (x) { return !x.paused && x.readyState > 2; });
-      if (window.__vdMain && window.__vdMain() && playing.indexOf(window.__vdMain()) >= 0) v = window.__vdMain();
-      else v = playing[0] || v;
+      var playing = vids.filter(function (x) { return !x.paused && !x.ended && x.readyState > 1; });
+      if (v && playing.indexOf(v) >= 0) {
+        // keep v
+      } else if (playing.length) {
+        v = playing[0];
+      }
     }
-    if (v && on) { attach(v); watchCaptions(v); }
+    if (v) {
+      current = v;
+      // Always inspect captions even before dub starts so the app immediately knows captions exist!
+      watchCaptions(v);
+      if (on) attachAudioIfNeeded(v);
+      applyEffectiveRate(v);
+    }
     var c = current;
-    if (c) watchdog(c);
-    if (c) post({ type: 'tick', t: c.currentTime || 0, playing: !c.paused && !c.ended, src: c.currentSrc ? c.currentSrc.slice(0, 64) : '' });
+    if (c && (on || !c.paused)) {
+      post({
+        type: 'tick',
+        t: c.currentTime || 0,
+        playing: !c.paused && !c.ended,
+        hasCaptions: captionsActive,
+        src: c.currentSrc ? c.currentSrc.slice(0, 80) : ''
+      });
+    }
+    // Clear stale emitted keys older than 30s so seeking backwards can speak cues again
+    var cutoff = Date.now() - 30000;
+    for (var k in emittedCues) {
+      if (emittedCues[k] < cutoff) delete emittedCues[k];
+    }
   }, 150);
 
+  function localStart() {
+    on = true;
+    emittedCues = {};
+    lastDomText = '';
+    if (ctx && ctx.state === 'suspended') ctx.resume();
+    if (current) {
+      watchCaptions(current);
+      if (!captionsActive && isAndroid) unmute(current);
+    }
+  }
+
+  function localStop() {
+    on = false;
+    engineRate = 1;
+    if (current) {
+      if (attached.has(current)) attached.get(current).gain.gain.value = 1;
+      else { try { current.muted = false; current.volume = 1; } catch (e) {} }
+      applyEffectiveRate(current);
+    }
+  }
+
+  function localSetGain(g) {
+    gainValue = g;
+    if (!current) return;
+    if (attached.has(current)) {
+      attached.get(current).gain.gain.value = g;
+    } else {
+      try {
+        current.volume = Math.max(0, Math.min(1, g));
+        current.muted = g < 0.99;
+      } catch (e) {}
+    }
+  }
+
+  function localSetRate(r) {
+    engineRate = r || 1;
+    applyEffectiveRate(current);
+  }
+
+  function localSetUserSpeed(s) {
+    userSpeed = s || 1;
+    applyEffectiveRate(current);
+  }
+
+  function localSetCaptions(flag) {
+    showCaptions = !!flag;
+    if (current && current.textTracks) {
+      for (var i = 0; i < current.textTracks.length; i++) {
+        var tr = current.textTracks[i];
+        if (tr.mode === 'showing' || tr.mode === 'hidden') {
+          try { tr.mode = showCaptions && !on ? 'showing' : 'hidden'; } catch (e) {}
+        }
+      }
+    }
+    renderPanel();
+  }
+
   window.__vdCap = {
-    start: function () {
-      on = true;
-      if (ctx && ctx.state === 'suspended') ctx.resume();
-      if (current) unmute(current);
-      return true;
-    },
-    stop: function () { on = false; return true; },
-    setGain: function (g) {
-      gainValue = g;
-      if (current && attached.has(current)) attached.get(current).gain.gain.value = g;
-      else if (current) { try { current.muted = g < 0.99; } catch (e) {} } // caption mode: duck by muting
-      return true;
-    },
-    setRate: function (r) { if (current) current.playbackRate = r; return true; },
+    start: function () { localStart(); broadcastFrames({ type: 'start' }); return true; },
+    stop: function () { localStop(); broadcastFrames({ type: 'stop' }); return true; },
+    setGain: function (g) { localSetGain(g); broadcastFrames({ type: 'gain', g: g }); return true; },
+    setRate: function (r) { localSetRate(r); broadcastFrames({ type: 'rate', r: r }); return true; },
+    setUserSpeed: function (s) { localSetUserSpeed(s); broadcastFrames({ type: 'speed', s: s }); return true; },
+    setCaptions: function (c) { localSetCaptions(c); broadcastFrames({ type: 'captions', c: c }); return true; },
   };
 
-  // A small panel that slides out from the side while a video is full-screen (when the app's own
-  // buttons are hidden), so the person can start/stop the dub and pick the video from there too.
-  var panel = null, panelBody = null, dubBtn = null;
+  // =========================================================================
+  // Fullscreen Floating Assistant Orb + Slide-Out Panel + Live Caption Banner
+  // =========================================================================
+  var panel = null, orb = null, panelBody = null, capBanner = null;
+  var panelOpen = false, dockedLeft = false, orbTopPct = 42;
+  var hideTimer = null;
+
+  function scheduleOrbHide() {
+    if (hideTimer) clearTimeout(hideTimer);
+    if (!panel) return;
+    panel.style.opacity = '1';
+    panel.style.pointerEvents = 'auto';
+    if (panelOpen) return;
+    hideTimer = setTimeout(function () {
+      if (!panelOpen && panel && current && !current.paused) {
+        panel.style.opacity = '0';
+        panel.style.pointerEvents = 'none';
+      }
+    }, 3500);
+  }
+
+  function wakeOrb() {
+    if (!panel || panel.style.display === 'none') return;
+    scheduleOrbHide();
+  }
+
   function buildPanel() {
     if (panel) return;
     panel = document.createElement('div');
     panel.id = 'vd-panel';
-    panel.style.cssText = 'position:fixed;right:0;top:35%;z-index:2147483646;display:none;align-items:stretch;font-family:sans-serif';
+    panel.style.cssText = 'position:fixed;right:12px;top:42%;z-index:2147483646;display:none;align-items:center;gap:8px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;transition:opacity .22s ease;touch-action:none';
+
     panelBody = document.createElement('div');
-    panelBody.style.cssText = 'background:#06201fee;backdrop-filter:blur(4px);padding:8px;border-radius:10px 0 0 10px;display:none;flex-direction:column;gap:6px;min-width:150px;box-shadow:0 2px 12px #000a';
-    function mkBtn(label, cb) {
-      var b = document.createElement('button');
-      b.textContent = label;
-      b.style.cssText = 'background:#0b3a37;color:#fff;border:1px solid #1fc7a8;border-radius:8px;padding:9px;font-size:14px;cursor:pointer';
-      b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); cb(); }, true);
-      return b;
-    }
-    dubBtn = mkBtn('लाइव डब चालू', function () { post({ type: 'panel', action: 'toggle' }); });
-    panelBody.appendChild(dubBtn);
-    panelBody.appendChild(mkBtn('वीडियो चुनें', function () { if (window.__vdPick) window.__vdPick(); }));
-    var tab = document.createElement('div');
-    tab.textContent = '≡ डब';
-    tab.style.cssText = 'background:#1fc7a8;color:#032617;padding:10px 7px;border-radius:10px 0 0 10px;font-weight:800;font-size:13px;writing-mode:vertical-rl;cursor:pointer;align-self:center;box-shadow:0 2px 10px #0009';
-    tab.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); panelBody.style.display = panelBody.style.display === 'none' ? 'flex' : 'none'; }, true);
-    panel.appendChild(panelBody);
-    panel.appendChild(tab);
-    document.documentElement.appendChild(panel);
+    panelBody.style.cssText = 'background:rgba(6,32,33,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(33,199,168,.45);padding:12px;border-radius:16px;display:none;flex-direction:column;gap:10px;width:228px;box-shadow:0 8px 28px rgba(0,0,0,.55);color:#fff';
+
+    orb = document.createElement('button');
+    orb.type = 'button';
+    orb.setAttribute('aria-label', 'VaaniDub Assistant');
+    orb.style.cssText = 'width:44px;height:44px;border-radius:50%;background:rgba(6,32,33,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1.8px solid rgba(33,199,168,.85);color:#21c7a8;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.5);padding:0;font-size:18px;font-weight:700;user-select:none;-webkit-user-select:none';
+    orb.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>';
+
+    // Drag + Tap handling on Orb
+    var startX = 0, startY = 0, dragging = false;
+    orb.addEventListener('touchstart', function (e) {
+      e.stopPropagation();
+      wakeOrb();
+      var t = e.touches[0];
+      startX = t.clientX; startY = t.clientY; dragging = false;
+    }, { passive: true });
+    orb.addEventListener('touchmove', function (e) {
+      var t = e.touches[0];
+      if (Math.abs(t.clientX - startX) > 10 || Math.abs(t.clientY - startY) > 10) {
+        dragging = true;
+        e.preventDefault();
+        e.stopPropagation();
+        var vh = window.innerHeight || 400, vw = window.innerWidth || 800;
+        orbTopPct = Math.max(10, Math.min(82, (t.clientY / vh) * 100));
+        dockedLeft = t.clientX < vw / 2;
+        applyDockLayout();
+      }
+    }, { passive: false });
+    orb.addEventListener('touchend', function (e) {
+      e.stopPropagation();
+      if (!dragging) {
+        panelOpen = !panelOpen;
+        renderPanel();
+        scheduleOrbHide();
+      }
+    });
+    orb.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      if (dragging) { dragging = false; return; }
+      panelOpen = !panelOpen;
+      renderPanel();
+      scheduleOrbHide();
+    }, true);
+
+    capBanner = document.createElement('div');
+    capBanner.id = 'vd-fs-caption';
+    capBanner.style.cssText = 'position:fixed;left:8%;right:8%;bottom:44px;z-index:2147483645;display:none;justify-content:center;pointer-events:none;text-align:center';
+
+    applyDockLayout();
+    renderPanel();
   }
-  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+
+  function applyDockLayout() {
+    if (!panel || !orb || !panelBody) return;
+    panel.style.top = orbTopPct + '%';
+    panel.innerHTML = '';
+    if (dockedLeft) {
+      panel.style.left = '12px';
+      panel.style.right = 'auto';
+      panel.appendChild(orb);
+      panel.appendChild(panelBody);
+    } else {
+      panel.style.right = '12px';
+      panel.style.left = 'auto';
+      panel.appendChild(panelBody);
+      panel.appendChild(orb);
+    }
+  }
+
+  function chip(label, active, onClick) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.style.cssText = 'flex:1;min-width:44px;padding:6px 8px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid ' +
+      (active ? '#21c7a8' : 'rgba(255,255,255,.18)') + ';background:' +
+      (active ? '#21c7a8' : 'rgba(255,255,255,.08)') + ';color:' + (active ? '#03201e' : '#fff');
+    b.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      wakeOrb();
+      onClick();
+    }, true);
+    return b;
+  }
+
+  function renderPanel() {
+    if (!panel || !panelBody || !orb) return;
+    var isOn = !!panelState.on;
+    orb.style.borderColor = isOn ? '#21c7a8' : 'rgba(255,255,255,.45)';
+    orb.style.color = isOn ? '#21c7a8' : '#fff';
+    orb.style.boxShadow = isOn ? '0 0 14px rgba(33,199,168,.55)' : '0 4px 14px rgba(0,0,0,.5)';
+    panelBody.style.display = panelOpen ? 'flex' : 'none';
+
+    if (capBanner) {
+      var fs = fsElement();
+      if (fs && isOn && panelState.captions && panelState.line) {
+        capBanner.style.display = 'flex';
+        capBanner.innerHTML = '<span style="background:rgba(0,0,0,.74);color:#fff;padding:6px 14px;border-radius:10px;font:600 16px -apple-system,sans-serif">' +
+          panelState.line.replace(/</g, '&lt;') + '</span>';
+      } else {
+        capBanner.style.display = 'none';
+      }
+    }
+
+    if (!panelOpen) return;
+    panelBody.innerHTML = '';
+
+    // Header + status
+    var hdr = document.createElement('div');
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:700;color:#21c7a8';
+    hdr.innerHTML = '<span>VaaniDub</span>';
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '✕';
+    closeBtn.style.cssText = 'background:none;border:none;color:#fff;opacity:.75;font-size:14px;cursor:pointer;padding:2px 6px';
+    closeBtn.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      panelOpen = false; renderPanel(); scheduleOrbHide();
+    }, true);
+    hdr.appendChild(closeBtn);
+    panelBody.appendChild(hdr);
+
+    if (panelState.status) {
+      var st = document.createElement('div');
+      st.textContent = panelState.status;
+      st.style.cssText = 'font-size:11px;color:rgba(255,255,255,.8);background:rgba(33,199,168,.14);padding:5px 8px;border-radius:7px';
+      panelBody.appendChild(st);
+    }
+
+    // 1. Dub On/Off + Captions On/Off row
+    var row1 = document.createElement('div');
+    row1.style.cssText = 'display:flex;gap:6px';
+    row1.appendChild(chip(isOn ? 'डब चालू ✓' : 'डब बंद', isOn, function () {
+      post({ type: 'panel', action: 'toggle' });
+    }));
+    row1.appendChild(chip(panelState.captions ? 'कैप्शन ✓' : 'कैप्शन बंद', !!panelState.captions, function () {
+      panelState.captions = !panelState.captions;
+      localSetCaptions(panelState.captions);
+      post({ type: 'panel', action: 'captions', on: panelState.captions });
+    }));
+    panelBody.appendChild(row1);
+
+    // 2. Dub Language selector
+    var langLbl = document.createElement('div');
+    langLbl.textContent = 'डब की भाषा';
+    langLbl.style.cssText = 'font-size:11px;opacity:.7;margin-top:2px';
+    panelBody.appendChild(langLbl);
+    var langRow = document.createElement('div');
+    langRow.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap';
+    [['hi', 'हिंदी'], ['en', 'EN'], ['ja', '日本語'], ['zh', '中文']].forEach(function (pair) {
+      langRow.appendChild(chip(pair[1], panelState.lang === pair[0], function () {
+        panelState.lang = pair[0];
+        renderPanel();
+        post({ type: 'panel', action: 'lang', lang: pair[0] });
+      }));
+    });
+    panelBody.appendChild(langRow);
+
+    // 3. Playback Speed selector
+    var spdLbl = document.createElement('div');
+    spdLbl.textContent = 'स्पीड (Speed)';
+    spdLbl.style.cssText = 'font-size:11px;opacity:.7;margin-top:2px';
+    panelBody.appendChild(spdLbl);
+    var spdRow = document.createElement('div');
+    spdRow.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap';
+    [0.75, 1, 1.25, 1.5, 2].forEach(function (r) {
+      spdRow.appendChild(chip(r + '×', Math.abs((panelState.speed || 1) - r) < 0.05, function () {
+        panelState.speed = r;
+        localSetUserSpeed(r);
+        renderPanel();
+        post({ type: 'panel', action: 'speed', rate: r });
+      }));
+    });
+    panelBody.appendChild(spdRow);
+
+    // 4. Pick video button
+    var pickRow = document.createElement('div');
+    pickRow.style.cssText = 'display:flex;margin-top:2px';
+    pickRow.appendChild(chip('वीडियो चुनें (टैप)', false, function () {
+      panelOpen = false;
+      renderPanel();
+      if (window.__vdPick) window.__vdPick();
+      post({ type: 'panel', action: 'pick' });
+    }));
+    panelBody.appendChild(pickRow);
+  }
+
+  function fsElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  var boundFsEl = null;
   function onFs() {
     buildPanel();
     var fe = fsElement();
-    if (fe) { fe.appendChild(panel); panel.style.display = 'flex'; }
-    else { panel.style.display = 'none'; panelBody.style.display = 'none'; }
+    if (fe) {
+      if (boundFsEl !== fe) {
+        boundFsEl = fe;
+        fe.addEventListener('touchstart', wakeOrb, { passive: true });
+        fe.addEventListener('mousemove', wakeOrb, { passive: true });
+        fe.addEventListener('click', wakeOrb, { passive: true });
+      }
+      fe.appendChild(panel);
+      if (capBanner) fe.appendChild(capBanner);
+      panel.style.display = 'flex';
+      renderPanel();
+      scheduleOrbHide();
+    } else {
+      panelOpen = false;
+      panel.style.display = 'none';
+      panelBody.style.display = 'none';
+      if (capBanner) capBanner.style.display = 'none';
+    }
   }
+
   document.addEventListener('fullscreenchange', onFs);
   document.addEventListener('webkitfullscreenchange', onFs, true);
-  // Native calls this to keep the panel button in sync with the real dub state.
-  window.__vdPanelSet = function (s) { buildPanel(); if (dubBtn) dubBtn.textContent = s && s.on ? 'लाइव डब बंद' : 'लाइव डब चालू'; };
+
+  function applyPanelState(s) {
+    if (!s) return;
+    if (typeof s.on === 'boolean') panelState.on = s.on;
+    if (s.lang) panelState.lang = s.lang;
+    if (typeof s.captions === 'boolean') { panelState.captions = s.captions; showCaptions = s.captions; }
+    if (typeof s.speed === 'number') { panelState.speed = s.speed; localSetUserSpeed(s.speed); }
+    if (typeof s.status === 'string') panelState.status = s.status;
+    if (typeof s.line === 'string') panelState.line = s.line;
+    buildPanel();
+    renderPanel();
+  }
+
+  window.__vdPanelSet = function (s) {
+    applyPanelState(s);
+    broadcastFrames({ type: 'panelSet', s: s });
+  };
+
+  window.addEventListener('message', function (ev) {
+    var d = ev && ev.data;
+    if (!d || !d.__vdCapCmd) return;
+    var c = d.__vdCapCmd;
+    if (c.type === 'start') localStart();
+    else if (c.type === 'stop') localStop();
+    else if (c.type === 'gain') localSetGain(c.g);
+    else if (c.type === 'rate') localSetRate(c.r);
+    else if (c.type === 'speed') localSetUserSpeed(c.s);
+    else if (c.type === 'captions') localSetCaptions(c.c);
+    else if (c.type === 'panelSet') applyPanelState(c.s);
+    broadcastFrames(c);
+  });
 })();

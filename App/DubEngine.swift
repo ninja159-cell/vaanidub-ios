@@ -129,7 +129,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private func resync(at t: Double, keepSpeaking: Bool = false) {
         if !keepSpeaking { silence(); current = nil }
         // the first line that still has something left to say at time t
-        next = lines.firstIndex(where: { $0.end > t + 0.2 && $0.start > t - 1.0 }) ?? lines.count
+        next = lines.firstIndex(where: { $0.end > t + 0.25 && $0.start > t - 2.5 }) ?? lines.count
         if keepSpeaking, let cur = current, let i = lines.firstIndex(where: { $0.id == cur.id }) {
             next = max(next, i + 1)
         }

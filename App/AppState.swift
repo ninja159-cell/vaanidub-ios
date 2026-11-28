@@ -218,7 +218,7 @@ enum LinkRouter {
 
     static func route(for url: URL) -> Route? {
         if let id = youtubeID(url) { return .youtube(id) }
-        if mediaExtensions.contains(url.pathExtension.lowercased()) { return .download(url) }
+        if mediaExtensions.contains(url.pathExtension.lowercased()) || Downloader.looksLikeHLS(url) { return .download(url) }
         return .web(url)
     }
 }

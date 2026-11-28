@@ -121,11 +121,21 @@ struct HomeView: View {
             }
             .padding(12)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
-            Button(action: go) {
-                Text("चलाओ और डब करो").frame(maxWidth: .infinity).padding(.vertical, 4)
+            HStack(spacing: 10) {
+                Button(action: go) {
+                    Text("चलाओ और डब करो").frame(maxWidth: .infinity).padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                Button(action: downloadDirect) {
+                    Label("डाउनलोड", systemImage: "arrow.down.circle")
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.bordered)
+                .tint(Theme.accent)
+                .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
         }
     }
 
@@ -191,5 +201,18 @@ struct HomeView: View {
     private func go() {
         linkFocused = false
         state.open(link: link)
+    }
+
+    private func downloadDirect() {
+        linkFocused = false
+        guard let url = LinkRouter.normalize(link) else {
+            state.banner = "यह लिंक समझ नहीं आया। पूरा लिंक डालें (https://…)"
+            return
+        }
+        if let yt = LinkRouter.youtubeID(url) {
+            state.path.append(.youtube(yt))
+            return
+        }
+        state.path.append(.download(url))
     }
 }

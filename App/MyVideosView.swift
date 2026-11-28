@@ -10,6 +10,8 @@ struct MyVideosView: View {
     @AppStorage("videosGridMode") private var gridMode = false
     @State private var files: [URL] = []
     @State private var searchText = ""
+    @State private var downloadLink = ""
+    @FocusState private var downloadFocused: Bool
     @State private var showDocumentPicker = false
     @State private var showPhotoPicker = false
     @State private var importing = false
@@ -29,6 +31,7 @@ struct MyVideosView: View {
             VStack(alignment: .leading, spacing: 18) {
                 headerBar
                 importBar
+                linkDownloadBox
                 if files.count > 2 || !searchText.isEmpty {
                     searchBar
                 }
@@ -124,6 +127,66 @@ struct MyVideosView: View {
         }
         .padding(10)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var linkDownloadBox: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("लिंक से वीडियो डाउनलोड करें", systemImage: "arrow.down.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+            HStack(spacing: 8) {
+                TextField("सीधा वीडियो लिंक (MP4, MKV, M3U8 या पेज URL)", text: $downloadLink)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .focused($downloadFocused)
+                    .onSubmit(startLinkDownload)
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+                Button {
+                    if let s = UIPasteboard.general.string { downloadLink = s }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .foregroundStyle(Theme.accent)
+                }
+                Button(action: startLinkDownload) {
+                    Text("Download")
+                        .font(.subheadline.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? Color.white.opacity(0.14) : Theme.accent,
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .foregroundStyle(
+                            downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? Color.white.opacity(0.5) : Color(red: 0.01, green: 0.14, blue: 0.13)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(10)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func startLinkDownload() {
+        downloadFocused = false
+        let raw = downloadLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        guard let url = LinkRouter.normalize(raw) else {
+            state.banner = "यह लिंक समझ नहीं आया। पूरा लिंक डालें (https://…)"
+            return
+        }
+        downloadLink = ""
+        if let yt = LinkRouter.youtubeID(url) {
+            state.path.append(.youtube(yt))
+            return
+        }
+        state.path.append(.download(url))
     }
 
     // MARK: - Top Import Action Buttons (Browse Files + Camera Roll PHPicker)
