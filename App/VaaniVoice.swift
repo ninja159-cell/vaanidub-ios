@@ -2,6 +2,15 @@ import AVFoundation
 import Foundation
 import SherpaOnnx
 
+/// Speaker ids (sid) of the Hindi voices inside sherpa-onnx kokoro-multi-lang-v1_0's voices.bin.
+/// From the model's own metadata (speaker2id): hf_alpha->31, hf_beta->32, hm_omega->33, hm_psi->34.
+enum KokoroHindi {
+    static let hfAlpha = 31
+    static let hfBeta = 32
+    static let hmOmega = 33
+    static let hmPsi = 34
+}
+
 /// Offline Piper/VITS voices run on the phone with sherpa-onnx ("voice packs").
 /// Packs are NOT part of the public build: they are added on the owner's computer before
 /// installing (folder `voices/<pack>/` inside the app, espeak data in `voices/espeak-ng-data`),
@@ -31,17 +40,25 @@ final class VoicePack: @unchecked Sendable {
         self.dataDir = dataDir
         self.model = model
         self.queue = DispatchQueue(label: "voicepack.\(name)", qos: .userInitiated)
-        self.speakers = VoicePack.speakerNames(for: name).enumerated().map {
-            Speaker(id: "pack:\(name):\($0.offset)", sid: $0.offset, name: $0.element)
+        self.speakers = VoicePack.speakerList(for: name).map {
+            Speaker(id: "pack:\(name):\($0.sid)", sid: $0.sid, name: $0.name)
         }
     }
 
-    static func speakerNames(for pack: String) -> [String] {
+    /// True for the Kokoro pack (it ships a voices.bin of speaker embeddings); false for Piper/VITS.
+    var isKokoro: Bool { FileManager.default.fileExists(atPath: dir.appendingPathComponent("voices.bin").path) }
+
+    static func speakerList(for pack: String) -> [(sid: Int, name: String)] {
         switch pack {
-        case "vaani": return ["वाणी · कहानीकार (आदमी)", "वाणी · गंभीर आदमी", "वाणी · जवान आदमी", "वाणी · औरत", "वाणी · लड़की"]
-        case "rohan": return ["रोहन · असली आदमी की आवाज़"]
-        case "pratham": return ["प्रथम · असली आदमी की आवाज़"]
-        default: return ["\(pack)"]
+        case "vaani": return [(0, "वाणी · कहानीकार (आदमी)"), (1, "वाणी · गंभीर आदमी"), (2, "वाणी · जवान आदमी"), (3, "वाणी · औरत"), (4, "वाणी · लड़की")]
+        case "rohan": return [(0, "रोहन · असली आदमी की आवाज़")]
+        case "pratham": return [(0, "प्रथम · असली आदमी की आवाज़")]
+        // Kokoro multi-lang v1.0 Hindi speakers, by their sid in the model's voices.bin.
+        case "kokoro": return [(KokoroHindi.hmOmega, "कोकोरो · हिंदी (आदमी, गहरी)"),
+                               (KokoroHindi.hmPsi, "कोकोरो · हिंदी (आदमी, जवान)"),
+                               (KokoroHindi.hfAlpha, "कोकोरो · हिंदी (औरत)"),
+                               (KokoroHindi.hfBeta, "कोकोरो · हिंदी (औरत 2)")]
+        default: return [(0, pack)]
         }
     }
 
@@ -57,15 +74,25 @@ final class VoicePack: @unchecked Sendable {
     private func engine() -> SherpaOnnxOfflineTtsWrapper? {
         if let tts { return tts }
         if failed || crashedBefore { return nil }
-        // Prosody tuned so the narrator sounds like a man talking to you, not reading a story aloud:
-        // a slightly quicker base pace (lengthScale 0.96) and more rhythm variation between words
-        // (noiseScaleW 0.9) break the even, sing-song cadence that reads as "storytelling". Hindi
-        // manhwa/anime recap narration on YouTube is short, casual and conversational, which is the
-        // feel this aims for.
-        let vits = sherpaOnnxOfflineTtsVitsModelConfig(
-            model: model.path, lexicon: "", tokens: dir.appendingPathComponent("tokens.txt").path,
-            dataDir: dataDir.path, noiseScale: 0.70, noiseScaleW: 0.9, lengthScale: 0.94)
-        let modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
+        let tokens = dir.appendingPathComponent("tokens.txt").path
+        let modelConfig: SherpaOnnxOfflineTtsModelConfig
+        if isKokoro {
+            // Kokoro (studio-quality neural TTS). Hindi is phonemized through espeak-ng; the
+            // English lexicon helps Hinglish words. Speaker is chosen per line by its sid.
+            let lex = dir.appendingPathComponent("lexicon-us-en.txt")
+            let lexicon = FileManager.default.fileExists(atPath: lex.path) ? lex.path : ""
+            let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
+                model: model.path, voices: dir.appendingPathComponent("voices.bin").path,
+                tokens: tokens, dataDir: dataDir.path, lengthScale: 1.0, dictDir: "", lexicon: lexicon, lang: "hi")
+            modelConfig = sherpaOnnxOfflineTtsModelConfig(kokoro: kokoro, numThreads: 2, debug: 0)
+        } else {
+            // Piper/VITS. Prosody tuned so the narrator sounds like a man talking, not reading a
+            // story: a quicker base pace and more rhythm variation break the sing-song cadence.
+            let vits = sherpaOnnxOfflineTtsVitsModelConfig(
+                model: model.path, lexicon: "", tokens: tokens,
+                dataDir: dataDir.path, noiseScale: 0.70, noiseScaleW: 0.9, lengthScale: 0.94)
+            modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
+        }
         var config = sherpaOnnxOfflineTtsConfig(model: modelConfig)
         UserDefaults.standard.set(true, forKey: loadingKey)
         UserDefaults.standard.synchronize()
