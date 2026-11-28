@@ -20,16 +20,23 @@ targets:
         excludes:
           - "Resources/**"
           - "Info.plist"
+      - path: Shared
       # copied as "js/" — a top-level "Resources" folder in an iOS .app makes CFBundle treat it
       # as an old-style bundle, and the install fails with "Missing bundle ID"
       - path: App/Resources/js
         buildPhase: resources
         type: folder
+    entitlements:
+      path: App/VaaniDub.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.vaanidub.app
     dependencies:
       - package: ArgmaxOSS
         product: WhisperKit
       - package: SherpaOnnx
         product: sherpa-onnx
+      - target: ShareExt
     info:
       path: App/Info.plist
       properties:
@@ -53,19 +60,25 @@ targets:
         UIBackgroundModes:
           - audio
         UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: false
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.vaanidub.app
+            CFBundleURLSchemes:
+              - vaanidub
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         CFBundleDocumentTypes:
           - CFBundleTypeName: Video
             CFBundleTypeRole: Viewer
-            LSHandlerRank: Alternate
+            LSHandlerRank: Owner
             LSItemContentTypes:
               - public.movie
               - public.video
               - public.mpeg-4
               - com.apple.quicktime-movie
+              - com.apple.m4v-video
+              - public.3gpp
               - public.avi
               - public.audiovisual-content
           - CFBundleTypeName: Audio
@@ -79,12 +92,41 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vaanidub.app
         PRODUCT_NAME: VaaniDub
-        MARKETING_VERSION: 0.4.0
-        CURRENT_PROJECT_VERSION: 7
+        MARKETING_VERSION: 0.5.0
+        CURRENT_PROJECT_VERSION: 8
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_PREVIEWS: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+  ShareExt:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExt
+        excludes:
+          - "Info.plist"
+          - "ShareExt.entitlements"
+      - path: Shared
+    entitlements:
+      path: ShareExt/ShareExt.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.vaanidub.app
+    info:
+      path: ShareExt/Info.plist
+      properties:
+        CFBundleDisplayName: VaaniDub
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.vaanidub.app.ShareExt
+        PRODUCT_NAME: ShareExt
+        MARKETING_VERSION: 0.5.0
+        CURRENT_PROJECT_VERSION: 8
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""

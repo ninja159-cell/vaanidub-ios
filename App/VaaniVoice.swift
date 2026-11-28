@@ -64,7 +64,7 @@ final class VoicePack: @unchecked Sendable {
         // feel this aims for.
         let vits = sherpaOnnxOfflineTtsVitsModelConfig(
             model: model.path, lexicon: "", tokens: dir.appendingPathComponent("tokens.txt").path,
-            dataDir: dataDir.path, noiseScale: 0.667, noiseScaleW: 0.9, lengthScale: 0.96)
+            dataDir: dataDir.path, noiseScale: 0.70, noiseScaleW: 0.9, lengthScale: 0.94)
         let modelConfig = sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
         var config = sherpaOnnxOfflineTtsConfig(model: modelConfig)
         UserDefaults.standard.set(true, forKey: loadingKey)

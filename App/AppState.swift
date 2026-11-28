@@ -64,9 +64,52 @@ final class AppState: ObservableObject {
 
     // MARK: - Opening things
 
+    /// Formats iPhone's own player (AVFoundation) can actually play. .mkv / .webm / .avi are not
+    /// among them, so we tell the person instead of opening something that would never play.
+    static let playableExtensions: Set<String> = ["mp4", "m4v", "mov", "qt", "m4a", "mp3", "wav", "aac", "caf", "aif", "aiff", "3gp"]
+
+    /// Entry point for anything arriving from outside: the share extension (vaanidub://…), an
+    /// "Open in VaaniDub" file, or a link.
+    func handleIncoming(_ url: URL) {
+        if url.scheme == "vaanidub" {
+            if let link = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value {
+                open(link: link)
+            }
+            drainSharedInbox()
+        } else {
+            open(url: url)
+        }
+    }
+
+    /// Files the share extension dropped into the shared App Group inbox. Called when the app
+    /// becomes active, so a video shared from Telegram is waiting to play the next time VaaniDub opens.
+    func drainSharedInbox() {
+        let files = SharedBox.drain()
+        guard !files.isEmpty else { return }
+        var firstPlayable: URL?
+        var skipped: [String] = []
+        for f in files {
+            if Self.playableExtensions.contains(f.pathExtension.lowercased()) {
+                if let local = try? VideoLibrary.importFile(f) { firstPlayable = firstPlayable ?? local }
+            } else {
+                skipped.append(f.pathExtension.uppercased())
+            }
+            try? FileManager.default.removeItem(at: f)
+        }
+        if let local = firstPlayable {
+            path = [.local(local)]
+        } else if let ext = skipped.first {
+            banner = "यह फॉर्मैट (.\(ext.lowercased())) iPhone पर नहीं चलता — कृपया वीडियो mp4 में भेजें।"
+        }
+    }
+
     /// Called for files shared/opened from other apps (Telegram, Files, …) and for links.
     func open(url: URL) {
         if url.isFileURL {
+            if !Self.playableExtensions.contains(url.pathExtension.lowercased()) {
+                banner = "यह फॉर्मैट (.\(url.pathExtension.lowercased())) iPhone पर नहीं चलता — कृपया वीडियो mp4 में भेजें।"
+                return
+            }
             do {
                 let local = try VideoLibrary.importFile(url)
                 path = [.local(local)]
