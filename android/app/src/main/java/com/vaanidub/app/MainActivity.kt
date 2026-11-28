@@ -160,7 +160,7 @@ fun HomeScreen(prefs: Prefs, go: (Route) -> Unit, openFile: (Uri) -> Unit) {
         Text("किस भाषा में सुनना है?", color = Color.White, fontWeight = FontWeight.SemiBold)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             DubLanguage.entries.forEach { l ->
-                FilterChip(selected = prefs.target == l, onClick = { prefs.setTarget(l) }, label = { Text(l.title) })
+                FilterChip(selected = prefs.target == l, onClick = { prefs.changeTarget(l) }, label = { Text(l.title) })
             }
         }
 
@@ -362,12 +362,12 @@ fun SettingsScreen(prefs: Prefs, back: () -> Unit) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("डब की भाषा", color = Accent, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DubLanguage.entries.forEach { l -> FilterChip(selected = lang == l, onClick = { prefs.setTarget(l) }, label = { Text(l.title) }) }
+                DubLanguage.entries.forEach { l -> FilterChip(selected = lang == l, onClick = { prefs.changeTarget(l) }, label = { Text(l.title) }) }
             }
             Text("आवाज़ का तरीका", color = Accent, fontWeight = FontWeight.SemiBold)
             VoiceMode.entries.forEach { m ->
-                Row(Modifier.fillMaxWidth().clickable { prefs.setVoiceMode(m) }, verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = prefs.voiceMode == m, onClick = { prefs.setVoiceMode(m) }); Text(m.title, color = Color.White)
+                Row(Modifier.fillMaxWidth().clickable { prefs.changeVoiceMode(m) }, verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = prefs.voiceMode == m, onClick = { prefs.changeVoiceMode(m) }); Text(m.title, color = Color.White)
                 }
             }
 
@@ -398,20 +398,20 @@ fun SettingsScreen(prefs: Prefs, back: () -> Unit) {
             }
 
             Text("मूल आवाज़ (डब बोलते समय): ${(prefs.origVolume * 100).toInt()}%", color = Accent, fontWeight = FontWeight.SemiBold)
-            Slider(value = prefs.origVolume, onValueChange = { prefs.setOrigVolume(it) })
+            Slider(value = prefs.origVolume, onValueChange = { prefs.changeOrigVolume(it) })
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = prefs.autoSlow, onCheckedChange = { prefs.setAutoSlow(it) }); Spacer(Modifier.width(8.dp))
+                Switch(checked = prefs.autoSlow, onCheckedChange = { prefs.changeAutoSlow(it) }); Spacer(Modifier.width(8.dp))
                 Text("डब पीछे रहे तो वीडियो थोड़ा धीमा करें", color = Color.White)
             }
             if (lang == DubLanguage.HI) Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = prefs.hinglish, onCheckedChange = { prefs.setHinglish(it) }); Spacer(Modifier.width(8.dp))
+                Switch(checked = prefs.hinglish, onCheckedChange = { prefs.changeHinglish(it) }); Spacer(Modifier.width(8.dp))
                 Text("आम बोलचाल वाली हिंदी (Hinglish)", color = Color.White)
             }
 
             Text("बोली पहचानना (फाइल वाले वीडियो)", color = Accent, fontWeight = FontWeight.SemiBold)
             WhisperModel.entries.forEach { m ->
-                Row(Modifier.fillMaxWidth().clickable { prefs.setModel(m) }, verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = prefs.model == m, onClick = { prefs.setModel(m) }); Text(m.title, color = Color.White)
+                Row(Modifier.fillMaxWidth().clickable { prefs.changeModel(m) }, verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = prefs.model == m, onClick = { prefs.changeModel(m) }); Text(m.title, color = Color.White)
                 }
             }
             Text("पहली बार मॉडल इंटरनेट से डाउनलोड होता है, फिर बिना इंटरनेट चलता है। अनुवाद Google ML Kit फोन पर ही करता है।",

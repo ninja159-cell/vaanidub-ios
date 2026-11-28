@@ -84,12 +84,12 @@ class Prefs(context: Context) {
     var autoSlow by mutableStateOf(sp.getBoolean("autoSlow", true))
         private set
 
-    fun setTarget(v: DubLanguage) { target = v; sp.edit().putString("target", v.code).apply() }
-    fun setModel(v: WhisperModel) { model = v; sp.edit().putString("model", v.id).apply() }
-    fun setVoiceMode(v: VoiceMode) { voiceMode = v; sp.edit().putString("voiceMode", if (v == VoiceMode.PER_CHAR) "perChar" else "narrator").apply() }
-    fun setHinglish(v: Boolean) { hinglish = v; sp.edit().putBoolean("hinglish", v).apply() }
-    fun setOrigVolume(v: Float) { origVolume = v; sp.edit().putFloat("origVolume", v).apply() }
-    fun setAutoSlow(v: Boolean) { autoSlow = v; sp.edit().putBoolean("autoSlow", v).apply() }
+    fun changeTarget(v: DubLanguage) { target = v; sp.edit().putString("target", v.code).apply() }
+    fun changeModel(v: WhisperModel) { model = v; sp.edit().putString("model", v.id).apply() }
+    fun changeVoiceMode(v: VoiceMode) { voiceMode = v; sp.edit().putString("voiceMode", if (v == VoiceMode.PER_CHAR) "perChar" else "narrator").apply() }
+    fun changeHinglish(v: Boolean) { hinglish = v; sp.edit().putBoolean("hinglish", v).apply() }
+    fun changeOrigVolume(v: Float) { origVolume = v; sp.edit().putFloat("origVolume", v).apply() }
+    fun changeAutoSlow(v: Boolean) { autoSlow = v; sp.edit().putBoolean("autoSlow", v).apply() }
 
     /** chosen voice per language: "" = automatic, "pack:<name>:<sid>" or "sys:<voice name>" */
     fun voiceId(lang: DubLanguage): String = sp.getString("voice.${lang.code}", "") ?: ""
