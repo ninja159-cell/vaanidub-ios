@@ -13,10 +13,21 @@
     return btoa(s);
   }
 
+  function unmute(v) {
+    if (v.muted) v.muted = false;
+    if (v.volume === 0) v.volume = 1;
+  }
+
   function attach(v) {
     if (attached.has(v)) { current = v; return; }
     try {
       ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === 'suspended') ctx.resume();
+      // A muted <video> feeds silence into Web Audio, and Instagram/Facebook start reels muted and
+      // re-mute them on their own. While listening we keep the element unmuted; what the person
+      // actually hears is set by our gain node (the app's "original sound" slider).
+      unmute(v);
+      v.addEventListener('volumechange', function () { if (on && v === current) unmute(v); });
       var src = ctx.createMediaElementSource(v);
       var gain = ctx.createGain();
       gain.gain.value = gainValue;
@@ -47,16 +58,39 @@
     }
   }
 
+  // If the element was routed into Web Audio while the context was still suspended, the video can
+  // freeze on one frame even though it reports "playing". Seen on Instagram in testing; a resume plus
+  // pause/play gets it moving again.
+  var lastT = -1, stuckFor = 0;
+  function watchdog(c) {
+    if (!on || c.paused || c.ended || c.readyState < 2) { stuckFor = 0; lastT = c.currentTime; return; }
+    if (Math.abs(c.currentTime - lastT) < 0.01) stuckFor += 150; else stuckFor = 0;
+    lastT = c.currentTime;
+    if (stuckFor >= 1200) {
+      stuckFor = 0;
+      if (ctx && ctx.state === 'suspended') ctx.resume();
+      c.pause();
+      setTimeout(function () { var p = c.play(); if (p && p.catch) p.catch(function () {}); }, 50);
+      post({ type: 'kick', t: c.currentTime });
+    }
+  }
+
   setInterval(function () {
     var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
     var v = vids.filter(function (x) { return !x.paused && x.readyState > 2; })[0];
     if (v && on) attach(v);
     var c = current;
+    if (c) watchdog(c);
     if (c) post({ type: 'tick', t: c.currentTime || 0, playing: !c.paused && !c.ended, src: c.currentSrc ? c.currentSrc.slice(0, 64) : '' });
   }, 150);
 
   window.__vdCap = {
-    start: function () { on = true; if (ctx && ctx.state === 'suspended') ctx.resume(); return true; },
+    start: function () {
+      on = true;
+      if (ctx && ctx.state === 'suspended') ctx.resume();
+      if (current) unmute(current);
+      return true;
+    },
     stop: function () { on = false; return true; },
     setGain: function (g) {
       gainValue = g;
