@@ -39,7 +39,8 @@ jobs:
       - name: Build APK
         env:
           VD_VERSION_CODE: ${{ github.run_number }}
-        run: gradle -p android assembleRelease --stacktrace 2>&1 | tee build.log | grep -E "^e: |error:|BUILD (SUCCESSFUL|FAILED)|What went wrong" -A3 || true
+        run: |
+          gradle -p android assembleRelease --stacktrace 2>&1 | tee build.log | grep -E "^e: |error:|BUILD (SUCCESSFUL|FAILED)|What went wrong" -A3 || true
 
       - name: Check
         run: |
