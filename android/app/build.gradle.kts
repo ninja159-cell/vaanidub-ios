@@ -13,7 +13,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("VD_VERSION_CODE") ?: "1").toInt()
-        versionName = "0.2.1"
+        versionName = "0.3.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -30,7 +30,13 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Shrink + obfuscate the release DEX so the app is harder to reverse-engineer.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = signingConfigs.getByName("sideload")
         }
         debug {
