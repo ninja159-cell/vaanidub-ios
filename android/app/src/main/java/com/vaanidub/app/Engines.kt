@@ -1,266 +1,465 @@
 package com.vaanidub.app
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
-import android.os.Handler
-import android.os.Looper
-import android.webkit.WebView
-import com.k2fsa.sherpa.onnx.OfflineTts
-import com.k2fsa.sherpa.onnx.OfflineTtsConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.File
-import java.util.concurrent.Executors
-import java.util.zip.ZipInputStream
-import kotlin.coroutines.resume
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.coroutines.coroutineContext
+import kotlin.math.max
+import kotlin.math.min
 
-/** Small helpers for the JS files shipped in assets/js (shared with the iPhone app). */
-object Assets {
-    fun js(context: Context, name: String): String =
-        context.assets.open("js/$name.js").bufferedReader().use { it.readText() }
+/** Decodes the first audio track of a file or content:// URI to 16 kHz mono floats. */
+object AudioDecode {
+    const val RATE = 16000
 
-    /** window.webkit.messageHandlers shim → Android JavascriptInterface "VDAndroid". */
-    const val SHIM = """
-        (function(){ if (window.webkit && window.webkit.messageHandlers) return;
-          function h(name){ return { postMessage: function(m){ try { VDAndroid.post(name, JSON.stringify(m)); } catch(e){} } }; }
-          window.webkit = { messageHandlers: { vd: h('vd'), vdweb: h('vdweb') } };
-        })();
-    """
-
-    fun youtubeScript(context: Context): String {
-        val sb = StringBuilder(SHIM)
-        sb.append(js(context, "yt-hook")).append("\n")
-        sb.append("var __vdMods = window.__vdMods || {}; window.__vdMods = __vdMods;\n")
-        for (m in listOf("tracks", "captions")) {
-            sb.append("__vdMods['$m'] = (function(){ var module = { exports: {} }; var exports = module.exports;\n")
-            sb.append(js(context, m)).append("\n; return module.exports; })();\n")
-        }
-        // the page part waits for the DOM itself
-        sb.append("(function(){ function go(){ ").append(js(context, "yt-page")).append(" } ")
-        sb.append("if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go(); })();")
-        return sb.toString()
-    }
-}
-
-/**
- * Runs the desktop app's hinglish.js (unchanged) in a hidden WebView:
- * formal Hindi -> the everyday Hindi people speak, with common English words.
- */
-@SuppressLint("SetJavaScriptEnabled")
-object Hinglish {
-    private var web: WebView? = null
-    private var ready = false
-    private val main = Handler(Looper.getMainLooper())
-
-    fun init(context: Context) {
-        main.post {
-            if (web != null) return@post
-            val w = WebView(context.applicationContext)
-            w.settings.javaScriptEnabled = true
-            w.loadDataWithBaseURL("about:blank", "<html></html>", "text/html", "utf-8", null)
-            val src = "var module = { exports: {} }; var exports = module.exports;\n" + Assets.js(context, "hinglish") +
-                "\n; window.__toHinglish = module.exports.toHinglish; 'ok';"
-            w.postDelayed({ w.evaluateJavascript(src) { ready = true } }, 300)
-            web = w
-        }
-    }
-
-    suspend fun convert(hindi: String, english: String?): String {
-        val w = web ?: return hindi
-        if (!ready) return hindi
-        val js = "window.__toHinglish ? window.__toHinglish(${JSONObject.quote(hindi)}, ${JSONObject.quote(english ?: "")}) : null"
-        val out = withTimeoutOrNull(3000) {
-            suspendCancellableCoroutine<String?> { cont ->
-                main.post { w.evaluateJavascript(js) { r -> if (cont.isActive) cont.resume(r) } }
+    suspend fun decode16k(context: Context, source: String): FloatArray = withContext(Dispatchers.Default) {
+        val ex = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            if (source.startsWith("content://") || source.startsWith("file://")) {
+                ex.setDataSource(context, Uri.parse(source), null)
+            } else {
+                ex.setDataSource(source)
             }
-        } ?: return hindi
-        if (out == "null" || out.length < 2) return hindi
-        return try { JSONObject("{\"v\":$out}").getString("v").ifBlank { hindi } } catch (e: Exception) { hindi }
-    }
-}
-
-/**
- * Offline Piper/VITS voices run with sherpa-onnx. Packs live in filesDir/voices/<name>/ (model .onnx +
- * tokens.txt) with espeak data in filesDir/voices/espeak-ng-data. They are imported from a zip in
- * Settings (or bundled later for the commercial voices). Without packs the Android voices are used.
- */
-class VoicePack(val name: String, val dir: File, val dataDir: File, val model: File) {
-    data class Speaker(val id: String, val sid: Int, val title: String)
-
-    val speakers: List<Speaker> = titles(name).mapIndexed { i, t -> Speaker("pack:$name:$i", i, t) }
-    private val exec = Executors.newSingleThreadExecutor()
-    @Volatile private var tts: OfflineTts? = null
-    @Volatile var failed = false
-        private set
-
-    companion object {
-        fun titles(name: String): List<String> = when (name) {
-            "vaani" -> listOf("वाणी · कहानीकार (आदमी)", "वाणी · गंभीर आदमी", "वाणी · जवान आदमी", "वाणी · औरत", "वाणी · लड़की")
-            "vaanidub" -> listOf("VaaniDub · कहानीकार (आदमी)", "VaaniDub · गंभीर आदमी", "VaaniDub · जवान आदमी", "VaaniDub · औरत", "VaaniDub · लड़की")
-            "rohan" -> listOf("रोहन · असली आदमी की आवाज़")
-            "pratham" -> listOf("प्रथम · असली आदमी की आवाज़")
-            else -> listOf(name)
-        }
-    }
-
-    private fun engine(): OfflineTts? {
-        tts?.let { return it }
-        if (failed) return null
-        return try {
-            val cfg = OfflineTtsConfig(
-                model = OfflineTtsModelConfig(
-                    vits = OfflineTtsVitsModelConfig(
-                        model = model.absolutePath,
-                        tokens = File(dir, "tokens.txt").absolutePath,
-                        dataDir = dataDir.absolutePath,
-                        // Warmer, more conversational delivery (same as iOS): a touch more rhythm
-                        // variation and a slightly quicker pace so it sounds like talking, not a story.
-                        noiseScale = 0.70f,
-                        noiseScaleW = 0.9f,
-                        lengthScale = 0.94f,
-                    ),
-                    numThreads = 2,
-                ),
-            )
-            OfflineTts(config = cfg).also { tts = it }
-        } catch (t: Throwable) {
-            failed = true
-            null
-        }
-    }
-
-    fun warmUp() { exec.execute { engine() } }
-
-    suspend fun synthesize(text: String, sid: Int, speed: Float): Pair<FloatArray, Int>? =
-        suspendCancellableCoroutine { cont ->
-            exec.execute {
-                val r = try {
-                    engine()?.generate(text, sid, speed)?.let { if (it.samples.isEmpty()) null else it.samples to it.sampleRate }
-                } catch (t: Throwable) { null }
-                if (cont.isActive) cont.resume(r)
+            val track = (0 until ex.trackCount).firstOrNull {
+                ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: error("इस वीडियो में आवाज़ (audio) नहीं मिली।")
+            ex.selectTrack(track)
+            val fmt = ex.getTrackFormat(track)
+            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: error("ऑडियो फॉर्मैट समझ नहीं आया।")
+            codec = try {
+                MediaCodec.createDecoderByType(mime).also {
+                    it.configure(fmt, null, null, 0)
+                    it.start()
+                }
+            } catch (_: Throwable) {
+                error("इस वीडियो का ऑडियो फॉर्मैट ($mime) इस फोन पर डिकोड नहीं हो सकता — कृपया सबटाइटल या स्क्रीन OCR स्रोत चुनें।")
             }
-        }
-}
-
-object VoiceLibrary {
-    private val narratorOrder = listOf("vaanidub", "rohan", "pratham", "vaani")
-    @Volatile private var cache: List<VoicePack>? = null
-
-    fun root(context: Context) = File(context.filesDir, "voices")
-
-    fun packs(context: Context): List<VoicePack> {
-        cache?.let { return it }
-        val root = root(context)
-        val shared = File(root, "espeak-ng-data")
-        val out = (root.listFiles() ?: emptyArray()).filter { it.isDirectory && it.name != "espeak-ng-data" }.mapNotNull { dir ->
-            val model = dir.listFiles()?.firstOrNull { it.extension.equals("onnx", true) } ?: return@mapNotNull null
-            if (!File(dir, "tokens.txt").exists()) return@mapNotNull null
-            val own = File(dir, "espeak-ng-data")
-            val data = if (own.exists()) own else shared
-            if (!data.exists()) return@mapNotNull null
-            VoicePack(dir.name.lowercase(), dir, data, model)
-        }.sortedBy { narratorOrder.indexOf(it.name).let { i -> if (i < 0) 99 else i } }
-        cache = out
-        return out
-    }
-
-    fun invalidate() { cache = null }
-
-    private fun pack(context: Context, name: String) = packs(context).firstOrNull { it.name == name && !it.failed }
-
-    fun resolve(context: Context, id: String?): Pair<VoicePack, Int>? {
-        val p = id?.split(':') ?: return null
-        if (p.size != 3 || p[0] != "pack") return null
-        val pk = pack(context, p[1]) ?: return null
-        return pk to (p[2].toIntOrNull() ?: 0)
-    }
-
-    fun defaultNarrator(context: Context): Pair<VoicePack, Int>? {
-        for (n in narratorOrder) pack(context, n)?.let { return it to 0 }
-        return packs(context).firstOrNull { !it.failed }?.let { it to 0 }
-    }
-
-    fun forPitch(context: Context, f0: Double): Pair<VoicePack, Int>? {
-        fun p(n: String) = pack(context, n)
-        return when {
-            f0 < 110 -> p("vaanidub")?.let { it to 1 } ?: p("rohan")?.let { it to 0 } ?: p("vaani")?.let { it to 1 }
-            f0 < 165 -> p("vaanidub")?.let { it to 2 } ?: p("pratham")?.let { it to 0 } ?: p("vaani")?.let { it to 2 }
-            f0 < 260 -> p("vaanidub")?.let { it to 3 } ?: p("vaani")?.let { it to 3 }
-            else -> p("vaanidub")?.let { it to 4 } ?: p("vaani")?.let { it to 4 }
-        }
-    }
-
-    /** Imports a zip holding voices/... (or <pack>/... + espeak-ng-data/...) into filesDir/voices. */
-    suspend fun importZip(context: Context, uri: android.net.Uri): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val root = root(context).apply { mkdirs() }
-            var count = 0
-            context.contentResolver.openInputStream(uri)!!.use { input ->
-                ZipInputStream(input.buffered()).use { zip ->
-                    while (true) {
-                        val e = zip.nextEntry ?: break
-                        var name = e.name.replace('\\', '/').trimStart('/')
-                        if (name.startsWith("voices/")) name = name.removePrefix("voices/")
-                        if (e.isDirectory || name.isBlank() || name.contains("..")) continue
-                        val f = File(root, name)
-                        f.parentFile?.mkdirs()
-                        f.outputStream().use { zip.copyTo(it) }
-                        count++
+            val dec = codec
+            var srcRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var pcmFloat = false
+            val mono = FloatList()
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            while (!outputDone) {
+                coroutineContext.ensureActive()
+                if (!inputDone) {
+                    val i = dec.dequeueInputBuffer(10_000)
+                    if (i >= 0) {
+                        val buf = dec.getInputBuffer(i)!!
+                        val n = ex.readSampleData(buf, 0)
+                        if (n < 0) {
+                            dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0)
+                            ex.advance()
+                        }
+                    }
+                }
+                val o = dec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val f = dec.outputFormat
+                        srcRate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        pcmFloat = f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                            f.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT
+                    }
+                    o >= 0 -> {
+                        val out = dec.getOutputBuffer(o)!!
+                        out.position(info.offset)
+                        out.limit(info.offset + info.size)
+                        val bb = out.slice().order(ByteOrder.nativeOrder())
+                        appendMono(bb, channels, pcmFloat, mono)
+                        dec.releaseOutputBuffer(o, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                     }
                 }
             }
-            invalidate()
-            count
+            resample(mono.toArray(), srcRate, RATE)
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { ex.release() }
         }
+    }
+
+    private fun appendMono(bb: ByteBuffer, ch: Int, isFloat: Boolean, out: FloatList) {
+        if (ch <= 0) return
+        if (isFloat) {
+            val fb = bb.asFloatBuffer()
+            val frames = fb.remaining() / ch
+            for (f in 0 until frames) {
+                var s = 0f
+                for (c in 0 until ch) s += fb.get(f * ch + c)
+                out.add(s / ch)
+            }
+        } else {
+            val sb = bb.asShortBuffer()
+            val frames = sb.remaining() / ch
+            for (f in 0 until frames) {
+                var s = 0f
+                for (c in 0 until ch) s += sb.get(f * ch + c) / 32768f
+                out.add(s / ch)
+            }
+        }
+    }
+
+    private fun resample(x: FloatArray, from: Int, to: Int): FloatArray {
+        if (from == to || x.isEmpty()) return x
+        val n = (x.size.toLong() * to / from).toInt()
+        val out = FloatArray(n)
+        val step = from.toDouble() / to
+        for (i in 0 until n) {
+            val p = i * step
+            val a = p.toInt()
+            val b = min(a + 1, x.size - 1)
+            val t = (p - a).toFloat()
+            out[i] = x[a] * (1 - t) + x[b] * t
+        }
+        return out
+    }
+
+    /** Median pitch (Hz) of a stretch, or null if not voiced (for "किरदार के हिसाब से"). */
+    fun medianPitch(s: FloatArray, from: Int, to: Int): Double? {
+        val frame = 1024
+        val minLag = RATE / 400
+        val maxLag = RATE / 70
+        val f0s = ArrayList<Double>()
+        var i = max(0, from)
+        val end = min(to, s.size)
+        while (i + frame + maxLag < end) {
+            var r0 = 0f
+            for (j in i until i + frame) r0 += s[j] * s[j]
+            if (r0 / frame > 1e-4f) {
+                var best = 0
+                var bestR = 0f
+                for (lag in minLag..maxLag) {
+                    var r = 0f
+                    for (j in i until i + frame) r += s[j] * s[j + lag]
+                    if (r > bestR) { bestR = r; best = lag }
+                }
+                if (best > 0 && bestR / r0 > 0.45f) f0s.add(RATE.toDouble() / best)
+            }
+            i += 2048
+        }
+        if (f0s.size < 3) return null
+        f0s.sort()
+        return f0s[f0s.size / 2]
     }
 }
 
-/** Plays synthesized mono float audio. */
-class PcmPlayer {
-    private var track: AudioTrack? = null
-    @Volatile var playing = false
+/** Growable float array without boxing. */
+class FloatList {
+    private var a = FloatArray(1 shl 16)
+    var size = 0
         private set
-    private var generation = 0
+    fun add(v: Float) { if (size == a.size) a = a.copyOf(a.size * 2); a[size++] = v }
+    fun toArray(): FloatArray = a.copyOf(size)
+}
 
-    fun play(samples: FloatArray, sampleRate: Int, onDone: () -> Unit) {
-        stop()
-        val gen = ++generation
-        val t = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                .setSampleRate(sampleRate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .setBufferSizeInBytes(samples.size * 4)
-            .build()
-        t.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
-        t.notificationMarkerPosition = samples.size - 1
-        t.setPlaybackPositionUpdateListener(object : AudioTrack.OnPlaybackPositionUpdateListener {
-            override fun onMarkerReached(track: AudioTrack?) {
-                if (gen == generation) { playing = false; onDone() }
-            }
-            override fun onPeriodicNotification(track: AudioTrack?) {}
-        }, Handler(Looper.getMainLooper()))
-        track = t
-        playing = true
-        t.play()
+data class Heard(val start: Double, val end: Double, val text: String, val samplesFrom: Int, val samplesTo: Int)
+
+/**
+ * On-device speech recognition: Silero VAD + Whisper (sherpa-onnx int8).
+ * Downloads once on demand, then runs completely offline.
+ */
+object Asr {
+    private const val BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    private val lock = Mutex()
+    private var recognizer: OfflineRecognizer? = null
+    private var translateRecognizer: OfflineRecognizer? = null
+    private var loadedModel = ""
+    private var vadPath = ""
+
+    private fun modelsDir(context: Context) = File(context.filesDir, "models").apply { mkdirs() }
+
+    fun isDownloaded(context: Context, model: WhisperModel): Boolean =
+        File(modelsDir(context), "whisper-${model.id}/tokens.txt").isFile
+
+    fun deleteModel(context: Context, model: WhisperModel) {
+        if (loadedModel == model.id) release()
+        File(modelsDir(context), "whisper-${model.id}").deleteRecursively()
     }
 
-    fun pause() { track?.let { if (it.playState == AudioTrack.PLAYSTATE_PLAYING) it.pause() } }
-    fun resume() { track?.let { if (it.playState == AudioTrack.PLAYSTATE_PAUSED) it.play() } }
+    fun release() {
+        runCatching { recognizer?.release() }
+        runCatching { translateRecognizer?.release() }
+        recognizer = null
+        translateRecognizer = null
+        loadedModel = ""
+    }
 
-    fun stop() {
-        generation++
-        playing = false
-        track?.let { runCatching { it.stop() }; it.release() }
-        track = null
+    suspend fun ensure(context: Context, model: WhisperModel, progress: (String) -> Unit) = lock.withLock {
+        withContext(Dispatchers.IO) {
+            val dir = modelsDir(context)
+            val vad = File(dir, "silero_vad.onnx")
+            if (!vad.isFile) {
+                if (!SystemInfo.hasNetwork(context)) error("Whisper मॉडल पहली बार डाउनलोड करने के लिए इंटरनेट चाहिए।")
+                download(BASE + "silero_vad.onnx", vad) {}
+            }
+            vadPath = vad.absolutePath
+            val wdir = File(dir, "whisper-${model.id}")
+            if (!File(wdir, "tokens.txt").isFile) {
+                if (!SystemInfo.hasNetwork(context)) error("Whisper मॉडल पहली बार डाउनलोड करने के लिए इंटरनेट चाहिए।")
+                val avail = SystemInfo.availableBytes(dir)
+                if (avail < model.approxBytes * 2L) {
+                    error("स्टोरेज कम है — Whisper मॉडल के लिए कम से कम ${SystemInfo.formatBytes(model.approxBytes * 2L)} जगह चाहिए।")
+                }
+                val tar = File(dir, "whisper-${model.id}.tar.bz2")
+                try {
+                    download(BASE + "sherpa-onnx-whisper-${model.id}.tar.bz2", tar) { p ->
+                        progress("आवाज़ पहचानने वाला मॉडल डाउनलोड हो रहा है (सिर्फ़ पहली बार)… $p%")
+                    }
+                    progress("मॉडल खोल रहा हूँ…")
+                    extractWhisper(tar, wdir, model.id)
+                } finally {
+                    tar.delete()
+                }
+            }
+            if (recognizer == null || loadedModel != model.id) {
+                progress("आवाज़ पहचानने वाला मॉडल तैयार हो रहा है…")
+                release()
+                recognizer = OfflineRecognizer(config = config(wdir, "transcribe"))
+                loadedModel = model.id
+            }
+        }
+    }
+
+    private fun config(wdir: File, task: String) = OfflineRecognizerConfig(
+        featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+        modelConfig = OfflineModelConfig(
+            whisper = OfflineWhisperModelConfig(
+                encoder = File(wdir, "encoder.onnx").absolutePath,
+                decoder = File(wdir, "decoder.onnx").absolutePath,
+                language = "",
+                task = task,
+                tailPaddings = 1000,
+            ),
+            tokens = File(wdir, "tokens.txt").absolutePath,
+            numThreads = 4,
+            modelType = "whisper",
+        ),
+    )
+
+    private suspend fun download(url: String, to: File, progress: (Int) -> Unit) {
+        val tmp = File(to.path + ".part")
+        var conn = URL(url).openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 20_000
+        conn.readTimeout = 60_000
+        var hops = 0
+        try {
+            while (conn.responseCode in 300..399 && hops++ < 6) {
+                val loc = conn.getHeaderField("Location") ?: break
+                conn.disconnect()
+                conn = URL(URL(url), loc).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 20_000
+                conn.readTimeout = 60_000
+            }
+            if (conn.responseCode != 200) error("डाउनलोड नहीं हुआ (${conn.responseCode})")
+            val total = conn.contentLengthLong
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(1 shl 16)
+                    var done = 0L
+                    var last = -1
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (total > 0) {
+                            val p = (done * 100 / total).toInt()
+                            if (p != last) { last = p; progress(p) }
+                        }
+                    }
+                }
+            }
+            tmp.renameTo(to)
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun extractWhisper(tar: File, wdir: File, id: String) {
+        wdir.mkdirs()
+        TarArchiveInputStream(BZip2CompressorInputStream(tar.inputStream().buffered())).use { t ->
+            while (true) {
+                coroutineContext.ensureActive()
+                val e = t.nextEntry ?: break
+                val name = e.name.substringAfterLast('/')
+                val dest = when (name) {
+                    "$id-encoder.int8.onnx" -> "encoder.onnx"
+                    "$id-decoder.int8.onnx" -> "decoder.onnx"
+                    "$id-tokens.txt" -> "tokens.txt"
+                    else -> null
+                } ?: continue
+                File(wdir, dest).outputStream().use { t.copyTo(it) }
+            }
+        }
+        require(File(wdir, "encoder.onnx").isFile && File(wdir, "tokens.txt").isFile) { "मॉडल फाइल अधूरी है" }
+    }
+
+    fun newVad(): Vad = Vad(
+        config = VadModelConfig(
+            sileroVadModelConfig = SileroVadModelConfig(
+                model = vadPath,
+                threshold = 0.5f,
+                minSilenceDuration = 0.3f,
+                minSpeechDuration = 0.25f,
+                windowSize = 512,
+                maxSpeechDuration = 8f,
+            ),
+            sampleRate = 16000,
+            numThreads = 1,
+        )
+    )
+
+    suspend fun segments(samples: FloatArray): List<Pair<Int, Int>> = withContext(Dispatchers.Default) {
+        val vad = Vad(
+            config = VadModelConfig(
+                sileroVadModelConfig = SileroVadModelConfig(
+                    model = vadPath,
+                    threshold = 0.5f,
+                    minSilenceDuration = 0.35f,
+                    minSpeechDuration = 0.25f,
+                    windowSize = 512,
+                    maxSpeechDuration = 12f,
+                ),
+                sampleRate = 16000,
+                numThreads = 1,
+            )
+        )
+        try {
+            val out = ArrayList<Pair<Int, Int>>()
+            var i = 0
+            while (i + 512 <= samples.size) {
+                coroutineContext.ensureActive()
+                vad.acceptWaveform(samples.copyOfRange(i, i + 512))
+                while (!vad.empty()) {
+                    val s = vad.front()
+                    out.add(s.start to (s.start + s.samples.size))
+                    vad.pop()
+                }
+                i += 512
+            }
+            vad.flush()
+            while (!vad.empty()) {
+                val s = vad.front()
+                out.add(s.start to (s.start + s.samples.size))
+                vad.pop()
+            }
+            out
+        } finally {
+            vad.release()
+        }
+    }
+
+    suspend fun transcribe(context: Context, model: WhisperModel, samples: FloatArray, toEnglish: Boolean): Pair<String, String> =
+        withContext(Dispatchers.Default) {
+            val rec = if (!toEnglish) {
+                recognizer ?: error("Whisper तैयार नहीं है")
+            } else {
+                translateRecognizer ?: OfflineRecognizer(
+                    config = config(File(modelsDir(context), "whisper-${model.id}"), "translate")
+                ).also { translateRecognizer = it }
+            }
+            val stream = rec.createStream()
+            try {
+                stream.acceptWaveform(samples, 16000)
+                rec.decode(stream)
+                val r = rec.getResult(stream)
+                clean(r.text) to LangUtil.base(r.lang.replace("<|", "").replace("|>", ""))
+            } finally {
+                stream.release()
+            }
+        }
+
+    fun clean(s: String): String {
+        var t = s.replace(Regex("<\\|[^|]*\\|>"), "")
+        t = SubtitleTextCleaner.cleanSDH(t)?.speechText ?: ""
+        if (t.lowercase() in setOf("thank you.", "thanks for watching!", "you", "...", ".")) return ""
+        return if (t.any { it.isLetterOrDigit() }) t else ""
+    }
+}
+
+/** On-device translation with Google ML Kit (models download once per language, then work offline). */
+class Translate {
+    private val mutex = Mutex()
+    private var translator: Translator? = null
+    private var pair = ""
+
+    /** Returns false when ML Kit can't translate this source language or model download fails offline. */
+    suspend fun prepare(source: String, target: DubLanguage, progress: (String) -> Unit): Boolean = mutex.withLock {
+        val src = TranslateLanguage.fromLanguageTag(LangUtil.base(source)) ?: return false
+        val tgt = TranslateLanguage.fromLanguageTag(target.code) ?: return false
+        if (src == tgt) return false
+        val key = "$src>$tgt"
+        if (key == pair && translator != null) return true
+        runCatching { translator?.close() }
+        translator = null
+        pair = ""
+        val t = Translation.getClient(
+            TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build()
+        )
+        progress("अनुवाद वाली भाषा डाउनलोड हो रही है (सिर्फ़ पहली बार)…")
+        return try {
+            t.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+            translator = t
+            pair = key
+            true
+        } catch (_: Throwable) {
+            runCatching { t.close() }
+            false
+        }
+    }
+
+    suspend fun translate(texts: List<String>): List<String> = mutex.withLock {
+        val t = translator ?: return texts
+        texts.map { txt ->
+            if (txt.isBlank()) txt else runCatching { t.translate(txt).await() }.getOrDefault(txt)
+        }
+    }
+
+    fun close() {
+        runCatching { translator?.close() }
+        translator = null
+        pair = ""
     }
 }
