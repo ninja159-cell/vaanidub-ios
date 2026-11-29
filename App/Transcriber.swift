@@ -99,15 +99,14 @@ actor Transcriber {
     }
 
     static func clean(_ s: String) -> String {
-        var t = s.replacingOccurrences(of: "<\\|[^|]*\\|>", with: "", options: .regularExpression)
-        // sound tags like [Music], (applause), ♪
-        t = t.replacingOccurrences(of: "\\[[^\\]]*\\]|\\([^)]*\\)|[♪♫]+", with: " ", options: .regularExpression)
-        t = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedTokens = s.replacingOccurrences(of: "<\\|[^|]*\\|>", with: "", options: .regularExpression)
+        guard let cleaned = SubtitleTextCleaner.cleanSDH(strippedTokens), !cleaned.speechText.isEmpty else {
+            return ""
+        }
+        let t = cleaned.speechText
         // whisper's hallucinated "Thank you." on silence and similar fillers
         let junk: Set<String> = ["thank you.", "thanks for watching!", "you", "...", "."]
         if junk.contains(t.lowercased()) { return "" }
-        guard t.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }) else { return "" }
         return t
     }
 }

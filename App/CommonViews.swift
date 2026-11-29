@@ -53,6 +53,134 @@ struct ShareableURL: Identifiable {
     let url: URL
 }
 
+/// Small source badge showing which subtitle pipeline is active (e.g. "स्रोत: स्क्रीन").
+struct SourceBadgeView: View {
+    var activeSource: ActiveSubtitleSource
+
+    private var iconName: String {
+        switch activeSource {
+        case .screenOCR: return "text.viewfinder"
+        case .textSubtitles, .youtubeCC: return "captions.bubble.fill"
+        case .whisper: return "waveform"
+        case .none: return "sparkles"
+        }
+    }
+
+    var body: some View {
+        if activeSource != .none {
+            HStack(spacing: 4) {
+                Image(systemName: iconName)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Theme.accent)
+                Text(activeSource.badgeText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.black.opacity(0.64), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.35), lineWidth: 0.8))
+        }
+    }
+}
+
+/// Hint pill shown when both Source 1 (text/YT subs) and Source 2 (on-screen OCR) exist.
+struct ScreenSubtitlesHintPill: View {
+    var onSwitch: () -> Void
+    var onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onSwitch) {
+                HStack(spacing: 5) {
+                    Image(systemName: "text.viewfinder")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                    Text("स्क्रीन पर भी सबटाइटल मिले — बदलें?")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.vertical, 6)
+                .padding(.leading, 10)
+                .padding(.trailing, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: 26, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss hint")
+        }
+        .background(Theme.card.opacity(0.94), in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.65), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+    }
+}
+
+/// Fullscreen & overlay caption banner supporting अनुवाद / मूल / दोनों / बंद and SDH tag-only lines.
+struct CaptionOverlayView: View {
+    let line: DubLine?
+    let mode: CaptionDisplayMode
+    let dubEnabled: Bool
+    var bottomPadding: CGFloat = 26
+
+    var body: some View {
+        if mode != .off, dubEnabled, let line {
+            let primary = primaryText(for: line)
+            let secondary = secondaryText(for: line)
+            if !primary.isEmpty || !secondary.isEmpty {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 3) {
+                        if !primary.isEmpty {
+                            Text(primary)
+                                .font(.system(size: line.speakable ? 17.5 : 15, weight: line.speakable ? .semibold : .medium))
+                                .italic(!line.speakable)
+                                .lineSpacing(4)
+                                .foregroundStyle(line.speakable ? .white : .white.opacity(0.84))
+                                .multilineTextAlignment(.center)
+                        }
+                        if !secondary.isEmpty {
+                            Text(secondary)
+                                .font(.system(size: 13.5, weight: .regular))
+                                .lineSpacing(2)
+                                .foregroundStyle(.white.opacity(0.76))
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, bottomPadding)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func primaryText(for line: DubLine) -> String {
+        switch mode {
+        case .off: return ""
+        case .translated, .both: return line.text
+        case .original: return line.source.isEmpty ? line.text : line.source
+        }
+    }
+
+    private func secondaryText(for line: DubLine) -> String {
+        guard mode == .both, !line.source.isEmpty, line.source != line.text else { return "" }
+        return line.source
+    }
+}
+
 /// Small, always-visible dub status pill overlaid on a corner of the video player.
 struct DubStatusPill: View {
     @ObservedObject var engine: DubEngine
@@ -77,9 +205,9 @@ struct DubStatusPill: View {
                     .foregroundStyle(.white)
             } else {
                 Circle()
-                    .fill(engine.current != nil ? Theme.accent : Theme.accent.opacity(0.68))
+                    .fill(engine.isSpeakingNow ? Theme.accent : Theme.accent.opacity(0.68))
                     .frame(width: 7, height: 7)
-                Text(engine.current != nil ? "\(targetLanguage.hindiName) डब · बोल रहा है" : "\(targetLanguage.hindiName) डब")
+                Text(engine.isSpeakingNow ? "\(targetLanguage.hindiName) डब · बोल रहा है" : "\(targetLanguage.hindiName) डब")
                     .foregroundStyle(.white.opacity(0.92))
             }
         }
@@ -125,31 +253,47 @@ struct DubLagOverlay: View {
     }
 }
 
-/// The strip under the video: the line being spoken, plus status / warnings.
+/// The strip under the video: the line being spoken (or SDH tag), source badge, plus status / warnings.
 struct DubStrip: View {
     @ObservedObject var engine: DubEngine
     var status: String
     var warning: String?
     var note: String? = nil
     var showSource = false
+    var captionMode: CaptionDisplayMode = .translated
+    var activeSource: ActiveSubtitleSource = .none
+
+    private var effectiveMode: CaptionDisplayMode {
+        if showSource && captionMode == .translated { return .both }
+        return captionMode
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let line = engine.current {
+            if let line = engine.current, effectiveMode != .off {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "waveform")
-                        .foregroundStyle(Theme.accent)
+                    Image(systemName: line.speakable ? "waveform" : "music.note")
+                        .foregroundStyle(line.speakable ? Theme.accent : .white.opacity(0.65))
                         .padding(.top, 2)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(line.text)
-                            .font(.system(size: 17.5, weight: .semibold))
-                            .lineSpacing(4)
-                            .foregroundStyle(.white)
-                        if showSource && !line.source.isEmpty {
-                            Text(line.source)
-                                .font(.footnote)
-                                .lineSpacing(2)
-                                .foregroundStyle(.white.opacity(0.62))
+                        if effectiveMode == .original {
+                            Text(line.source.isEmpty ? line.text : line.source)
+                                .font(.system(size: 17, weight: .semibold))
+                                .italic(!line.speakable)
+                                .lineSpacing(4)
+                                .foregroundStyle(.white)
+                        } else {
+                            Text(line.text)
+                                .font(.system(size: 17.5, weight: .semibold))
+                                .italic(!line.speakable)
+                                .lineSpacing(4)
+                                .foregroundStyle(line.speakable ? .white : .white.opacity(0.82))
+                            if effectiveMode == .both && !line.source.isEmpty && line.source != line.text {
+                                Text(line.source)
+                                    .font(.footnote)
+                                    .lineSpacing(2)
+                                    .foregroundStyle(.white.opacity(0.62))
+                            }
                         }
                     }
                     Spacer(minLength: 0)
@@ -160,6 +304,8 @@ struct DubStrip: View {
                             .padding(.vertical, 3)
                             .background(Theme.elevated, in: Capsule())
                             .foregroundStyle(Theme.accent)
+                    } else if activeSource != .none {
+                        SourceBadgeView(activeSource: activeSource)
                     }
                 }
             } else if !status.isEmpty {
@@ -169,11 +315,21 @@ struct DubStrip: View {
                         .font(.subheadline)
                         .lineSpacing(3)
                         .foregroundStyle(.white.opacity(0.88))
+                    Spacer(minLength: 0)
+                    if activeSource != .none {
+                        SourceBadgeView(activeSource: activeSource)
+                    }
                 }
             } else {
-                Text("डब तैयार — वीडियो चलाइए")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.62))
+                HStack(spacing: 8) {
+                    Text("डब तैयार — वीडियो चलाइए")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.62))
+                    Spacer(minLength: 0)
+                    if activeSource != .none {
+                        SourceBadgeView(activeSource: activeSource)
+                    }
+                }
             }
             if let warning {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
@@ -192,6 +348,137 @@ struct DubStrip: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, minHeight: 70, alignment: .leading)
         .background(Theme.card)
+    }
+}
+
+/// Compact inline source/track/OCR bar for player screens (used on Web, YouTube, or inline bars).
+struct InlineSubtitleSourceBar: View {
+    var sourceChoice: SubtitleSourceChoice
+    var activeSource: ActiveSubtitleSource
+    var availableTracks: [SubtitleTrackOption]
+    var selectedTrackID: String?
+    var ocrLanguage: OCRLanguageOption
+    var supportsWhisper: Bool = true
+    var showScreenHint: Bool = false
+    var onSelectSource: (SubtitleSourceChoice) -> Void
+    var onSelectTrack: (String) -> Void
+    var onSelectOCRLanguage: (OCRLanguageOption) -> Void
+    var onSwitchToScreen: () -> Void
+    var onDismissHint: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if showScreenHint {
+                ScreenSubtitlesHintPill(onSwitch: onSwitchToScreen, onDismiss: onDismissHint)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if activeSource != .none {
+                        SourceBadgeView(activeSource: activeSource)
+                    }
+
+                    Menu {
+                        ForEach(SubtitleSourceChoice.allCases) { opt in
+                            Button {
+                                onSelectSource(opt)
+                            } label: {
+                                HStack {
+                                    Text(opt.title)
+                                    if sourceChoice == opt {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                            .disabled(!supportsWhisper && opt == .whisper)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "captions.bubble")
+                                .font(.caption.weight(.bold))
+                            Text("स्रोत: \(sourceChoice.shortTitle)")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 34)
+                        .background(Theme.elevated, in: Capsule())
+                    }
+
+                    if availableTracks.count > 1 {
+                        Menu {
+                            ForEach(availableTracks) { tr in
+                                Button {
+                                    onSelectTrack(tr.id)
+                                } label: {
+                                    HStack {
+                                        Text(tr.title)
+                                        if selectedTrackID == tr.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "list.bullet")
+                                    .font(.caption2.weight(.bold))
+                                Text(currentTrackTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(Theme.elevated, in: Capsule())
+                        }
+                    }
+
+                    if sourceChoice == .screenOCR || activeSource == .screenOCR || sourceChoice == .auto {
+                        Menu {
+                            ForEach(OCRLanguageOption.allCases) { lang in
+                                Button {
+                                    onSelectOCRLanguage(lang)
+                                } label: {
+                                    HStack {
+                                        Text(lang.title)
+                                        if ocrLanguage == lang {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "text.viewfinder")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(Theme.accent)
+                                Text("OCR: \(ocrLanguage.shortTitle)")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(Theme.elevated, in: Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .padding(.vertical, 6)
+        .background(Theme.deep)
+    }
+
+    private var currentTrackTitle: String {
+        if let id = selectedTrackID, let tr = availableTracks.first(where: { $0.id == id }) {
+            return tr.title
+        }
+        return "ट्रैक (\(availableTracks.count))"
     }
 }
 
@@ -216,27 +503,61 @@ struct LanguageMenu: View {
     }
 }
 
-/// Draggable, semi-transparent floating assistant orb + slide-out control panel for fullscreen video playback.
-/// Auto-hides alongside player controls when closed, and stays visible while its slide-out panel is open.
+/// Draggable, semi-transparent floating assistant orb + full-featured scrollable control panel for
+/// fullscreen playback across Local, Universal (VLC), Web, and YouTube players.
+/// Fits cleanly within any portrait or landscape screen height with a sticky header and its own ScrollView.
 struct FullscreenAssistantOrb: View {
+    @EnvironmentObject var state: AppState
+
     var controlsVisible: Bool
     @Binding var panelOpen: Bool
+
+    // Subtitle source & track
+    var sourceChoice: SubtitleSourceChoice
+    var activeSource: ActiveSubtitleSource
+    var availableTracks: [SubtitleTrackOption]
+    var selectedTrackID: String?
+    var supportsWhisper: Bool = true
+    var showScreenHint: Bool = false
+    var onSelectSource: (SubtitleSourceChoice) -> Void
+    var onSelectTrack: (String) -> Void
+    var onDismissScreenHint: () -> Void = {}
+
+    // OCR language
+    var onSelectOCRLanguage: (OCRLanguageOption) -> Void
+
+    // Dub on/off, dub language, voice
     var dubEnabled: Bool
     var onToggleDub: (Bool) -> Void
     var dubLanguage: DubLanguage
     var onSelectLanguage: (DubLanguage) -> Void
-    var captionsEnabled: Bool
-    var onToggleCaptions: (Bool) -> Void
+    var onSelectVoice: (String) -> Void
+
+    // Caption mode (अनुवाद / मूल / दोनों / बंद)
+    var captionMode: CaptionDisplayMode
+    var onSelectCaptionMode: (CaptionDisplayMode) -> Void
+
+    // Original volume & dub timing offset (±1 s)
+    var origVolume: Double
+    var onChangeOrigVolume: (Double) -> Void
+    var dubOffset: Double
+    var onChangeDubOffset: (Double) -> Void
+
+    // Speed
     var playbackSpeed: Float
     var onSelectSpeed: (Float) -> Void
+
+    // Status & quick navigation
     var statusText: String = ""
+    var onCloseFullScreen: () -> Void
+    var onQuickDownload: (() -> Void)? = nil
     var onInteract: () -> Void = {}
 
     @State private var dockedLeading = false
     @State private var verticalFraction: CGFloat = 0.44
     @State private var dragOffset: CGSize = .zero
 
-    private static let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private static let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     private var isShown: Bool { controlsVisible || panelOpen }
 
@@ -244,11 +565,22 @@ struct FullscreenAssistantOrb: View {
         GeometryReader { geo in
             let w = max(geo.size.width, 1)
             let h = max(geo.size.height, 1)
-            let clampedY = min(max(h * verticalFraction + dragOffset.height, 60), max(60, h - 76))
+            let safeTop = geo.safeAreaInsets.top
+            let safeBottom = geo.safeAreaInsets.bottom
+            let safeLeading = geo.safeAreaInsets.leading
+            let safeTrailing = geo.safeAreaInsets.trailing
+            let minY = max(52, safeTop + 44)
+            let maxY = max(minY, h - max(64, safeBottom + 56))
+            let clampedY = min(max(h * verticalFraction + dragOffset.height, minY), maxY)
 
-            ZStack(alignment: dockedLeading ? .topLeading : .topTrailing) {
+            let availW = max(240, w - safeLeading - safeTrailing - 24)
+            let availH = max(200, h - safeTop - safeBottom - 20)
+            let panelWidth = min(336, availW)
+            let panelMaxHeight = min(620, availH)
+
+            ZStack {
                 if panelOpen {
-                    Color.black.opacity(0.001)
+                    Color.black.opacity(0.36)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.easeOut(duration: 0.18)) {
@@ -256,27 +588,33 @@ struct FullscreenAssistantOrb: View {
                             }
                             onInteract()
                         }
-                }
 
-                HStack(spacing: 10) {
-                    if dockedLeading {
-                        orbButton(containerWidth: w, containerHeight: h)
-                        if panelOpen {
-                            slideOutPanel
-                                .transition(.move(edge: .leading).combined(with: .opacity))
-                        }
-                    } else {
-                        if panelOpen {
-                            slideOutPanel
-                                .transition(.move(edge: .trailing).combined(with: .opacity))
-                        }
-                        orbButton(containerWidth: w, containerHeight: h)
+                    HStack(spacing: 0) {
+                        if !dockedLeading { Spacer(minLength: 0) }
+                        fullPanel(width: panelWidth, maxHeight: panelMaxHeight)
+                            .transition(.move(edge: dockedLeading ? .leading : .trailing).combined(with: .opacity))
+                        if dockedLeading { Spacer(minLength: 0) }
                     }
+                    .padding(.leading, max(12, safeLeading + 8))
+                    .padding(.trailing, max(12, safeTrailing + 8))
+                    .padding(.top, max(10, safeTop + 6))
+                    .padding(.bottom, max(10, safeBottom + 6))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    ZStack(alignment: dockedLeading ? .topLeading : .topTrailing) {
+                        orbButton(containerWidth: w, containerHeight: h)
+                            .padding(.leading, dockedLeading ? max(14, safeLeading + 10) : 0)
+                            .padding(.trailing, dockedLeading ? 0 : max(14, safeTrailing + 10))
+                            .offset(x: dragOffset.width, y: clampedY - 23)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dockedLeading ? .topLeading : .topTrailing)
                 }
-                .padding(.horizontal, 14)
-                .offset(x: panelOpen ? 0 : dragOffset.width, y: clampedY - 22)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dockedLeading ? .topLeading : .topTrailing)
+            .onChange(of: geo.size) { _, _ in
+                // Clear any in-flight drag offset so the orb is never stuck off-screen after rotation.
+                dragOffset = .zero
+                verticalFraction = min(max(verticalFraction, 0.16), 0.82)
+            }
         }
         .opacity(isShown ? 1 : 0)
         .allowsHitTesting(isShown)
@@ -287,15 +625,15 @@ struct FullscreenAssistantOrb: View {
         Button {
             onInteract()
             withAnimation(.easeOut(duration: 0.2)) {
-                panelOpen.toggle()
+                panelOpen = true
             }
         } label: {
             ZStack {
                 Circle()
-                    .fill(Theme.deep.opacity(0.82))
+                    .fill(Theme.deep.opacity(0.84))
                     .overlay(
                         Circle()
-                            .strokeBorder(dubEnabled ? Theme.accent : Color.white.opacity(0.42), lineWidth: 1.8)
+                            .strokeBorder(dubEnabled ? Theme.accent : Color.white.opacity(0.45), lineWidth: 1.8)
                     )
                     .shadow(color: .black.opacity(0.5), radius: 8)
 
@@ -318,7 +656,7 @@ struct FullscreenAssistantOrb: View {
                     let newY = (containerHeight * verticalFraction + val.translation.height) / max(containerHeight, 1)
                     let endX = dockedLeading ? (36 + val.translation.width) : (containerWidth - 36 + val.translation.width)
                     withAnimation(.easeOut(duration: 0.22)) {
-                        verticalFraction = min(max(newY, 0.14), 0.84)
+                        verticalFraction = min(max(newY, 0.16), 0.82)
                         dockedLeading = endX < containerWidth * 0.5
                         dragOffset = .zero
                     }
@@ -327,13 +665,20 @@ struct FullscreenAssistantOrb: View {
         )
     }
 
-    private var slideOutPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+    private func fullPanel(width: CGFloat, maxHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // Sticky Header (always visible while body scrolls)
+            HStack(spacing: 8) {
                 Label("VaaniDub", systemImage: "sparkles")
-                    .font(.footnote.weight(.bold))
+                    .font(.subheadline.weight(.bold))
                     .foregroundStyle(Theme.accent)
-                Spacer()
+
+                if activeSource != .none {
+                    SourceBadgeView(activeSource: activeSource)
+                }
+
+                Spacer(minLength: 4)
+
                 Button {
                     onInteract()
                     withAnimation(.easeOut(duration: 0.18)) {
@@ -342,91 +687,415 @@ struct FullscreenAssistantOrb: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 36, height: 36)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close panel")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Theme.deep.opacity(0.96))
 
-            if !statusText.isEmpty {
-                Text(statusText)
-                    .font(.caption2)
-                    .lineSpacing(2)
-                    .foregroundStyle(.white.opacity(0.9))
-                    .lineLimit(2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-            }
+            Divider().background(Theme.border)
 
-            HStack(spacing: 6) {
-                panelChip(
-                    title: dubEnabled ? "डब चालू ✓" : "डब बंद",
-                    active: dubEnabled
-                ) {
-                    onToggleDub(!dubEnabled)
-                }
-                panelChip(
-                    title: captionsEnabled ? "कैप्शन ✓" : "कैप्शन बंद",
-                    active: captionsEnabled
-                ) {
-                    onToggleCaptions(!captionsEnabled)
-                }
-            }
+            // Scrollable Body containing ALL app controls
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !statusText.isEmpty {
+                        Text(statusText)
+                            .font(.caption)
+                            .lineSpacing(2)
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 9))
+                    }
 
-            Text("डब की भाषा")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.7))
+                    if showScreenHint {
+                        ScreenSubtitlesHintPill(
+                            onSwitch: {
+                                onInteract()
+                                onSelectSource(.screenOCR)
+                            },
+                            onDismiss: {
+                                onInteract()
+                                onDismissScreenHint()
+                            }
+                        )
+                    }
 
-            HStack(spacing: 5) {
-                ForEach(DubLanguage.allCases) { lang in
-                    let label = lang == .en ? "EN" : lang.name
-                    panelChip(title: label, active: dubLanguage == lang) {
-                        if dubLanguage != lang { onSelectLanguage(lang) }
+                    // 1. Dub On/Off
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("डब नियंत्रण")
+                        HStack(spacing: 8) {
+                            panelChip(title: dubEnabled ? "डब चालू ✓" : "डब चालू करें", active: dubEnabled) {
+                                onToggleDub(true)
+                            }
+                            panelChip(title: !dubEnabled ? "डब बंद ✓" : "डब बंद करें", active: !dubEnabled) {
+                                onToggleDub(false)
+                            }
+                        }
+                    }
+
+                    // 2. Subtitle Source + Track Picker
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("सबटाइटल स्रोत")
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                            ForEach(SubtitleSourceChoice.allCases) { opt in
+                                let disabled = !supportsWhisper && opt == .whisper
+                                panelChip(
+                                    title: opt.title,
+                                    active: sourceChoice == opt,
+                                    disabled: disabled
+                                ) {
+                                    onSelectSource(opt)
+                                }
+                            }
+                        }
+
+                        if availableTracks.count > 1 {
+                            Menu {
+                                ForEach(availableTracks) { tr in
+                                    Button {
+                                        onInteract()
+                                        onSelectTrack(tr.id)
+                                    } label: {
+                                        HStack {
+                                            Text(tr.title)
+                                            if selectedTrackID == tr.id {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                pickerRowLabel(title: "सबटाइटल ट्रैक", value: selectedTrackName)
+                            }
+                        }
+                    }
+
+                    // 3. OCR Language
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("OCR भाषा (स्क्रीन टेक्स्ट)")
+                        Menu {
+                            ForEach(OCRLanguageOption.allCases) { lang in
+                                Button {
+                                    onInteract()
+                                    onSelectOCRLanguage(lang)
+                                } label: {
+                                    HStack {
+                                        Text(lang.title)
+                                        if state.ocrLanguage == lang {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            pickerRowLabel(title: "OCR भाषा", value: state.ocrLanguage.title)
+                        }
+                    }
+
+                    // 4. Dub Language
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("डब की भाषा")
+                        HStack(spacing: 6) {
+                            ForEach(DubLanguage.allCases) { lang in
+                                let label = lang == .en ? "EN" : lang.name
+                                panelChip(title: label, active: dubLanguage == lang) {
+                                    if dubLanguage != lang { onSelectLanguage(lang) }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Voice Selector
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("आवाज़ (Voice)")
+                        let voices = VoiceCatalog.voices(for: dubLanguage)
+                        let packs = dubLanguage == .hi ? VoiceLibrary.usablePacks : []
+                        let currentVoiceID = state.voiceIDs[dubLanguage.rawValue] ?? ""
+
+                        Menu {
+                            Button {
+                                onInteract()
+                                onSelectVoice("")
+                            } label: {
+                                HStack {
+                                    Text(defaultVoiceLabel)
+                                    if currentVoiceID.isEmpty { Image(systemName: "checkmark") }
+                                }
+                            }
+                            ForEach(packs, id: \.name) { p in
+                                ForEach(p.speakers) { sp in
+                                    Button {
+                                        onInteract()
+                                        onSelectVoice(sp.id)
+                                    } label: {
+                                        HStack {
+                                            Text(sp.name)
+                                            if currentVoiceID == sp.id { Image(systemName: "checkmark") }
+                                        }
+                                    }
+                                }
+                            }
+                            ForEach(voices, id: \.identifier) { v in
+                                Button {
+                                    onInteract()
+                                    onSelectVoice(v.identifier)
+                                } label: {
+                                    HStack {
+                                        Text("iPhone · \(v.name) · \(VoiceCatalog.qualityName(v))")
+                                        if currentVoiceID == v.identifier { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        } label: {
+                            pickerRowLabel(title: "आवाज़", value: currentVoiceName(id: currentVoiceID, packs: packs, voices: voices))
+                        }
+                    }
+
+                    // 6. Caption Mode (अनुवाद / मूल / दोनों / बंद)
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("कैप्शन मोड")
+                        HStack(spacing: 6) {
+                            ForEach(CaptionDisplayMode.allCases) { mode in
+                                panelChip(title: mode.title, active: captionMode == mode) {
+                                    onSelectCaptionMode(mode)
+                                }
+                            }
+                        }
+                    }
+
+                    // 7. Original Volume
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            sectionHeader("मूल आवाज़ (Original Volume)")
+                            Spacer()
+                            Text("\(Int((origVolume * 100).rounded()))%")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Theme.accent)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { origVolume },
+                                set: {
+                                    onInteract()
+                                    onChangeOrigVolume($0)
+                                }
+                            ),
+                            in: 0...1
+                        )
+                        .tint(Theme.accent)
+                    }
+
+                    // 8. Dub Timing Offset ±1 s
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            sectionHeader("डब समय अंतर (±1 s)")
+                            Spacer()
+                            Text(String(format: "%+.1fs", dubOffset))
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(abs(dubOffset) > 0.01 ? Theme.accent : .white.opacity(0.8))
+                        }
+                        HStack(spacing: 6) {
+                            panelChip(title: "−0.1s", active: false) {
+                                onChangeDubOffset(max(-1.0, ((dubOffset - 0.1) * 10.0).rounded() / 10.0))
+                            }
+                            panelChip(title: "0.0s", active: abs(dubOffset) < 0.01) {
+                                onChangeDubOffset(0.0)
+                            }
+                            panelChip(title: "+0.1s", active: false) {
+                                onChangeDubOffset(min(1.0, ((dubOffset + 0.1) * 10.0).rounded() / 10.0))
+                            }
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { dubOffset },
+                                set: {
+                                    onInteract()
+                                    onChangeDubOffset(($0 * 10.0).rounded() / 10.0)
+                                }
+                            ),
+                            in: -1.0...1.0,
+                            step: 0.1
+                        )
+                        .tint(Theme.accent)
+                    }
+
+                    // 9. Speed
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("स्पीड (Speed)")
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 54), spacing: 6)], spacing: 6) {
+                            ForEach(Self.speeds, id: \.self) { spd in
+                                let label = spd == floor(spd) ? "\(Int(spd))×" : String(format: "%.2g×", spd)
+                                panelChip(title: label, active: abs(playbackSpeed - spd) < 0.04) {
+                                    onSelectSpeed(spd)
+                                }
+                            }
+                        }
+                    }
+
+                    // 10. Quick Actions: open file, मेरी वीडियो, download, web, home
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("त्वरित विकल्प (Quick Actions)")
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                            quickActionChip(title: "फाइल खोलें", icon: "folder.badge.plus") {
+                                runQuickNavigation {
+                                    state.path.removeAll()
+                                    state.selectedTab = .home
+                                    state.pendingOpenFilePicker = true
+                                }
+                            }
+                            quickActionChip(title: "मेरी वीडियो", icon: "film.stack") {
+                                runQuickNavigation {
+                                    state.path.removeAll()
+                                    state.selectedTab = .videos
+                                }
+                            }
+                            quickActionChip(title: "डाउनलोड", icon: "arrow.down.circle") {
+                                if let onQuickDownload {
+                                    panelOpen = false
+                                    onCloseFullScreen()
+                                    onQuickDownload()
+                                } else {
+                                    runQuickNavigation {
+                                        state.path.removeAll()
+                                        state.selectedTab = .videos
+                                        state.pendingDownloadPrompt = true
+                                    }
+                                }
+                            }
+                            quickActionChip(title: "वेब", icon: "globe") {
+                                runQuickNavigation {
+                                    state.path.removeAll()
+                                    state.selectedTab = .web
+                                }
+                            }
+                            quickActionChip(title: "होम", icon: "house.fill") {
+                                runQuickNavigation {
+                                    state.path.removeAll()
+                                    state.selectedTab = .home
+                                }
+                            }
+                        }
                     }
                 }
-            }
-
-            Text("स्पीड (Speed)")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.7))
-
-            HStack(spacing: 5) {
-                ForEach(Self.speeds, id: \.self) { spd in
-                    let label = spd == floor(spd) ? "\(Int(spd))×" : String(format: "%.2g×", spd)
-                    panelChip(title: label, active: abs(playbackSpeed - spd) < 0.05) {
-                        onSelectSpeed(spd)
-                    }
-                }
+                .padding(14)
             }
         }
-        .padding(12)
-        .frame(width: 252)
+        .frame(width: width)
+        .frame(maxHeight: maxHeight)
         .background(
             RoundedRectangle(cornerRadius: 16)
-                .fill(Theme.card.opacity(0.95))
+                .fill(Theme.card.opacity(0.96))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(Theme.accent.opacity(0.4), lineWidth: 1)
+                        .strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1)
                 )
-                .shadow(color: .black.opacity(0.55), radius: 14, y: 4)
+                .shadow(color: .black.opacity(0.6), radius: 16, y: 4)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
-    private func panelChip(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func runQuickNavigation(_ action: @escaping @MainActor () -> Void) {
+        onInteract()
+        panelOpen = false
+        onCloseFullScreen()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            action()
+        }
+    }
+
+    private var selectedTrackName: String {
+        if let id = selectedTrackID, let tr = availableTracks.first(where: { $0.id == id }) {
+            return tr.title
+        }
+        return availableTracks.first?.title ?? "ऑटो"
+    }
+
+    private var defaultVoiceLabel: String {
+        if dubLanguage == .hi, let v = VoiceLibrary.defaultNarrator {
+            let speakerName = v.0.speakers.first(where: { $0.sid == v.1 })?.name
+                ?? v.0.speakers.first?.name
+                ?? v.0.name
+            return "अपने आप (\(speakerName))"
+        }
+        return "अपने आप (सबसे अच्छी)"
+    }
+
+    private func currentVoiceName(id: String, packs: [VoicePack], voices: [AVSpeechSynthesisVoice]) -> String {
+        if id.isEmpty { return defaultVoiceLabel }
+        for p in packs {
+            if let sp = p.speakers.first(where: { $0.id == id }) { return sp.name }
+        }
+        if let v = voices.first(where: { $0.identifier == id }) { return "iPhone · \(v.name)" }
+        return defaultVoiceLabel
+    }
+
+    private func sectionHeader(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.72))
+    }
+
+    private func pickerRowLabel(title: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.75))
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+                .lineLimit(1)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(.horizontal, 10)
+        .frame(minHeight: 40)
+        .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func panelChip(title: String, active: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button {
+            guard !disabled else { return }
             onInteract()
             action()
         } label: {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 6)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 7)
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .background(active ? Theme.accent : Theme.elevated, in: RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(active ? Theme.onAccent : .white)
+                .foregroundStyle(disabled ? .white.opacity(0.32) : (active ? Theme.onAccent : .white))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    private func quickActionChip(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accent)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)
     }

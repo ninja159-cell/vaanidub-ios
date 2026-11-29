@@ -44,10 +44,10 @@ struct RootView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Route.self) { route in
                 switch route {
-                case .local(let url): UniversalPlayerView(url: url)
-                case .youtube(let id): YouTubeDubView(videoId: id)
-                case .web(let url): WebBrowserView(url: url)
-                case .download(let url): DownloadView(url: url)
+                case .local(let url): UniversalPlayerView(url: url).id(url)
+                case .youtube(let id): YouTubeDubView(videoId: id).id(id)
+                case .web(let url): WebBrowserView(url: url).id(url)
+                case .download(let url): DownloadView(url: url).id(url)
                 }
             }
         }
@@ -128,7 +128,19 @@ struct HomeView: View {
                 importingPhotos = true
             }
         }
-        .onAppear { recent = VideoLibrary.list() }
+        .onAppear {
+            recent = VideoLibrary.list()
+            if state.pendingOpenFilePicker {
+                state.pendingOpenFilePicker = false
+                pickingFiles = true
+            }
+        }
+        .onChange(of: state.pendingOpenFilePicker) { _, want in
+            if want {
+                state.pendingOpenFilePicker = false
+                pickingFiles = true
+            }
+        }
         .onChange(of: state.libraryVersion) { _, _ in
             recent = VideoLibrary.list()
         }

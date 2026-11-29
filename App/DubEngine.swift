@@ -5,9 +5,10 @@ struct DubLine: Identifiable, Equatable {
     let id: Int
     var start: Double
     var end: Double
-    var source: String      // what was said (original language)
-    var text: String        // what we say (target language)
-    var pitch: Double?      // median F0 of the original speaker, Hz (for per-character voices)
+    var source: String          // what was said (original language)
+    var text: String            // what we say (target language) — or display tag when !speakable
+    var pitch: Double?          // median F0 of the original speaker, Hz (for per-character voices)
+    var speakable: Bool = true  // false for SDH tag-only lines ([MUSIC], (laughs), ♪…): shown, not dubbed
 }
 
 /// What the engine needs from a player (AVPlayer for files, VLC for MKV/AVI, WKWebView for web/YouTube).
@@ -49,11 +50,12 @@ enum VoiceCatalog {
 /// Speaks dub lines in time with a playing video: pre-synthesizes upcoming lines ~40 s ahead
 /// on a background queue (modeled on desktop ui/scheduler.js), caches PCM per line with its
 /// gap-fitted speed factor, plays cached buffers immediately at line.start, and uses auto-slow
-/// strictly as a last resort.
+/// strictly as a last resort. Supports ±1 s timing offset and display-only SDH tag lines.
 @MainActor
 final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var lines: [DubLine] = []
     @Published private(set) var current: DubLine?
+    @Published private(set) var isSpeakingNow = false
     @Published private(set) var slowed = false
 
     // Debug lag metrics (Settings -> "डब लैग दिखाओ")
@@ -80,13 +82,32 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     var language: DubLanguage = .hi { didSet { if oldValue != language { handleSettingsChange(resetVoiceMetrics: true) } } }
     var voiceMode: VoiceMode = .narrator { didSet { if oldValue != voiceMode { handleSettingsChange(resetVoiceMetrics: true) } } }
-    var originalLevel: Float = 0.25
+    var originalLevel: Float = 0.25 {
+        didSet {
+            if isSpeakingNow {
+                playback?.setOriginalLevel(originalLevel)
+            }
+        }
+    }
     var autoSlow = true
     var preferredVoiceID: String? { didSet { if oldValue != preferredVoiceID { handleSettingsChange(resetVoiceMetrics: true) } } }
     var userSpeed: Float = 1.0 {
         didSet {
             if abs(oldValue - userSpeed) > 0.04 {
                 handleSettingsChange(resetVoiceMetrics: false)
+            }
+        }
+    }
+    /// User-adjustable dub timing offset in seconds (-1.0 ... +1.0). Positive = dub speaks later.
+    var timingOffset: Double = 0.0 {
+        didSet {
+            let clamped = max(-1.0, min(1.0, timingOffset))
+            if abs(clamped - timingOffset) > 0.0001 {
+                timingOffset = clamped
+                return
+            }
+            if abs(oldValue - timingOffset) > 0.001 {
+                handleTimingOffsetChange()
             }
         }
     }
@@ -122,8 +143,11 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private let pcm = PCMPlayer()
     private var busy = false
     private var speakToken = 0
+    private var speakTask: Task<Void, Never>?
     private var pendingSystemLine: DubLine?
+    private var activeUtterance: AVSpeechUtterance?
     private var next = 0
+    private var lastRawTime: Double = -1
     private var lastTime: Double = -1
     private var lastTickWallTime: Double = 0
     private var lastPlayingState = false
@@ -136,15 +160,22 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         synth.delegate = self
     }
 
-    private var speaking: Bool { busy || synth.isSpeaking }
+    private var speaking: Bool { busy || synth.isSpeaking || pcm.isPlaying }
 
     private var currentSettingsKey: String {
         "\(language.rawValue)|\(voiceMode.rawValue)|\(preferredVoiceID ?? "")|\(String(format: "%.2f", userSpeed))"
     }
 
+    private func shiftedTime(_ rawT: Double) -> Double {
+        max(0, rawT - timingOffset)
+    }
+
     // MARK: - Lines & Timeline Management
 
     func setLines(_ new: [DubLine]) {
+        silence()
+        current = nil
+        isSpeakingNow = false
         lines = new.sorted { $0.start < $1.start }
         playedIDs.removeAll()
         cache.removeAll()
@@ -156,7 +187,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         let anchor = max(lastTime, 0)
         if anchor > 0.5 {
-            for l in lines where l.end < anchor + 0.05 || (anchor - l.start > 1.0 && anchor - l.start > 0.5 * (l.end - l.start)) {
+            for l in lines where l.speakable && (l.end < anchor + 0.05 || (anchor - l.start > 1.0 && anchor - l.start > 0.5 * (l.end - l.start))) {
                 playedIDs.insert(l.id)
             }
         }
@@ -178,14 +209,17 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     /// Realigns queue immediately on user seek/scrub and cancels stale background synthesis.
-    func seek(to t: Double) {
-        let clamped = max(0, t)
+    func seek(to rawT: Double) {
+        let clampedRaw = max(0, rawT)
+        let clamped = shiftedTime(clampedRaw)
+        lastRawTime = clampedRaw
         lastTime = clamped
         lastTickWallTime = CFAbsoluteTimeGetCurrent()
         gateWaitStartedAt = nil
         gatingLineID = nil
         silence()
         current = nil
+        isSpeakingNow = false
         if slowed { setRate(1); slowed = false }
         playback?.setOriginalLevel(1)
 
@@ -201,12 +235,13 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
         // Recompute played set around the new position (same rule as scheduler.js _seek)
         playedIDs.removeAll()
-        for l in lines {
+        for l in lines where l.speakable {
             if l.end < clamped + 0.05 || (clamped - l.start > 1.0 && clamped - l.start > 0.5 * (l.end - l.start)) {
                 playedIDs.insert(l.id)
             }
         }
         resync(at: clamped)
+        updateDisplayOnlyCaption(at: clamped)
         evictCache(around: clamped)
         pumpPrefetch(at: clamped)
     }
@@ -215,6 +250,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         cancelPrefetch()
         silence()
         current = nil
+        isSpeakingNow = false
         gateWaitStartedAt = nil
         gatingLineID = nil
         if slowed { setRate(1); slowed = false }
@@ -245,6 +281,26 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    private func handleTimingOffsetChange() {
+        guard lastRawTime >= 0 else { return }
+        let eff = shiftedTime(lastRawTime)
+        lastTime = eff
+        // Recompute unplayed lines cleanly without discarding pre-synthesized audio cache!
+        playedIDs.removeAll()
+        for l in lines where l.speakable {
+            if l.id == current?.id && isSpeakingNow {
+                playedIDs.insert(l.id)
+            } else if l.end < eff + 0.05 || (eff - l.start > 1.0 && eff - l.start > 0.5 * (l.end - l.start)) {
+                playedIDs.insert(l.id)
+            }
+        }
+        resync(at: eff, keepSpeaking: isSpeakingNow)
+        if !isSpeakingNow {
+            updateDisplayOnlyCaption(at: eff)
+        }
+        pumpPrefetch(at: eff)
+    }
+
     private func resetLagStats() {
         lagSamples.removeAll()
         avgLagSeconds = 0
@@ -255,10 +311,12 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     // MARK: - Playback Gate Query
 
-    /// Returns the first unplayed line within `[t - 2.0, t + window]`, if any.
-    func firstUpcomingLine(at t: Double, within window: Double = lookaheadWindow) -> DubLine? {
-        lines.first { l in
-            !playedIDs.contains(l.id)
+    /// Returns the first unplayed speakable line within `[effT - 2.0, effT + window]`, if any.
+    func firstUpcomingLine(at rawT: Double, within window: Double = lookaheadWindow) -> DubLine? {
+        let t = shiftedTime(rawT)
+        return lines.first { l in
+            l.speakable
+                && !playedIDs.contains(l.id)
                 && l.end > t + 0.2
                 && l.start > t - 2.5
                 && l.start <= t + window
@@ -267,12 +325,15 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     /// True once the first upcoming line's neural audio is cached and ready to play immediately
     /// (or when no neural synthesis is needed, e.g. system voice, silent stretch, or timeout).
-    func isFirstUpcomingLineReady(at t: Double, within window: Double = 32.0) -> Bool {
-        let clamped = max(0, t)
-        if lastTime < 0 { lastTime = clamped }
+    func isFirstUpcomingLineReady(at rawT: Double, within window: Double = 32.0) -> Bool {
+        let clamped = shiftedTime(max(0, rawT))
+        if lastTime < 0 {
+            lastRawTime = max(0, rawT)
+            lastTime = clamped
+        }
         evictCache(around: clamped)
 
-        guard let upcoming = firstUpcomingLine(at: clamped, within: window) else {
+        guard let upcoming = firstUpcomingLine(at: rawT, within: window) else {
             gateWaitStartedAt = nil
             gatingLineID = nil
             pumpPrefetch(at: clamped)
@@ -309,13 +370,11 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 gatingLineID = upcoming.id
                 gateWaitStartedAt = now
             }
-            // Preempt non-urgent background work if gating on this first upcoming line
             if let flight = inFlightID, flight != upcoming.id, !inFlightUrgent {
                 cancelPrefetch()
             }
             pumpPrefetch(at: clamped, forceUrgentID: upcoming.id)
             if let started = gateWaitStartedAt, now - started > 12.0 {
-                // Safety valve so a stalled pack can never block video playback indefinitely.
                 return true
             }
             return false
@@ -332,8 +391,14 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func silence() {
         speakToken += 1
+        speakTask?.cancel()
+        speakTask = nil
+        restoreWork?.cancel()
+        restoreWork = nil
         busy = false
+        isSpeakingNow = false
         pendingSystemLine = nil
+        activeUtterance = nil
         pausedByVideo = false
         synth.stopSpeaking(at: .immediate)
         pcm.stop()
@@ -341,22 +406,35 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func resync(at t: Double, keepSpeaking: Bool = false) {
         if !keepSpeaking { silence(); current = nil }
-        next = lines.firstIndex(where: { !playedIDs.contains($0.id) && $0.end > t + 0.25 && $0.start > t - 2.5 }) ?? lines.count
-        if keepSpeaking, let cur = current, let i = lines.firstIndex(where: { $0.id == cur.id }) {
+        next = lines.firstIndex(where: { $0.speakable && !playedIDs.contains($0.id) && $0.end > t + 0.25 && $0.start > t - 2.5 }) ?? lines.count
+        if keepSpeaking, let cur = current, isSpeakingNow, let i = lines.firstIndex(where: { $0.id == cur.id }) {
             next = max(next, i + 1)
         }
     }
 
+    private func updateDisplayOnlyCaption(at t: Double) {
+        guard !speaking else { return }
+        if let tagLine = lines.first(where: { !$0.speakable && $0.start <= t + 0.05 && $0.end >= t }) {
+            if current?.id != tagLine.id {
+                current = tagLine
+            }
+        } else if let cur = current, !cur.speakable {
+            current = nil
+        }
+    }
+
     /// Call ~10× a second with the video time. Prefetch continues even while `playing == false`.
-    func tick(time t: Double, playing: Bool) {
+    func tick(time rawT: Double, playing: Bool) {
         let nowWall = CFAbsoluteTimeGetCurrent()
-        // Detect seek jump even when paused
-        if lastTime >= 0 && (t < lastTime - 0.6 || t > lastTime + 2.5) {
-            seek(to: t)
+        // Detect seek jump using raw video clock even when paused
+        if lastRawTime >= 0 && (rawT < lastRawTime - 0.6 || rawT > lastRawTime + 2.5) {
+            seek(to: rawT)
             lastPlayingState = playing
             return
         }
 
+        let t = shiftedTime(rawT)
+        lastRawTime = rawT
         lastTime = t
         lastTickWallTime = nowWall
         lastPlayingState = playing
@@ -368,6 +446,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         if !playing {
             if synth.isSpeaking && !synth.isPaused { synth.pauseSpeaking(at: .word); pausedByVideo = true }
             if pcm.isPlaying && !pcm.isPaused { pcm.pause(); pausedByVideo = true }
+            updateDisplayOnlyCaption(at: t)
             return
         }
         if pausedByVideo {
@@ -376,12 +455,14 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             pausedByVideo = false
         }
 
-        // Skip lines whose window has already passed while not speaking
+        // Skip non-speakable lines and lines whose window has already passed while not speaking
         while next < lines.count && !speaking {
             let cand = lines[next]
-            if playedIDs.contains(cand.id) || cand.end < t - 0.35 || t > deadline(for: cand) {
-                playedIDs.insert(cand.id)
-                cache.removeValue(forKey: cand.id)
+            if !cand.speakable || playedIDs.contains(cand.id) || cand.end < t - 0.35 || t > deadline(for: cand) {
+                if cand.speakable {
+                    playedIDs.insert(cand.id)
+                    cache.removeValue(forKey: cand.id)
+                }
                 next += 1
             } else {
                 break
@@ -389,7 +470,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         updateReadyCount()
 
-        if next < lines.count && lines[next].start <= t + Self.speakLead {
+        if next < lines.count && lines[next].speakable && lines[next].start <= t + Self.speakLead {
             if !speaking {
                 let line = lines[next]
                 next += 1
@@ -399,6 +480,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 slowed = true
                 slowedSince = t
             }
+        } else if !speaking {
+            updateDisplayOnlyCaption(at: t)
         }
 
         if slowed {
@@ -448,7 +531,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         let validIDs = Set(lines.map(\.id))
         var changed = false
         for id in Array(cache.keys) {
-            if current?.id == id { continue }
+            if current?.id == id && isSpeakingNow { continue }
             if playedIDs.contains(id) || !validIDs.contains(id) {
                 cache.removeValue(forKey: id)
                 changed = true
@@ -476,9 +559,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    /// Computes each line's speed factor at prefetch time from the gap to the next line.
+    /// Computes each line's speed factor at prefetch time from the gap to the next speakable line.
     private func computeSpeedFactor(for line: DubLine) -> Double {
-        let following = lines.first(where: { $0.start > line.start + 0.05 })
+        let following = lines.first(where: { $0.speakable && $0.start > line.start + 0.05 })
         let until = following.map(\.start) ?? (line.end + 0.8)
         let rawSlot = max(0.8, until - line.start)
         let scaledSlot = max(0.65, rawSlot / Double(max(0.5, userSpeed)))
@@ -503,7 +586,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         // Check if an urgent line arrived while a non-urgent far-ahead line is currently synthesizing
         if inFlightID != nil && !inFlightUrgent {
             let hasUrgentWaiting = lines.contains { x in
-                guard !playedIDs.contains(x.id), x.id != inFlightID, x.id != current?.id,
+                guard x.speakable, !playedIDs.contains(x.id), x.id != inFlightID, x.id != current?.id,
                       x.end > t - 0.2, x.start < t + Self.lookaheadWindow,
                       isLineUrgent(x, at: t, forceUrgentID: forceUrgentID) else { return false }
                 if case .ready(let c) = cache[x.id], c.settingsKey == settingsKey { return false }
@@ -521,7 +604,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         // Gather uncached neural-voice lines inside the 40 s lookahead window
         var chosen: (line: DubLine, pack: VoicePack, sid: Int, urgent: Bool)?
         for x in lines {
-            if playedIDs.contains(x.id) || x.id == current?.id { continue }
+            if !x.speakable { continue }
+            if playedIDs.contains(x.id) || (x.id == current?.id && isSpeakingNow) { continue }
             if x.end <= t - 0.25 { continue }
             if x.start >= t + Self.lookaheadWindow { break }
 
@@ -538,8 +622,6 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
             guard case .pack(let pack, let sid) = chooseVoice(for: x), pack.usable else { continue }
 
-            // If video is actively playing (not gating) and we know synthesis cost, skip lines that
-            // cannot possibly finish before their deadline (same check as scheduler.js _pumpSynth).
             let gatingThis = (gatingLineID == x.id || forceUrgentID == x.id)
             if lastPlayingState, !gatingThis, let spc = secPerChar {
                 let rateScale = Double(max(0.75, userSpeed))
@@ -551,7 +633,6 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
             let urgent = isLineUrgent(x, at: t, forceUrgentID: forceUrgentID)
             if urgent {
-                // Urgent lines jump straight to the front of the queue (lines is sorted by start).
                 chosen = (x, pack, sid, true)
                 break
             }
@@ -590,7 +671,6 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                     self.learnedCharsPerSec = self.learnedCharsPerSec.map { $0 * 0.7 + cps * 0.3 } ?? cps
                 }
 
-                // Pre-warm AVAudioEngine graph ahead of time so line 1 plays with ~0 ms cold-start hitch.
                 self.pcm.prepare(sampleRate: res.sampleRate)
 
                 let cached = CachedAudio(
@@ -619,10 +699,14 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     private func speak(_ line: DubLine, at t: Double) {
+        guard line.speakable else { return }
         playedIDs.insert(line.id)
         let factor = computeSpeedFactor(for: line)
+        speakTask?.cancel()
+        speakTask = nil
         current = line
         busy = true
+        isSpeakingNow = true
         speakToken += 1
         let token = speakToken
 
@@ -647,20 +731,19 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
             // 3. Cache miss (e.g. brand-new live cue with zero lead): wait on in-flight task if matching,
             //    otherwise synthesize urgently right now.
-            Task { @MainActor [weak self] in
+            speakTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 var readySamples: (samples: [Float], sampleRate: Int)?
 
                 if self.inFlightID == line.id, let task = self.prefetchTask {
                     await task.value
-                    guard token == self.speakToken else { return }
+                    guard token == self.speakToken, !Task.isCancelled else { return }
                     if case .ready(let cached) = self.cache[line.id] {
                         self.cache.removeValue(forKey: line.id)
                         self.updateReadyCount()
                         readySamples = (cached.samples, cached.sampleRate)
                     }
                 } else {
-                    // Preempt non-urgent background work so this live line finishes ASAP
                     if self.inFlightID != nil { self.cancelPrefetch() }
                     if let res = await pack.synthesizeWithMetrics(line.text, sid: sid, speed: Float(factor), urgent: true) {
                         let charCount = max(1, line.text.count)
@@ -670,12 +753,14 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                     }
                 }
 
-                guard token == self.speakToken else { return }
+                guard token == self.speakToken, !Task.isCancelled else { return }
+                self.speakTask = nil
 
                 // Drop if the video already ran far past this line while synthesizing
                 let nowT = self.estimatedVideoTimeNow()
                 if nowT > self.deadline(for: line) + 0.6 && self.next < self.lines.count && nowT >= self.lines[self.next].start {
                     self.busy = false
+                    self.isSpeakingNow = false
                     self.current = nil
                     self.pumpPrefetch(at: nowT)
                     return
@@ -713,7 +798,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         u.preUtteranceDelay = 0
         u.postUtteranceDelay = 0
         pendingSystemLine = line
+        activeUtterance = u
         busy = true
+        isSpeakingNow = true
         synth.speak(u)
     }
 
@@ -745,11 +832,13 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func started() {
         restoreWork?.cancel()
+        restoreWork = nil
         playback?.setOriginalLevel(originalLevel)
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didStart u: AVSpeechUtterance) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.activeUtterance === u else { return }
             if let line = self.pendingSystemLine {
                 self.pendingSystemLine = nil
                 self.recordAudioStartLag(for: line)
@@ -759,17 +848,29 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-        Task { @MainActor in self.finished() }
+        Task { @MainActor [weak self] in
+            guard let self, self.activeUtterance === u else { return }
+            self.activeUtterance = nil
+            self.finished()
+        }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
-        Task { @MainActor in self.finished() }
+        Task { @MainActor [weak self] in
+            guard let self, self.activeUtterance === u else { return }
+            self.activeUtterance = nil
+            self.finished()
+        }
     }
 
     private func finished() {
         busy = false
+        isSpeakingNow = false
         pendingSystemLine = nil
         current = nil
+        if lastTime >= 0 {
+            updateDisplayOnlyCaption(at: lastTime)
+        }
         restoreWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self, !self.speaking else { return }

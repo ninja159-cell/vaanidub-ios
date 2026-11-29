@@ -153,7 +153,7 @@
     if (p && p.catch) p.catch(function () {});
   }
 
-  async function start(target) {
+  async function start(target, wantedTrack) {
     var my = ++token;
     var alive = function () { return my === token; };
     post({ type: 'status', text: 'वीडियो देख रहा हूँ…' });
@@ -171,22 +171,40 @@
     if (!alive()) return;
     if (!inf || !inf.pr.length) {
       release(false);
-      post({ type: 'cues', none: true, videoId: inf && inf.videoId || currentId() });
+      post({ type: 'cues', none: true, videoId: inf && inf.videoId || currentId(), tracks: [] });
       return;
     }
     hold();
     // Does YouTube already have its own audio in the target language? If so, play that and skip
     // the whole synthesize-the-dub path — it sounds like a proper human dub, not TTS.
-    if (inf.audio && inf.audio.tracks && inf.audio.tracks.length > 1 && useTargetAudio(target)) {
+    if (!wantedTrack && inf.audio && inf.audio.tracks && inf.audio.tracks.length > 1 && useTargetAudio(target)) {
       release(true);
       post({ type: 'audio', ok: true, lang: target });
       return;
     }
     post({ type: 'status', text: 'डब तैयार हो रहा है — तब तक वीडियो रुका है…' });
     var tracks = T.normTracks(inf);
-    var pick = T.pickTrack(tracks, 'auto', inf);
+    var trackList = tracks.map(function (t) {
+      return {
+        id: (t.languageCode || '') + '|' + (t.kind || ''),
+        title: (t.displayName || t.languageCode || '') + (t.kind === 'asr' ? ' (Auto)' : ''),
+        lang: t.languageCode || ''
+      };
+    });
+    var pick;
+    if (wantedTrack && wantedTrack !== 'auto') {
+      var parts = String(wantedTrack).split('|');
+      var wLang = parts[0] || '';
+      var wKind = parts[1] || '';
+      var exact = tracks.find(function (t) { return t.languageCode === wLang && (t.kind || '') === wKind; })
+        || tracks.find(function (t) { return t.languageCode === wLang; });
+      pick = exact ? { track: exact, reason: 'chosen', warn: false } : T.pickTrack(tracks, 'auto', inf);
+    } else {
+      pick = T.pickTrack(tracks, 'auto', inf);
+    }
     var src = pick.track;
-    if (!src) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId }); return; }
+    if (!src) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId, tracks: trackList }); return; }
+    var chosenTrackId = (src.languageCode || '') + '|' + (src.kind || '');
     post({ type: 'status', text: 'सबटाइटल ला रहा हूँ (' + src.displayName + ')…' });
     hideCaptions();
 
@@ -206,7 +224,7 @@
       if (b && b.length > 20) cap = { url: u.toString(), body: b };
     }
     if (!alive()) return;
-    if (!cap) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture' }); return; }
+    if (!cap) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture', tracks: trackList }); return; }
     var srcCues = C.parseCaptions(cap.body);
     var srcChunks = C.buildChunks(srcCues);
     var translated = false, chunks = srcChunks;
@@ -226,6 +244,7 @@
     if (!alive()) return;
     release(true);
     post({ type: 'cues', videoId: inf.videoId, title: inf.title, srcLang: src.languageCode, kind: src.kind,
+      trackId: chosenTrackId, tracks: trackList,
       reason: pick.reason, translated: translated, chunks: chunks, srcChunks: srcChunks });
   }
 
@@ -235,16 +254,24 @@
     var id = currentId();
     if (id && id !== lastId) { lastId = id; post({ type: 'video', videoId: id }); }
     if (!v) return;
-    post({ type: 'tick', t: v.currentTime || 0, playing: !v.paused && !v.ended && v.readyState > 2, ad: isAd(), videoId: id });
+    var vr = null;
+    try {
+      var r = v.getBoundingClientRect();
+      if (r && r.width > 40 && r.height > 40) {
+        vr = { x: r.left, y: r.top, w: r.width, h: r.height };
+      }
+    } catch (e) {}
+    post({ type: 'tick', t: v.currentTime || 0, playing: !v.paused && !v.ended && v.readyState > 2, ad: isAd(), videoId: id, videoRect: vr });
   }, 150);
 
   window.__vd = {
-    start: function (target) { start(target); return true; },
+    start: function (target, wantedTrack) { start(target, wantedTrack); return true; },
     stop: function () { token++; release(false); var v = video(); if (v) { v.muted = false; v.playbackRate = 1; } return true; },
     setMuted: function (m) { var v = video(); if (v) v.muted = !!m; return true; },
     // Android WebView honours volume (iOS ignores it, so iOS uses setMuted)
     setVolume: function (x) { var v = video(); if (v) { v.muted = false; v.volume = Math.max(0, Math.min(1, x)); } return true; },
     setRate: function (r) { var v = video(); if (v) v.playbackRate = r; return true; },
+    hideCaptions: function () { hideCaptions(); return true; },
   };
   post({ type: 'ready' });
 })();

@@ -4,7 +4,8 @@ import Translation
 
 /// Apple's on-device Translation framework only hands out a TranslationSession inside
 /// `.translationTask { session in … }` on a visible view. This bridge keeps that closure alive
-/// and feeds it batches of text from anywhere in the app.
+/// and feeds it batches of text from anywhere in the app, cancelling queued continuations cleanly
+/// on stop or language switch so callers never hang or leak.
 @MainActor
 final class TranslatorBridge: ObservableObject {
     struct Job {
@@ -13,52 +14,101 @@ final class TranslatorBridge: ObservableObject {
     }
 
     @Published var configuration: TranslationSession.Configuration?
-    private(set) var stream: AsyncStream<Job>?
-    private var continuation: AsyncStream<Job>.Continuation?
+    private var pendingJobs: [Job] = []
+    private var waiter: CheckedContinuation<Job?, Never>?
+    private var activeGen = 0
     private var pair: (String, String)?
+    private var prepError: Error?
 
     /// Prepare a session for source -> target. Returns false when Apple can't translate the pair.
     func prepare(source: Locale.Language, target: Locale.Language) async -> Bool {
         let key = (source.minimalIdentifier, target.minimalIdentifier)
-        if let pair, pair == key, configuration != nil { return true }
+        if let pair, pair == key, configuration != nil, prepError == nil { return true }
         let status = await LanguageAvailability().status(from: source, to: target)
         if status == .unsupported { return false }
-        continuation?.finish()
-        let (s, c) = AsyncStream<Job>.makeStream()
-        stream = s
-        continuation = c
+        cancelPendingJobs()
+        activeGen += 1
         pair = key
+        prepError = nil
         configuration = TranslationSession.Configuration(source: source, target: target)
         return true
     }
 
     func translate(_ texts: [String]) async throws -> [String] {
-        guard let continuation else { throw VDError.translation("तैयार नहीं") }
+        guard configuration != nil else { throw VDError.translation("तैयार नहीं") }
+        if let prepError { throw prepError }
         if texts.isEmpty { return [] }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String], Error>) in
-            continuation.yield(Job(texts: texts, reply: cont))
+            let job = Job(texts: texts, reply: cont)
+            if let w = waiter {
+                waiter = nil
+                w.resume(returning: job)
+            } else {
+                pendingJobs.append(job)
+            }
         }
     }
 
     func stop() {
-        continuation?.finish()
-        continuation = nil
-        stream = nil
+        activeGen += 1
+        cancelPendingJobs()
         configuration = nil
         pair = nil
+        prepError = nil
     }
 
-    /// Runs inside `.translationTask`. Serves jobs until the stream ends.
+    private func cancelPendingJobs() {
+        if let w = waiter {
+            waiter = nil
+            w.resume(returning: nil)
+        }
+        let queued = pendingJobs
+        pendingJobs.removeAll()
+        for job in queued {
+            job.reply.resume(throwing: CancellationError())
+        }
+    }
+
+    private func nextJob(forGen gen: Int) async -> Job? {
+        guard gen == activeGen else { return nil }
+        if !pendingJobs.isEmpty {
+            return pendingJobs.removeFirst()
+        }
+        return await withCheckedContinuation { cont in
+            guard gen == self.activeGen else {
+                cont.resume(returning: nil)
+                return
+            }
+            if let old = self.waiter {
+                old.resume(returning: nil)
+            }
+            self.waiter = cont
+        }
+    }
+
+    /// Runs inside `.translationTask`. Serves jobs until configuration changes or `stop()` is called.
     func serve(_ session: TranslationSession) async {
-        guard let stream else { return }
+        let gen = activeGen
         do {
             try await session.prepareTranslation()
         } catch {
-            // the person declined the language download, or it failed: fail the jobs that come
-            for await job in stream { job.reply.resume(throwing: VDError.translation(error.localizedDescription)) }
+            // The person declined the language download, or it failed: fail current and future jobs immediately.
+            let wrapped = VDError.translation(error.localizedDescription)
+            if gen == activeGen {
+                prepError = wrapped
+                let queued = pendingJobs
+                pendingJobs.removeAll()
+                for job in queued {
+                    job.reply.resume(throwing: wrapped)
+                }
+            }
             return
         }
-        for await job in stream {
+        while let job = await nextJob(forGen: gen) {
+            if Task.isCancelled || gen != activeGen {
+                job.reply.resume(throwing: CancellationError())
+                break
+            }
             do {
                 let requests = job.texts.enumerated().map {
                     TranslationSession.Request(sourceText: $0.element, clientIdentifier: String($0.offset))

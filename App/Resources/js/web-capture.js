@@ -183,8 +183,34 @@
 
   // Layer 1: HTML5 v.textTracks (both cuechange listener AND activeCues/cues polling for WebKit HLS)
   var hookedTracks = new WeakSet();
+  var selectedTrackKey = '';
+  var lastTracksJson = '';
+
+  function collectTrackList(v) {
+    var out = [];
+    var tt = v && v.textTracks;
+    if (tt && tt.length) {
+      for (var i = 0; i < tt.length; i++) {
+        var t = tt[i];
+        var k = String(t.kind || '').toLowerCase();
+        if (k === 'chapters' || k === 'metadata') continue;
+        var label = t.label || t.language || ('Track ' + (i + 1));
+        out.push({ id: 'tt:' + i, title: label, lang: t.language || '' });
+      }
+    }
+    for (var j = 0; j < parsedTracks.length; j++) {
+      var pt = parsedTracks[j];
+      out.push({ id: 'net:' + j, title: (pt.lang || 'Web') + ' (VTT/SRT)', lang: pt.lang || '' });
+    }
+    return out;
+  }
+
   function pickBestTextTrack(tt) {
     if (!tt || !tt.length) return null;
+    if (selectedTrackKey && selectedTrackKey.indexOf('tt:') === 0) {
+      var idx = parseInt(selectedTrackKey.slice(3), 10);
+      if (isFinite(idx) && idx >= 0 && idx < tt.length) return tt[idx];
+    }
     var best = null, bestScore = -1;
     var targetCode = (panelState.lang || 'hi').toLowerCase();
     for (var i = 0; i < tt.length; i++) {
@@ -206,6 +232,12 @@
 
   function watchCaptions(v) {
     inspectTrackElements(v);
+    var tlist = collectTrackList(v);
+    var tJson = JSON.stringify(tlist);
+    if (tJson !== lastTracksJson) {
+      lastTracksJson = tJson;
+      post({ type: 'tracks', tracks: tlist });
+    }
     var tt = v.textTracks;
     var track = pickBestTextTrack(tt);
     if (track) {
@@ -242,7 +274,12 @@
     // Layer 2: Check intercepted .vtt / .srt cue lists (40s lookahead)
     if (on && parsedTracks.length) {
       var tNow = v.currentTime || 0;
-      var pt = parsedTracks[0];
+      var netIdx = 0;
+      if (selectedTrackKey && selectedTrackKey.indexOf('net:') === 0) {
+        var parsedIdx = parseInt(selectedTrackKey.slice(4), 10);
+        if (isFinite(parsedIdx) && parsedIdx >= 0 && parsedIdx < parsedTracks.length) netIdx = parsedIdx;
+      }
+      var pt = parsedTracks[netIdx];
       var pBatch = 0;
       for (var k = 0; k < pt.cues.length && pBatch < 12; k++) {
         var cue = pt.cues[k];
@@ -390,12 +427,32 @@
         emittedCues = {};
       }
       c.__vdLastT = curT;
+      var vr = null;
+      var ovRects = [];
+      try {
+        var isTop = (window === window.top);
+        var r = c.getBoundingClientRect();
+        if (isTop && r && r.width > 40 && r.height > 40) {
+          vr = { x: r.left, y: r.top, w: r.width, h: r.height };
+        }
+        if (isTop) {
+          [capBanner, panel].forEach(function (el) {
+            if (!el || el.style.display === 'none') return;
+            var er = el.getBoundingClientRect();
+            if (er && er.width > 4 && er.height > 4) {
+              ovRects.push({ x: er.left, y: er.top, w: er.width, h: er.height });
+            }
+          });
+        }
+      } catch (e) {}
       post({
         type: 'tick',
         t: curT,
         playing: !c.paused && !c.ended,
         hasCaptions: captionsActive,
-        src: c.currentSrc ? c.currentSrc.slice(0, 80) : ''
+        src: c.currentSrc ? c.currentSrc.slice(0, 80) : '',
+        videoRect: vr,
+        overlayRects: ovRects
       });
     }
     // Clear stale emitted keys older than 90s (exceeding the 40s prefetch window)
@@ -462,6 +519,12 @@
     renderPanel();
   }
 
+  function localSelectTrack(id) {
+    selectedTrackKey = id || '';
+    emittedCues = {};
+    if (current) watchCaptions(current);
+  }
+
   window.__vdCap = {
     start: function () { localStart(); broadcastFrames({ type: 'start' }); return true; },
     stop: function () { localStop(); broadcastFrames({ type: 'stop' }); return true; },
@@ -469,6 +532,7 @@
     setRate: function (r) { localSetRate(r); broadcastFrames({ type: 'rate', r: r }); return true; },
     setUserSpeed: function (s) { localSetUserSpeed(s); broadcastFrames({ type: 'speed', s: s }); return true; },
     setCaptions: function (c) { localSetCaptions(c); broadcastFrames({ type: 'captions', c: c }); return true; },
+    selectTrack: function (id) { localSelectTrack(id); broadcastFrames({ type: 'selectTrack', id: id }); return true; },
   };
 
   // =========================================================================
@@ -748,6 +812,7 @@
     else if (c.type === 'rate') localSetRate(c.r);
     else if (c.type === 'speed') localSetUserSpeed(c.s);
     else if (c.type === 'captions') localSetCaptions(c.c);
+    else if (c.type === 'selectTrack') localSelectTrack(c.id);
     else if (c.type === 'panelSet') applyPanelState(c.s);
     broadcastFrames(c);
   });

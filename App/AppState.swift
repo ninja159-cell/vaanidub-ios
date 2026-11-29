@@ -54,6 +54,187 @@ enum VoiceMode: String, CaseIterable, Identifiable {
     var title: String { self == .narrator ? "कहानीकार (एक आवाज़)" : "किरदार के हिसाब से" }
 }
 
+/// User-selected subtitle source preference (player bar & fullscreen assistant orb).
+enum SubtitleSourceChoice: String, CaseIterable, Identifiable, Codable, Sendable {
+    case auto
+    case textSubtitles
+    case screenOCR
+    case whisper
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "ऑटो"
+        case .textSubtitles: return "ऐप-YouTube सबटाइटल"
+        case .screenOCR: return "स्क्रीन पर लिखे सबटाइटल"
+        case .whisper: return "आवाज़ से (Whisper)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "ऑटो"
+        case .textSubtitles: return "सबटाइटल"
+        case .screenOCR: return "स्क्रीन"
+        case .whisper: return "आवाज़"
+        }
+    }
+}
+
+/// The subtitle source currently driving dubbing (shown in the player source badge).
+enum ActiveSubtitleSource: String, Equatable, Sendable {
+    case none
+    case textSubtitles
+    case youtubeCC
+    case screenOCR
+    case whisper
+
+    var badgeText: String {
+        switch self {
+        case .none: return ""
+        case .textSubtitles: return "स्रोत: सबटाइटल"
+        case .youtubeCC: return "स्रोत: YouTube CC"
+        case .screenOCR: return "स्रोत: स्क्रीन"
+        case .whisper: return "स्रोत: आवाज़"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .none: return "—"
+        case .textSubtitles: return "सबटाइटल"
+        case .youtubeCC: return "YouTube CC"
+        case .screenOCR: return "स्क्रीन (OCR)"
+        case .whisper: return "आवाज़ (Whisper)"
+        }
+    }
+}
+
+/// A selectable text subtitle track (sidecar file, MKV S_TEXT track, AVPlayer legible track, YouTube CC, or web track).
+struct SubtitleTrackOption: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let language: String?
+    var isImageTrack: Bool = false
+}
+
+/// How captions are displayed on screen (controlled from player & fullscreen orb).
+enum CaptionDisplayMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case translated
+    case original
+    case both
+    case off
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .translated: return "अनुवाद"
+        case .original: return "मूल"
+        case .both: return "दोनों"
+        case .off: return "बंद"
+        }
+    }
+}
+
+/// Language setting for Apple Vision on-screen OCR ("OCR भाषा").
+enum OCRLanguageOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case auto
+    case en
+    case hi
+    case ja
+    case zh
+    case ko
+    case es
+    case fr
+    case de
+    case ru
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "ऑटो (Auto)"
+        case .en: return "अंग्रेज़ी (English)"
+        case .hi: return "हिंदी (Hindi)"
+        case .ja: return "जापानी (日本語)"
+        case .zh: return "चीनी (中文)"
+        case .ko: return "कोरियाई (한국어)"
+        case .es: return "स्पैनिश (Español)"
+        case .fr: return "फ्रेंच (Français)"
+        case .de: return "जर्मन (Deutsch)"
+        case .ru: return "रूसी (Русский)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "ऑटो"
+        case .en: return "EN"
+        case .hi: return "हिंदी"
+        case .ja: return "日本語"
+        case .zh: return "中文"
+        case .ko: return "한국어"
+        case .es: return "ES"
+        case .fr: return "FR"
+        case .de: return "DE"
+        case .ru: return "RU"
+        }
+    }
+
+    /// Preferred BCP-47 identifiers for `VNRecognizeTextRequest.recognitionLanguages`.
+    nonisolated func visionLanguages(detected: String? = nil) -> [String] {
+        var list: [String]
+        switch self {
+        case .auto:
+            list = ["en-US", "hi-IN"]
+            if let d = detected, let mapped = Self.bcp47(for: d), !list.contains(mapped) {
+                list.append(mapped)
+            }
+        case .en: list = ["en-US"]
+        case .hi: list = ["hi-IN", "en-US"]
+        case .ja: list = ["ja-JP", "en-US"]
+        case .zh: list = ["zh-Hans", "zh-Hant", "en-US"]
+        case .ko: list = ["ko-KR", "en-US"]
+        case .es: list = ["es-ES", "en-US"]
+        case .fr: list = ["fr-FR", "en-US"]
+        case .de: list = ["de-DE", "en-US"]
+        case .ru: list = ["ru-RU", "en-US"]
+        }
+        return list
+    }
+
+    nonisolated var plausibilityCode: String {
+        switch self {
+        case .auto: return "auto"
+        case .en: return "en"
+        default: return rawValue
+        }
+    }
+
+    nonisolated static func bcp47(for langCode: String) -> String? {
+        let base = LangUtil.base(langCode)
+        switch base {
+        case "en": return "en-US"
+        case "hi": return "hi-IN"
+        case "ja": return "ja-JP"
+        case "zh": return "zh-Hans"
+        case "ko": return "ko-KR"
+        case "es": return "es-ES"
+        case "fr": return "fr-FR"
+        case "de": return "de-DE"
+        case "ru": return "ru-RU"
+        case "it": return "it-IT"
+        case "pt": return "pt-BR"
+        case "ar": return "ar-SA"
+        case "th": return "th-TH"
+        case "vi": return "vi-VN"
+        default: return nil
+        }
+    }
+}
+
 /// Whisper models the app can download on first use (from Hugging Face, then offline).
 enum WhisperModel: String, CaseIterable, Identifiable {
     case base = "openai_whisper-base"
@@ -75,6 +256,8 @@ final class AppState: ObservableObject {
     @Published var selectedTab: AppTab = .home
     @Published var libraryVersion: Int = 0
     @Published var banner: String?
+    @Published var pendingOpenFilePicker = false
+    @Published var pendingDownloadPrompt = false
 
     private static let d = UserDefaults.standard
     private var lastHandledIncoming: (path: String, date: Date)?
@@ -107,6 +290,28 @@ final class AppState: ObservableObject {
     /// Chosen voice identifier per language ("" = automatic best voice)
     @Published var voiceIDs: [String: String] = (AppState.d.dictionary(forKey: "voiceIDs") as? [String: String]) ?? [:] {
         didSet { AppState.d.set(voiceIDs, forKey: "voiceIDs") }
+    }
+    /// On-screen OCR language setting ("OCR भाषा")
+    @Published var ocrLanguage: OCRLanguageOption = OCRLanguageOption(rawValue: AppState.d.string(forKey: "ocrLanguage") ?? "") ?? .auto {
+        didSet { AppState.d.set(ocrLanguage.rawValue, forKey: "ocrLanguage") }
+    }
+    /// Caption overlay mode across all players (अनुवाद / मूल / दोनों / बंद)
+    @Published var captionMode: CaptionDisplayMode = CaptionDisplayMode(rawValue: AppState.d.string(forKey: "captionMode") ?? "") ?? .translated {
+        didSet { AppState.d.set(captionMode.rawValue, forKey: "captionMode") }
+    }
+    /// Dub timing offset in seconds (-1.0 ... +1.0)
+    @Published var dubOffset: Double = {
+        let v = (AppState.d.object(forKey: "dubOffset") as? Double) ?? 0.0
+        return max(-1.0, min(1.0, v))
+    }() {
+        didSet {
+            let clamped = max(-1.0, min(1.0, (dubOffset * 10.0).rounded() / 10.0))
+            if abs(clamped - dubOffset) > 0.0001 {
+                dubOffset = clamped
+                return
+            }
+            AppState.d.set(dubOffset, forKey: "dubOffset")
+        }
     }
 
     // MARK: - Opening things
@@ -367,6 +572,9 @@ enum VideoLibrary {
 
     static func delete(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
+        Task {
+            await VideoMetadataCache.shared.invalidate(for: url)
+        }
         Task { @MainActor in
             WatchProgressStore.shared.remove(for: url)
         }

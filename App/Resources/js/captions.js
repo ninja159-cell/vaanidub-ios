@@ -86,11 +86,19 @@ function buildChunks(cues, opts = {}) {
   const out = [];
   let cur = null;
   for (const c0 of cues) {
-    const text = clean(c0.text.replace(SOUND_TAG, ' ').replace(/^[-–—>]+\s*/, ''));
-    if (!text || !/[\p{L}\p{N}]/u.test(text)) continue;
-    const c = { start: c0.start, end: c0.end, text };
+    const raw = clean(c0.text || '');
+    if (!raw) continue;
+    const text = clean(raw.replace(SOUND_TAG, ' ').replace(/^[-–—>]+\s*/, ''));
+    if (!text || !/[\p{L}\p{N}]/u.test(text)) {
+      // Tag-only SDH cue (e.g. [Music], (laughs), ♪): emit standalone so the app can display without dubbing
+      if (cur) { out.push(cur); cur = null; }
+      out.push({ start: c0.start, end: c0.end, text: raw, tagOnly: true });
+      continue;
+    }
+    const c = { start: c0.start, end: c0.end, text, tagOnly: false };
     if (
       cur &&
+      !cur.tagOnly &&
       c.start - cur.end <= gap &&
       c.end - cur.start <= maxDur &&
       cur.text.length + c.text.length + 1 <= maxChars &&
@@ -104,7 +112,13 @@ function buildChunks(cues, opts = {}) {
     }
   }
   if (cur) out.push(cur);
-  return out.map((c, i) => ({ i, start: +c.start.toFixed(3), end: +c.end.toFixed(3), text: c.text }));
+  return out.map((c, i) => ({
+    i,
+    start: +c.start.toFixed(3),
+    end: +c.end.toFixed(3),
+    text: c.text,
+    tagOnly: !!c.tagOnly,
+  }));
 }
 
 // Info from a /api/timedtext URL.
