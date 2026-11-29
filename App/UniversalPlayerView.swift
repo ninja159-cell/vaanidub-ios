@@ -18,7 +18,7 @@ struct UniversalPlayerView: View {
     }
 }
 
-// MARK: - VLC Player Screen + Controls + Dub Options
+// MARK: - VLC Player Screen + Gestures + Lock + Dub Options
 
 struct VLCPlayerScreen: View {
     @EnvironmentObject var state: AppState
@@ -26,8 +26,12 @@ struct VLCPlayerScreen: View {
     @State private var showSource = false
     @State private var showControls = true
     @State private var isFullScreen = false
+    @State private var isLocked = false
+    @State private var isZoomFill = false
     @State private var orbPanelOpen = false
     @State private var hideTask: Task<Void, Never>?
+
+    private static let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     init(url: URL) {
         _session = StateObject(wrappedValue: VLCDubSession(url: url))
@@ -42,12 +46,13 @@ struct VLCPlayerScreen: View {
             if !session.finished && session.duration > 0 && session.processedUntil > 0 {
                 ProgressView(value: min(1, session.processedUntil / max(session.duration, 1)))
                     .tint(Theme.accent)
-                    .padding(.horizontal, 14).padding(.top, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
             }
 
             DubStrip(
                 engine: session.engine,
-                status: session.dubEnabled ? session.status : "डब बंद है — मूल आवाज़ चल रही है",
+                status: session.displayStatus,
                 warning: session.error ?? session.warning,
                 showSource: showSource
             )
@@ -55,15 +60,18 @@ struct VLCPlayerScreen: View {
             List {
                 if let lang = session.sourceLanguage {
                     LabeledContent("वीडियो की भाषा", value: LangUtil.displayName(lang))
+                        .listRowBackground(Theme.card)
                 }
                 if session.usingCaptions {
                     LabeledContent("तरीका", value: "वीडियो की सबटाइटल से (तेज़)")
+                        .listRowBackground(Theme.card)
                 }
 
                 Toggle("डब आवाज़ चालू", isOn: Binding(
                     get: { session.dubEnabled },
                     set: { session.setDubEnabled($0, state: state) }
                 ))
+                .listRowBackground(Theme.card)
 
                 Picker("डब की भाषा", selection: Binding(
                     get: { state.target },
@@ -75,16 +83,27 @@ struct VLCPlayerScreen: View {
                 )) {
                     ForEach(DubLanguage.allCases, id: \.self) { l in Text(l.hindiName).tag(l) }
                 }
+                .listRowBackground(Theme.card)
 
                 Picker("स्पीड (Speed)", selection: Binding(
                     get: { session.userSpeed },
                     set: { session.setUserSpeed($0) }
                 )) {
-                    Text("0.75×").tag(Float(0.75))
-                    Text("1×").tag(Float(1.0))
-                    Text("1.25×").tag(Float(1.25))
-                    Text("1.5×").tag(Float(1.5))
-                    Text("2×").tag(Float(2.0))
+                    ForEach(Self.speeds, id: \.self) { s in
+                        Text(s == floor(s) ? "\(Int(s))×" : String(format: "%.2g×", s)).tag(s)
+                    }
+                }
+                .listRowBackground(Theme.card)
+
+                if session.currentTime > 10 && session.duration > 0 {
+                    Button {
+                        WatchProgressStore.shared.remove(for: session.url)
+                        session.seekFraction(0)
+                    } label: {
+                        Label("शुरू से चलाएँ (0:00)", systemImage: "arrow.counterclockwise")
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .listRowBackground(Theme.card)
                 }
 
                 if session.audioTracks.count > 1 {
@@ -96,6 +115,7 @@ struct VLCPlayerScreen: View {
                             Text(t.name).tag(t.index)
                         }
                     }
+                    .listRowBackground(Theme.card)
                 }
 
                 if !session.subtitleTracks.isEmpty {
@@ -107,12 +127,19 @@ struct VLCPlayerScreen: View {
                             Text(t.name).tag(t.index)
                         }
                     }
+                    .listRowBackground(Theme.card)
                 }
 
                 Toggle("मूल लाइन भी दिखाएँ", isOn: $showSource)
+                    .listRowBackground(Theme.card)
 
                 Section("लाइनें") {
-                    LinesList(engine: session.engine)
+                    LinesList(engine: session.engine) { lineStart in
+                        if session.duration > 0 {
+                            session.seekFraction(lineStart / session.duration)
+                        }
+                    }
+                    .listRowBackground(Theme.card)
                 }
             }
             .listStyle(.insetGrouped)
@@ -122,44 +149,63 @@ struct VLCPlayerScreen: View {
         .translationHost(session.translator)
         .navigationTitle(session.url.deletingPathExtension().lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isFullScreen = true
+                    showControls = true
+                    scheduleHideControls()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(minWidth: 36, minHeight: 44)
+                }
+                .accessibilityLabel("Fullscreen")
+            }
+        }
         .keepScreenAwake()
         .fullScreenCover(isPresented: $isFullScreen) {
             ZStack {
                 Color.black.ignoresSafeArea()
                 videoPlayerArea(fullScreen: true)
                     .ignoresSafeArea()
+
                 if session.showCaptionsOverlay, let line = session.engine.current, session.dubEnabled {
                     VStack {
                         Spacer()
                         Text(line.text)
                             .font(.system(size: 18, weight: .semibold))
+                            .lineSpacing(4)
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
-                            .padding(.bottom, showControls ? 76 : 24)
+                            .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(.bottom, (showControls && !isLocked) ? 78 : 26)
                     }
                     .allowsHitTesting(false)
                 }
 
-                FullscreenAssistantOrb(
-                    controlsVisible: showControls,
-                    panelOpen: $orbPanelOpen,
-                    dubEnabled: session.dubEnabled,
-                    onToggleDub: { session.setDubEnabled($0, state: state) },
-                    dubLanguage: state.target,
-                    onSelectLanguage: { newLang in
-                        state.target = newLang
-                        session.restart(state: state)
-                    },
-                    captionsEnabled: session.showCaptionsOverlay,
-                    onToggleCaptions: { session.setCaptionsOverlay($0) },
-                    playbackSpeed: session.userSpeed,
-                    onSelectSpeed: { session.setUserSpeed($0) },
-                    statusText: !session.status.isEmpty ? session.status : (session.dubEnabled ? "डब चालू · \(state.target.hindiName)" : "डब बंद"),
-                    onInteract: { scheduleHideControls() }
-                )
+                if !isLocked {
+                    FullscreenAssistantOrb(
+                        controlsVisible: showControls,
+                        panelOpen: $orbPanelOpen,
+                        dubEnabled: session.dubEnabled,
+                        onToggleDub: { session.setDubEnabled($0, state: state) },
+                        dubLanguage: state.target,
+                        onSelectLanguage: { newLang in
+                            state.target = newLang
+                            session.restart(state: state)
+                        },
+                        captionsEnabled: session.showCaptionsOverlay,
+                        onToggleCaptions: { session.setCaptionsOverlay($0) },
+                        playbackSpeed: session.userSpeed,
+                        onSelectSpeed: { session.setUserSpeed($0) },
+                        statusText: !session.displayStatus.isEmpty
+                            ? session.displayStatus
+                            : (session.dubEnabled ? "डब चालू · \(state.target.hindiName)" : "डब बंद"),
+                        onInteract: { scheduleHideControls() }
+                    )
+                }
             }
             .keepScreenAwake()
         }
@@ -177,125 +223,50 @@ struct VLCPlayerScreen: View {
     @ViewBuilder
     private func videoPlayerArea(fullScreen: Bool) -> some View {
         ZStack {
-            VLCVideoSurface(session: session, isFullScreenSurface: fullScreen)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showControls.toggle()
-                    }
-                    if showControls { scheduleHideControls() }
-                }
+            VLCVideoSurface(
+                session: session,
+                isFullScreenSurface: fullScreen,
+                isZoomFill: isZoomFill
+            )
 
-            if session.buffering {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.white)
-                    .allowsHitTesting(false)
-            }
-
-            if showControls {
-                controlsOverlay(fullScreen: fullScreen)
-            }
-        }
-    }
-
-    private func controlsOverlay(fullScreen: Bool) -> some View {
-        ZStack {
-            Color.black.opacity(0.38)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if orbPanelOpen {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) { orbPanelOpen = false }
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.18)) { showControls = false }
-                    }
-                }
-
-            HStack(spacing: 38) {
-                Button {
-                    session.skip(by: -10)
+            PlayerInteractiveOverlay(
+                title: session.url.deletingPathExtension().lastPathComponent,
+                fullScreen: fullScreen,
+                isPlaying: session.isPlaying,
+                isBufferingOrGating: session.buffering || (session.dubEnabled && session.waiting),
+                currentTime: session.currentTime,
+                duration: session.duration,
+                userSpeed: session.userSpeed,
+                showControls: $showControls,
+                isLocked: $isLocked,
+                isZoomFill: $isZoomFill,
+                engine: session.engine,
+                dubEnabled: session.dubEnabled,
+                waitingForDub: session.waiting && session.dubEnabled,
+                targetLanguage: state.target,
+                showDubLag: state.showDubLag,
+                showPiPButton: false,
+                isPiPActive: false,
+                onTogglePiP: nil,
+                onTogglePlay: { session.togglePlay() },
+                onSkip: { session.skip(by: $0) },
+                onScrubChanged: { frac, editing in
+                    session.scrub(to: Float(frac))
+                    session.finishScrub(editing: editing)
+                },
+                onSelectSpeed: { session.setUserSpeed($0) },
+                onToggleFullScreen: {
+                    orbPanelOpen = false
+                    isFullScreen.toggle()
+                    showControls = true
                     scheduleHideControls()
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-
-                Button {
-                    session.togglePlay()
-                    scheduleHideControls()
-                } label: {
-                    Image(systemName: session.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 52))
-                        .foregroundStyle(.white)
-                }
-
-                Button {
-                    session.skip(by: 10)
-                    scheduleHideControls()
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-            }
-
-            VStack {
-                if fullScreen {
-                    HStack {
-                        Button {
-                            orbPanelOpen = false
-                            isFullScreen = false
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(16)
-                        }
-                        Text(session.url.deletingPathExtension().lastPathComponent)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                }
-                Spacer()
-                HStack(spacing: 10) {
-                    Text(LocalDubSession.clock(session.currentTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white)
-
-                    Slider(
-                        value: Binding(
-                            get: { Double(session.position) },
-                            set: { session.scrub(to: Float($0)) }
-                        ),
-                        in: 0...1,
-                        onEditingChanged: { editing in
-                            session.finishScrub(editing: editing)
-                            scheduleHideControls()
-                        }
-                    )
-                    .tint(Theme.accent)
-
-                    Text(LocalDubSession.clock(session.duration))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white)
-
-                    Button {
-                        orbPanelOpen = false
-                        isFullScreen.toggle()
-                        scheduleHideControls()
-                    } label: {
-                        Image(systemName: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(4)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, fullScreen ? 22 : 10)
-            }
+                },
+                onCloseFullScreen: {
+                    orbPanelOpen = false
+                    isFullScreen = false
+                },
+                onActivity: { scheduleHideControls() }
+            )
         }
     }
 
@@ -303,37 +274,93 @@ struct VLCPlayerScreen: View {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled, session.isPlaying, !session.isScrubbing, !orbPanelOpen else { return }
-            withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
+            guard !Task.isCancelled, !session.isScrubbing, !orbPanelOpen else { return }
+            if session.isPlaying || isLocked {
+                withAnimation(.easeOut(duration: 0.2)) { showControls = false }
+            }
         }
     }
 }
 
-// MARK: - UIKit Video Drawable Surface
+// MARK: - UIKit Video Drawable Surface (with Pinch Fit/Fill Support)
 
 struct VLCVideoSurface: UIViewRepresentable {
     @ObservedObject var session: VLCDubSession
     let isFullScreenSurface: Bool
+    let isZoomFill: Bool
 
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView()
-        v.backgroundColor = .black
-        v.clipsToBounds = true
-        v.isUserInteractionEnabled = false
+    final class ContainerView: UIView {
+        let drawable = UIView()
+        var zoomFill = false
+        var naturalVideoSize: CGSize = .zero
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            clipsToBounds = true
+            isUserInteractionEnabled = false
+            drawable.backgroundColor = .black
+            drawable.isUserInteractionEnabled = false
+            addSubview(drawable)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            drawable.bounds = bounds
+            drawable.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            applyZoom()
+        }
+
+        func applyZoom() {
+            guard zoomFill, bounds.width > 1, bounds.height > 1 else {
+                if drawable.transform != .identity {
+                    drawable.transform = .identity
+                }
+                return
+            }
+            let vw = naturalVideoSize.width > 1 ? naturalVideoSize.width : 16
+            let vh = naturalVideoSize.height > 1 ? naturalVideoSize.height : 9
+            let containerAspect = bounds.width / bounds.height
+            let videoAspect = vw / vh
+            let rawScale = containerAspect > videoAspect ? (containerAspect / videoAspect) : (videoAspect / containerAspect)
+            let scale = min(1.55, max(1.01, rawScale))
+            let target = CGAffineTransform(scaleX: scale, y: scale)
+            if drawable.transform != target {
+                drawable.transform = target
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> ContainerView {
+        let v = ContainerView()
+        v.zoomFill = isZoomFill
+        v.naturalVideoSize = session.videoSize
         if isFullScreenSurface {
-            session.attachFullScreenView(v)
+            session.attachFullScreenView(v.drawable)
         } else {
-            session.attachInlineView(v)
+            session.attachInlineView(v.drawable)
         }
         return v
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: ContainerView, context: Context) {
+        uiView.naturalVideoSize = session.videoSize
+        if uiView.zoomFill != isZoomFill {
+            uiView.zoomFill = isZoomFill
+            UIView.animate(withDuration: 0.18) {
+                uiView.applyZoom()
+            }
+        } else {
+            uiView.applyZoom()
+        }
+    }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
-        // Re-attachment to inline view is handled on @MainActor in VLCDubSession
+    static func dismantleUIView(_ uiView: ContainerView, coordinator: ()) {
+        let drawable = uiView.drawable
         Task { @MainActor in
-            NotificationCenter.default.post(name: .vlcSurfaceDismantled, object: uiView)
+            NotificationCenter.default.post(name: .vlcSurfaceDismantled, object: drawable)
         }
     }
 }
@@ -358,10 +385,12 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
 
     @Published var isPlaying = false
     @Published var buffering = true
+    @Published var waiting = true
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var position: Float = 0
     @Published var isScrubbing = false
+    @Published var videoSize: CGSize = .zero
 
     @Published var status = ""
     @Published var warning: String?
@@ -395,6 +424,12 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     private var fadeStep = 0
     private var currentDuckTarget: Float = 1
     private var startedOnce = false
+    private var userPaused = false
+    private var pendingResumeSec: Double?
+    private var initialStartOffset: Double = 0
+    private var gatedPauseApplied = false
+    private var seekGuardTarget: Double?
+    private var seekGuardUntil: Double = 0
 
     init(url: URL) {
         self.url = url
@@ -419,6 +454,13 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         }
     }
 
+    var displayStatus: String {
+        if !dubEnabled { return "डब बंद है — मूल आवाज़ चल रही है" }
+        if !status.isEmpty { return status }
+        if waiting { return "डब तैयार हो रहा है…" }
+        return ""
+    }
+
     func attachInlineView(_ v: UIView) {
         inlineView = v
         if fullScreenView == nil {
@@ -438,12 +480,23 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         startedOnce = true
         configureEngine(state: state)
 
+        if let resumeSec = WatchProgressStore.shared.resumePosition(for: url) {
+            pendingResumeSec = resumeSec
+            initialStartOffset = resumeSec
+            currentTime = resumeSec
+            if duration > 0 { position = Float(min(1, max(0, resumeSec / duration))) }
+            engine.seek(to: resumeSec)
+        }
+
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
 
-        // Top priority: play the video immediately without waiting for background dub processing.
+        waiting = dubEnabled
+        gatedPauseApplied = false
+
+        // Spin up VLC decoder so first video frame & tracks load, then hold on tick until first dub line is ready
         _ = player.play()
-        applyVolumeImmediate(1.0)
+        applyVolumeImmediate(dubEnabled ? 0.0 : 1.0)
 
         startTickTimer()
         launchDubPipeline(state: state)
@@ -457,6 +510,7 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         engine.originalLevel = Float(state.origVolume)
         engine.autoSlow = state.autoSlow
         engine.preferredVoiceID = state.voiceIDs[state.target.rawValue].flatMap { $0.isEmpty ? nil : $0 }
+        engine.userSpeed = userSpeed
     }
 
     private func launchDubPipeline(state: AppState) {
@@ -465,7 +519,9 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         audioExtractor = nil
         guard dubEnabled else {
             status = ""
+            waiting = false
             finished = true
+            applyVolumeImmediate(1.0)
             return
         }
         let model = state.model.rawValue
@@ -477,17 +533,22 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     }
 
     func restart(state: AppState) {
+        let keepTime = currentTime
         work?.cancel(); work = nil
         audioExtractor?.cancel(); audioExtractor = nil
         engine.stop()
         engine.setLines([])
         usingCaptions = false
         finished = false
+        waiting = dubEnabled
+        gatedPauseApplied = false
         processedUntil = 0
-        status = ""
+        status = "डब तैयार हो रहा है…"
         error = nil
         warning = nil
         sourceLanguage = nil
+        initialStartOffset = keepTime
+        engine.seek(to: keepTime)
         configureEngine(state: state)
         launchDubPipeline(state: state)
     }
@@ -495,19 +556,28 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     func setDubEnabled(_ enabled: Bool, state: AppState) {
         dubEnabled = enabled
         if !enabled {
+            waiting = false
+            gatedPauseApplied = false
             work?.cancel(); work = nil
             audioExtractor?.cancel(); audioExtractor = nil
             engine.stop()
             applyVolumeImmediate(1.0)
             currentRate = 1.0
             applyEffectiveRate()
+            if !userPaused && !player.isPlaying {
+                _ = player.play()
+            }
         } else if engine.lines.isEmpty {
             restart(state: state)
+        } else if !isPlaybackUngated(at: currentTime) {
+            waiting = true
+            gatedPauseApplied = false
         }
     }
 
     func setUserSpeed(_ speed: Float) {
         userSpeed = speed
+        engine.userSpeed = speed
         applyEffectiveRate()
     }
 
@@ -526,13 +596,14 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     }
 
     func close() {
+        WatchProgressStore.shared.record(url: url, position: currentTime, duration: duration, force: true)
         work?.cancel(); work = nil
         audioExtractor?.cancel(); audioExtractor = nil
         tickTimer?.invalidate(); tickTimer = nil
         fadeTimer?.invalidate(); fadeTimer = nil
         if let dismantleObserver { NotificationCenter.default.removeObserver(dismantleObserver) }
         dismantleObserver = nil
-        engine.stop()
+        engine.shutdown()
         translator.stop()
         player.stop()
         player.drawable = nil
@@ -542,31 +613,58 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
     // MARK: - Transport Controls
 
     func togglePlay() {
-        if player.isPlaying {
+        if player.isPlaying || (!userPaused && waiting) {
             player.pause()
+            userPaused = true
             isPlaying = false
+            WatchProgressStore.shared.record(url: url, position: currentTime, duration: duration, force: true)
         } else {
+            userPaused = false
             if player.state == .ended {
                 player.position = 0
-                engine.stop()
+                currentTime = 0
+                engine.seek(to: 0)
             }
-            _ = player.play()
-            applyEffectiveRate()
-            isPlaying = true
+            if dubEnabled && !isPlaybackUngated(at: currentTime) {
+                waiting = true
+                gatedPauseApplied = false
+            } else {
+                waiting = false
+                gatedPauseApplied = false
+                applyVolumeImmediate(1.0)
+                _ = player.play()
+                applyEffectiveRate()
+                isPlaying = true
+            }
         }
     }
 
     func skip(by seconds: Double) {
+        let targetSec: Double
         if duration > 0 {
-            let targetSec = max(0, min(duration, currentTime + seconds))
+            targetSec = max(0, min(duration, currentTime + seconds))
             player.time = VLCTime(int: Int32(clamping: Int(targetSec * 1000)))
             currentTime = targetSec
             position = Float(targetSec / duration)
-        } else if seconds > 0 {
-            player.jumpForward(Int32(seconds))
         } else {
-            player.jumpBackward(Int32(-seconds))
+            targetSec = max(0, currentTime + seconds)
+            if seconds > 0 {
+                player.jumpForward(Int32(seconds))
+            } else {
+                player.jumpBackward(Int32(-seconds))
+            }
+            currentTime = targetSec
         }
+        afterUserSeek(to: targetSec)
+    }
+
+    func seekFraction(_ frac: Double) {
+        let clamped = Float(max(0, min(1, frac)))
+        position = clamped
+        let targetSec = duration > 0 ? Double(clamped) * duration : currentTime
+        currentTime = targetSec
+        player.position = clamped
+        afterUserSeek(to: targetSec)
     }
 
     func scrub(to newPos: Float) {
@@ -581,8 +679,20 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         if !editing {
             player.position = position
             isScrubbing = false
+            afterUserSeek(to: currentTime)
         } else {
             isScrubbing = true
+        }
+    }
+
+    private func afterUserSeek(to targetSec: Double) {
+        seekGuardTarget = targetSec
+        seekGuardUntil = CFAbsoluteTimeGetCurrent() + 0.65
+        engine.seek(to: targetSec)
+        WatchProgressStore.shared.record(url: url, position: targetSec, duration: duration, force: true)
+        if dubEnabled && !isPlaybackUngated(at: targetSec) {
+            waiting = true
+            gatedPauseApplied = false
         }
     }
 
@@ -596,7 +706,14 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         player.currentVideoSubTitleIndex = numericCast(index)
     }
 
-    // MARK: - Periodic Sync & VLCMediaPlayerDelegate
+    // MARK: - Periodic Sync & Playback Gate
+
+    private func isPlaybackUngated(at t: Double) -> Bool {
+        guard dubEnabled else { return true }
+        let transcriptReady = finished || processedUntil > t + 3.5
+        guard transcriptReady else { return false }
+        return engine.isFirstUpcomingLineReady(at: t)
+    }
 
     private func startTickTimer() {
         tickTimer?.invalidate()
@@ -607,21 +724,17 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
 
     private func syncFromPlayer() {
         let playingNow = player.isPlaying
-        if isPlaying != playingNow { isPlaying = playingNow }
-
         let st = player.state
-        let isBuf = (st == .opening || st == .buffering) && !playingNow
+        let isBuf = (st == .opening || st == .buffering) && !playingNow && !waiting
         if buffering != isBuf { buffering = isBuf }
         if st == .error && error == nil {
             error = "यह वीडियो चलाने में दिक्कत आई।"
+            waiting = false
         }
 
-        let tObj: VLCTime? = player.time
-        let ms = Int(tObj?.intValue ?? 0)
-        if !isScrubbing && ms >= 0 {
-            currentTime = Double(ms) / 1000.0
-            let pos = player.position
-            if pos.isFinite && pos >= 0 && pos <= 1 { position = pos }
+        let vSize = player.videoSize
+        if vSize.width > 0 && vSize.height > 0 && vSize != videoSize {
+            videoSize = vSize
         }
 
         let mediaObj: VLCMedia? = player.media
@@ -632,10 +745,82 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             if abs(d - duration) > 0.5 { duration = d }
         }
 
+        // Apply saved initial resume seek as soon as VLC media becomes active
+        if let resumeSec = pendingResumeSec, (playingNow || st == .paused || st == .playing) {
+            pendingResumeSec = nil
+            seekGuardTarget = resumeSec
+            seekGuardUntil = CFAbsoluteTimeGetCurrent() + 0.75
+            player.time = VLCTime(int: Int32(clamping: Int(resumeSec * 1000)))
+            currentTime = resumeSec
+            if duration > 0 { position = Float(min(1, max(0, resumeSec / duration))) }
+        }
+
+        let tObj: VLCTime? = player.time
+        let ms = Int(tObj?.intValue ?? 0)
+        if !isScrubbing && pendingResumeSec == nil && ms >= 0 {
+            let reported = Double(ms) / 1000.0
+            let settlingSeek: Bool
+            if let target = seekGuardTarget, CFAbsoluteTimeGetCurrent() < seekGuardUntil {
+                if abs(reported - target) < 2.0 {
+                    seekGuardTarget = nil
+                    settlingSeek = false
+                } else {
+                    settlingSeek = true
+                }
+            } else {
+                seekGuardTarget = nil
+                settlingSeek = false
+            }
+
+            if !settlingSeek {
+                if playingNow || reported > 0 || currentTime == 0 {
+                    currentTime = reported
+                }
+                let pos = player.position
+                if pos.isFinite && pos >= 0 && pos <= 1 && (playingNow || pos > 0 || position == 0) {
+                    position = pos
+                }
+            }
+        }
+
+        if playingNow && !waiting && currentTime > 1.5 {
+            WatchProgressStore.shared.record(url: url, position: currentTime, duration: duration)
+        }
+
         refreshTracksIfNeeded()
 
         if dubEnabled {
-            engine.tick(time: currentTime, playing: playingNow)
+            let needTranscriptWait = !finished && currentTime > processedUntil - 0.5
+            let firstReady = engine.isFirstUpcomingLineReady(at: currentTime)
+
+            if needTranscriptWait {
+                waiting = true
+                if playingNow { player.pause(); gatedPauseApplied = true }
+            } else if waiting {
+                if isPlaybackUngated(at: currentTime) {
+                    waiting = false
+                    gatedPauseApplied = false
+                    if engine.current == nil { applyVolumeImmediate(1.0) }
+                    if !userPaused && !player.isPlaying {
+                        _ = player.play()
+                        applyEffectiveRate()
+                    }
+                } else if playingNow && !gatedPauseApplied {
+                    player.pause()
+                    gatedPauseApplied = true
+                }
+            } else if !firstReady,
+                      let nextLine = engine.firstUpcomingLine(at: currentTime, within: 0.35),
+                      currentTime >= nextLine.start - 0.05 {
+                waiting = true
+                if playingNow { player.pause(); gatedPauseApplied = true }
+            }
+
+            let effectivePlaying = player.isPlaying && !waiting
+            if isPlaying != effectivePlaying { isPlaying = effectivePlaying }
+            engine.tick(time: currentTime, playing: effectivePlaying)
+        } else {
+            if isPlaying != playingNow { isPlaying = playingNow }
         }
     }
 
@@ -707,7 +892,7 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
         }
     }
 
-    // MARK: - Dub Pipeline (Cache -> Subtitles -> Whisper Fallback)
+    // MARK: - Dub Pipeline (Cache -> Subtitles -> Fast-Start Whisper Fallback)
 
     private func pipeline(model: String, hinglish: Bool, perChar: Bool) async {
         do {
@@ -722,7 +907,7 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             }
 
             // 2. Embedded MKV / sidecar subtitle dubbing (fast, no audio re-encoding needed)
-            status = "सबटाइटल देख रहा हूँ…"
+            status = "डब तैयार हो रहा है…"
             if let extracted = await SubtitleExtractor.extract(for: url, preferredLang: target.rawValue),
                !extracted.cues.isEmpty {
                 try await runSubtitleDub(extracted, model: model, hinglish: hinglish)
@@ -772,17 +957,33 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             var translate = false
             var englishPivot = false
             var all: [DubLine] = []
-            var pos = 0
-            let chunk = Int(28 * sr)
+
+            let effDuration = max(duration, sampleDuration)
+            let startSample: Int
+            if initialStartOffset > 12.0 && initialStartOffset < effDuration - 5.0 {
+                startSample = max(0, min(samples.count, Int((initialStartOffset - 1.0) * sr)))
+            } else {
+                startSample = 0
+            }
+            var pos = startSample
+            var chunkIndex = 0
 
             while pos < samples.count {
                 if Task.isCancelled { return }
-                var end = min(samples.count, pos + chunk)
+                // Short ~9 s first chunk for fast time-to-first-dub, then 28 s chunks continuously
+                let targetSec: Double = (chunkIndex == 0) ? 9.0 : 28.0
+                let minCutSec: Double = (chunkIndex == 0) ? 4.5 : 6.0
+                let windowSec: Int = (chunkIndex == 0) ? Int(1.5 * sr) : Int(2.0 * sr)
+
+                var end = min(samples.count, pos + Int(targetSec * sr))
                 if end < samples.count {
-                    let cut = AudioExtractor.quietCut(samples, near: end)
-                    if cut > pos + Int(5 * sr) { end = cut }
+                    let cut = AudioExtractor.quietCut(samples, near: end, window: windowSec)
+                    if cut > pos + Int(minCutSec * sr) { end = cut }
                 }
-                status = "सुन रहा हूँ और अनुवाद कर रहा हूँ… \(LocalDubSession.clock(Double(pos) / sr)) / \(LocalDubSession.clock(max(duration, sampleDuration)))"
+                status = chunkIndex == 0
+                    ? "डब तैयार हो रहा है…"
+                    : "आगे की डब तैयार हो रही है… \(LocalDubSession.clock(Double(pos) / sr)) / \(LocalDubSession.clock(effDuration))"
+
                 let result = try await Transcriber.shared.transcribe(Array(samples[pos..<end]), language: language, toEnglish: englishPivot)
                 if language == nil && !result.segments.isEmpty {
                     language = result.language
@@ -794,6 +995,7 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
                                                    samples: samples, startID: all.count, translate: translate,
                                                    sourceIsEnglish: true, hinglish: hinglish, perChar: perChar)
                         pos = end
+                        chunkIndex += 1
                         processedUntil = Double(end) / sr
                         continue
                     }
@@ -803,13 +1005,17 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
                                            samples: samples, startID: all.count, translate: translate,
                                            sourceIsEnglish: srcIsEnglish, hinglish: hinglish, perChar: perChar)
                 pos = end
+                chunkIndex += 1
                 processedUntil = Double(end) / sr
+                if !waiting { status = "" }
             }
 
             finished = true
             status = ""
             if all.isEmpty { warning = "इस वीडियो में बोली नहीं मिली।" }
-            DubCache.save(video: url, target: target, model: model, language: language ?? "", lines: all)
+            if startSample == 0 {
+                DubCache.save(video: url, target: target, model: model, language: language ?? "", lines: all)
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -833,13 +1039,32 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             }
         }
 
-        status = "सबटाइटल से \(target.hindiName) डब तैयार हो रहा है…"
+        status = "डब तैयार हो रहा है…"
         let cues = extracted.cues
         let srcIsEn = LangUtil.same(src, "en")
         var allLines: [DubLine] = []
         var idx = 0
 
-        // Translate a small initial batch first so dubbing begins almost immediately, then larger batches.
+        // If resuming deep into a subtitled MKV, translate cues around the resume point first!
+        if initialStartOffset > 30,
+           let resumeIdx = cues.firstIndex(where: { $0.end >= initialStartOffset }),
+           resumeIdx > 15 {
+            let firstUpper = min(cues.count, resumeIdx + 15)
+            let prioritySlice = Array(cues[resumeIdx..<firstUpper])
+            var pTexts = prioritySlice.map(\.text)
+            if needTranslate {
+                pTexts = (try? await translator.translate(pTexts)) ?? pTexts
+            }
+            if target == .hi && hinglish {
+                pTexts = zip(pTexts, prioritySlice).map { Hinglish.shared.convert($0.0, english: srcIsEn ? $0.1.text : nil) }
+            }
+            let priorityBuilt = prioritySlice.enumerated().map { offset, cue in
+                DubLine(id: resumeIdx + offset, start: cue.start, end: cue.end, source: cue.text, text: pTexts[offset], pitch: nil)
+            }.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+            engine.append(priorityBuilt)
+            processedUntil = prioritySlice.last?.end ?? initialStartOffset + 20
+        }
+
         while idx < cues.count {
             if Task.isCancelled { return }
             let batchSize = idx == 0 ? 15 : 40
@@ -856,17 +1081,19 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             if target == .hi && hinglish {
                 texts = zip(texts, slice).map { Hinglish.shared.convert($0.0, english: srcIsEn ? $0.1.text : nil) }
             }
+            let existingIDs = Set(engine.lines.map(\.id))
             let built = slice.enumerated().map { offset, cue in
                 DubLine(id: idx + offset, start: cue.start, end: cue.end, source: cue.text, text: texts[offset], pitch: nil)
             }.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
 
-            engine.append(built)
+            let newForEngine = built.filter { !existingIDs.contains($0.id) }
+            if !newForEngine.isEmpty {
+                engine.append(newForEngine)
+            }
             allLines.append(contentsOf: built)
-            processedUntil = slice.last?.end ?? processedUntil
+            processedUntil = max(processedUntil, slice.last?.end ?? 0)
             idx = upper
-            status = idx < cues.count
-                ? "सबटाइटल अनुवाद हो रहा है… \(idx)/\(cues.count)"
-                : ""
+            if !waiting { status = "" }
         }
 
         finished = true
@@ -950,7 +1177,7 @@ final class VLCAudioExtractor {
         }
         if cancelled || Task.isCancelled { throw CancellationError() }
 
-        // 3. Secondary container fallback: AAC in MPEG-TS (MobileVLCKit's most resilient iOS muxer) -> AVAssetReader
+        // 3. Secondary container fallback: AAC in MPEG-TS -> AVAssetReader
         let tsURL = tmp.appendingPathComponent("vd_vlc_\(UUID().uuidString).ts")
         defer { try? FileManager.default.removeItem(at: tsURL) }
 
@@ -1030,12 +1257,10 @@ final class VLCAudioExtractor {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 return sz > 128
             }
-            // Fail fast if nothing is written after 6 seconds so we can try the secondary mux
             if ticks >= 24 && sz <= 44 {
                 p.stop()
                 return false
             }
-            // Guard against stuck stream at EOF after data stopped growing for 8 seconds
             if sz > 4096 && stagnantTicks >= 32 && !p.isPlaying {
                 p.stop()
                 try? await Task.sleep(nanoseconds: 150_000_000)
@@ -1049,7 +1274,6 @@ final class VLCAudioExtractor {
         try await Task.detached(priority: .userInitiated) {
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
             guard data.count > 44 else { return [] }
-            // Locate the "data" chunk in RIFF WAV header (defaulting to offset 44)
             var pcmOffset = 44
             if data.count >= 12,
                String(data: data[0..<4], encoding: .ascii) == "RIFF" {

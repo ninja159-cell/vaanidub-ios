@@ -143,17 +143,18 @@
 
   function emitCue(start, end, rawText, lang) {
     var text = stripTags(rawText);
-    if (!text) return;
+    if (!text) return false;
     var s = isFinite(start) ? Math.max(0, start) : (current ? current.currentTime || 0 : 0);
     var e = isFinite(end) && end > s ? end : (s + Math.max(2.2, text.length / 13));
     var key = Math.round(s * 4) + '|' + text;
-    if (emittedCues[key]) return;
+    if (emittedCues[key]) return false;
     emittedCues[key] = Date.now();
     if (!captionsActive) {
       captionsActive = true;
       post({ type: 'capmode', on: true, lang: lang || '' });
     }
     post({ type: 'cue', start: s, end: e, text: text, lang: lang || '' });
+    return true;
   }
 
   // Also fetch <track src="...vtt"> elements directly when accessible
@@ -224,27 +225,29 @@
       }
       if (on) {
         readActiveFromTrack(track, lang);
-        // Pre-feed upcoming cues within the next 2.0s so translation finishes ahead of speech!
+        // Pre-feed upcoming cues up to 40s ahead so DubEngine translates & pre-synthesizes before line.start!
         if (track.cues && track.cues.length) {
           var now = v.currentTime || 0;
-          for (var ci = 0; ci < track.cues.length; ci++) {
+          var batch = 0;
+          for (var ci = 0; ci < track.cues.length && batch < 12; ci++) {
             var c = track.cues[ci];
-            if (c.startTime >= now - 0.3 && c.startTime <= now + 2.0 && c.endTime > now) {
-              emitCue(c.startTime, c.endTime, c.text, lang);
+            if (c.startTime >= now - 0.3 && c.startTime <= now + 40.0 && c.endTime > now) {
+              if (emitCue(c.startTime, c.endTime, c.text, lang)) batch++;
             }
           }
         }
       }
     }
 
-    // Layer 2: Check intercepted .vtt / .srt cue lists
+    // Layer 2: Check intercepted .vtt / .srt cue lists (40s lookahead)
     if (on && parsedTracks.length) {
       var tNow = v.currentTime || 0;
       var pt = parsedTracks[0];
-      for (var k = 0; k < pt.cues.length; k++) {
+      var pBatch = 0;
+      for (var k = 0; k < pt.cues.length && pBatch < 12; k++) {
         var cue = pt.cues[k];
-        if (cue.start <= tNow + 1.5 && cue.end > tNow + 0.15) {
-          emitCue(cue.start, cue.end, cue.text, pt.lang);
+        if (cue.start <= tNow + 40.0 && cue.end > tNow + 0.15) {
+          if (emitCue(cue.start, cue.end, cue.text, pt.lang)) pBatch++;
         }
       }
     }
@@ -382,16 +385,21 @@
     }
     var c = current;
     if (c && (on || !c.paused)) {
+      var curT = c.currentTime || 0;
+      if (typeof c.__vdLastT === 'number' && Math.abs(curT - c.__vdLastT) > 2.0) {
+        emittedCues = {};
+      }
+      c.__vdLastT = curT;
       post({
         type: 'tick',
-        t: c.currentTime || 0,
+        t: curT,
         playing: !c.paused && !c.ended,
         hasCaptions: captionsActive,
         src: c.currentSrc ? c.currentSrc.slice(0, 80) : ''
       });
     }
-    // Clear stale emitted keys older than 30s so seeking backwards can speak cues again
-    var cutoff = Date.now() - 30000;
+    // Clear stale emitted keys older than 90s (exceeding the 40s prefetch window)
+    var cutoff = Date.now() - 90000;
     for (var k in emittedCues) {
       if (emittedCues[k] < cutoff) delete emittedCues[k];
     }

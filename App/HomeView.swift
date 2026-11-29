@@ -1,9 +1,26 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct RootView: View {
     @EnvironmentObject var state: AppState
-    @State private var showSettings = false
+
+    init() {
+        let tabAppearance = UITabBarAppearance()
+        tabAppearance.configureWithOpaqueBackground()
+        tabAppearance.backgroundColor = UIColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.98)
+        tabAppearance.shadowColor = UIColor(white: 1.0, alpha: 0.08)
+        UITabBar.appearance().standardAppearance = tabAppearance
+        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
+
+        let navAppearance = UINavigationBarAppearance()
+        navAppearance.configureWithOpaqueBackground()
+        navAppearance.backgroundColor = UIColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.98)
+        navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
+        navAppearance.largeTitleTextAttributes = [.foregroundColor: UIColor.white]
+        UINavigationBar.appearance().standardAppearance = navAppearance
+        UINavigationBar.appearance().scrollEdgeAppearance = navAppearance
+    }
 
     var body: some View {
         NavigationStack(path: $state.path) {
@@ -13,16 +30,18 @@ struct RootView: View {
                     .tag(AppTab.home)
 
                 MyVideosView()
-                    .tabItem { Label("My Videos", systemImage: "film.stack.fill") }
+                    .tabItem { Label("मेरी वीडियो", systemImage: "film.stack.fill") }
                     .tag(AppTab.videos)
+
+                WebTabView()
+                    .tabItem { Label("वेब", systemImage: "globe") }
+                    .tag(AppTab.web)
+
+                SettingsView()
+                    .tabItem { Label("सेटिंग", systemImage: "gearshape.fill") }
+                    .tag(AppTab.settings)
             }
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case .local(let url): UniversalPlayerView(url: url)
@@ -34,10 +53,7 @@ struct RootView: View {
         }
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showSettings) { SettingsView().environmentObject(state) }
         .task {
-            // get the speech model ready in the background, so dubbing starts fast
-            // (the Vaani voices load when the first Hindi dub starts, not at launch)
             let m = state.model.rawValue
             if Transcriber.downloadedFolder(m) != nil {
                 Task.detached(priority: .utility) { try? await Transcriber.shared.load(model: m) }
@@ -53,30 +69,63 @@ struct RootView: View {
 
 struct HomeView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var progressStore = WatchProgressStore.shared
     @State private var link = ""
-    @State private var picking = false
+    @State private var pickingFiles = false
+    @State private var pickingPhotos = false
+    @State private var importingPhotos = false
     @State private var recent: [URL] = []
     @FocusState private var linkFocused: Bool
+
+    private struct ContinueWatchingItem: Identifiable {
+        var id: URL { url }
+        let url: URL
+        let entry: WatchProgressEntry
+    }
+
+    private var continueItems: [ContinueWatchingItem] {
+        progressStore.continueWatching(from: recent).map { ContinueWatchingItem(url: $0.url, entry: $0.entry) }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                header
-                languagePicker
-                linkBox
-                fileBox
-                if !recent.isEmpty { recentList }
-                shareHelp
+                headerBar
+                if !continueItems.isEmpty {
+                    continueWatchingSection
+                }
+                primaryActionsSection
+                linkCard
+                if !recent.isEmpty {
+                    recentSection
+                }
+                shareTipCard
             }
-            .padding(20)
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
         }
         .background(Theme.deep.ignoresSafeArea())
-        .sheet(isPresented: $picking) {
+        .sheet(isPresented: $pickingFiles) {
             DocumentVideoPicker { urls in
                 if let first = urls.first {
-                    state.open(url: first)
+                    state.open(url: first, source: .files)
                 }
                 recent = VideoLibrary.list()
+            }
+        }
+        .sheet(isPresented: $pickingPhotos) {
+            CameraRollVideoPicker { importedURLs, errorMsg in
+                importingPhotos = false
+                state.libraryVersion += 1
+                recent = VideoLibrary.list()
+                if let errorMsg {
+                    state.banner = errorMsg
+                } else if let first = importedURLs.first {
+                    state.path.append(.local(first))
+                }
+            } onStartImport: {
+                importingPhotos = true
             }
         }
         .onAppear { recent = VideoLibrary.list() }
@@ -85,117 +134,324 @@ struct HomeView: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Image(systemName: "waveform.circle.fill").font(.system(size: 34)).foregroundStyle(Theme.accent)
-                Text("VaaniDub").font(.system(size: 34, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+    // MARK: - Header + Quick Dub Language Pill
+
+    private var headerBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "waveform.circle.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(Theme.accent)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("VaaniDub")
+                    .font(.system(size: 28, weight: .bold))
+                    .foregroundStyle(.white)
+                Text("किसी भी भाषा का वीडियो, अपनी भाषा में")
+                    .font(.footnote)
+                    .lineSpacing(2)
+                    .foregroundStyle(.white.opacity(0.68))
             }
-            Text("किसी भी भाषा का वीडियो, अपनी भाषा में सुनें। सब कुछ फोन पर ही होता है।")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+
+            Spacer(minLength: 4)
+
+            Menu {
+                Picker("डब की भाषा", selection: $state.target) {
+                    ForEach(DubLanguage.allCases) { l in
+                        Text("\(l.name) — \(l.hindiName)").tag(l)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe")
+                        .font(.caption.weight(.bold))
+                    Text(state.target.name)
+                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(Theme.card, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1))
+            }
         }
     }
 
-    private var languagePicker: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("किस भाषा में सुनना है?").font(.headline).foregroundStyle(.white)
-            Picker("भाषा", selection: $state.target) {
-                ForEach(DubLanguage.allCases) { Text($0.name).tag($0) }
-            }
-            .pickerStyle(.segmented)
-        }
-    }
+    // MARK: - Continue Watching ("देखना जारी रखें")
 
-    private var linkBox: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("लिंक से चलाएँ", systemImage: "link").font(.headline).foregroundStyle(.white)
+    private var continueWatchingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                TextField("YouTube या किसी भी वीडियो का लिंक", text: $link)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .keyboardType(.URL).submitLabel(.go)
+                Label("देखना जारी रखें", systemImage: "play.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("\(continueItems.count)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(continueItems.prefix(10))) { item in
+                        ContinueWatchingCard(
+                            url: item.url,
+                            entry: item.entry,
+                            onResume: {
+                                state.path.append(.local(item.url))
+                            },
+                            onPlayFromStart: {
+                                WatchProgressStore.shared.remove(for: item.url)
+                                state.path.append(.local(item.url))
+                            },
+                            onRemoveProgress: {
+                                WatchProgressStore.shared.remove(for: item.url)
+                            },
+                            onDeleteFile: {
+                                VideoLibrary.delete(item.url)
+                                recent = VideoLibrary.list()
+                                state.libraryVersion += 1
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Big Clear Primary Actions
+
+    private var primaryActionsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Button { pickingFiles = true } label: {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Image(systemName: "folder.fill.badge.plus")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("फाइल से चलाएँ")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text("MKV, MP4, AVI, MOV, WebM")
+                                .font(.caption)
+                                .lineSpacing(2)
+                                .foregroundStyle(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, minHeight: 104, alignment: .leading)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                Button { pickingPhotos = true } label: {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if importingPhotos {
+                            ProgressView().tint(Theme.accent)
+                                .frame(height: 24)
+                        } else {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(Theme.accent)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("कैमरा रोल")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text("फोन के वीडियो चुनें")
+                                .font(.caption)
+                                .lineSpacing(2)
+                                .foregroundStyle(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, minHeight: 104, alignment: .leading)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - Link Play / Download Card
+
+    private var linkCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("लिंक या YouTube से चलाएँ", systemImage: "link")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    state.selectedTab = .web
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("वेब ब्राउज़र")
+                        Image(systemName: "arrow.right")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(minHeight: 36)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("YouTube, MP4/MKV/M3U8 या वेबसाइट लिंक", text: $link)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
                     .focused($linkFocused)
+                    .foregroundStyle(.white)
                     .onSubmit(go)
+
+                if !link.isEmpty {
+                    Button { link = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.5))
+                            .frame(width: 36, height: 36)
+                    }
+                }
+
                 Button {
                     if let s = UIPasteboard.general.string { link = s }
-                } label: { Image(systemName: "doc.on.clipboard") }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Paste link")
             }
-            .padding(12)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .frame(minHeight: 48)
+            .background(Theme.deep, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.border, lineWidth: 1))
+
             HStack(spacing: 10) {
                 Button(action: go) {
-                    Text("चलाओ और डब करो").frame(maxWidth: .infinity).padding(.vertical, 4)
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.fill")
+                        Text("चलाओ और डब करो")
+                            .fontWeight(.bold)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 46)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
+                .tint(Theme.accent)
+                .foregroundStyle(Theme.onAccent)
+                .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button(action: downloadDirect) {
-                    Label("डाउनलोड", systemImage: "arrow.down.circle")
-                        .padding(.vertical, 4)
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down.circle")
+                        Text("डाउनलोड")
+                            .fontWeight(.semibold)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 46)
                 }
                 .buttonStyle(.bordered)
                 .tint(Theme.accent)
-                .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border, lineWidth: 1))
     }
 
-    private var fileBox: some View {
-        Button { picking = true } label: {
-            HStack {
-                Image(systemName: "folder.fill").font(.title2)
-                VStack(alignment: .leading) {
-                    Text("फाइल से चलाएँ").font(.headline)
-                    Text("MKV, MP4, AVI, MOV, TS — Files या Telegram से सेव किए वीडियो").font(.caption).opacity(0.75)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-            }
-            .foregroundStyle(.white)
-            .padding(14)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-        }
-    }
+    // MARK: - Recent Videos Preview
 
-    private var recentList: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var recentSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("आपके वीडियो").font(.headline).foregroundStyle(.white)
+                Text("हाल के वीडियो")
+                    .font(.headline)
+                    .foregroundStyle(.white)
                 Spacer()
-                Button("My Videos →") { state.selectedTab = .videos }
+                Button {
+                    state.selectedTab = .videos
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("सभी देखें (\(recent.count))")
+                        Image(systemName: "chevron.right")
+                    }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accent)
-            }
-            ForEach(recent.prefix(8), id: \.self) { u in
-                Button { state.path.append(.local(u)) } label: {
-                    HStack {
-                        Image(systemName: "play.rectangle.fill").foregroundStyle(Theme.accent)
-                        Text(u.deletingPathExtension().lastPathComponent).lineLimit(1).foregroundStyle(.white)
-                        Spacer()
-                        Text(u.pathExtension.uppercased())
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
-                    .padding(.vertical, 6)
+                    .frame(minHeight: 44)
                 }
-                .contextMenu {
-                    Button(role: .destructive) {
-                        VideoLibrary.delete(u)
-                        recent = VideoLibrary.list()
-                        state.libraryVersion += 1
-                    } label: { Label("हटाएँ", systemImage: "trash") }
+            }
+
+            VStack(spacing: 8) {
+                ForEach(recent.prefix(5), id: \.self) { u in
+                    Button { state.path.append(.local(u)) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "play.rectangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Theme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(u.deletingPathExtension().lastPathComponent)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineSpacing(2)
+                                    .lineLimit(1)
+                                    .foregroundStyle(.white)
+                                if let e = progressStore.entry(for: u), e.position >= 3, !e.isCompleted {
+                                    Text("\(LocalDubSession.clock(e.position)) से आगे जारी रखें")
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.accent)
+                                } else {
+                                    Text(VideoMetadataCache.quickSizeText(u))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
+                            }
+                            Spacer()
+                            FormatBadge(ext: u.pathExtension)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 54)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 13))
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            VideoLibrary.delete(u)
+                            recent = VideoLibrary.list()
+                            state.libraryVersion += 1
+                        } label: { Label("हटाएँ", systemImage: "trash") }
+                    }
                 }
             }
         }
     }
 
-    private var shareHelp: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Telegram या Files से सीधा खोलें (MKV / MP4 / AVI)").font(.headline).foregroundStyle(.white)
-            Text("वीडियो खोलें → Share (⤴︎) → “Copy to VaaniDub” / “Open in VaaniDub” चुनें। वीडियो अपने-आप खुलेगा और “My Videos” में सेव रहेगा।")
-                .font(.footnote).foregroundStyle(.white.opacity(0.7))
+    private var shareTipCard: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "square.and.arrow.down")
+                .font(.title3)
+                .foregroundStyle(Theme.accent)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Telegram या Files से सीधा खोलें")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text("किसी भी MKV / MP4 / AVI पर Share (⤴︎) → “Open in VaaniDub” चुनें — वीडियो अपने-आप खुलेगा और “मेरी वीडियो” में सेव रहेगा।")
+                    .font(.caption)
+                    .lineSpacing(3)
+                    .foregroundStyle(.white.opacity(0.68))
+            }
         }
         .padding(14)
-        .background(Theme.card.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func go() {
@@ -214,5 +470,105 @@ struct HomeView: View {
             return
         }
         state.path.append(.download(url))
+    }
+}
+
+// MARK: - Continue Watching Card
+
+private struct ContinueWatchingCard: View {
+    let url: URL
+    let entry: WatchProgressEntry
+    let onResume: () -> Void
+    let onPlayFromStart: () -> Void
+    let onRemoveProgress: () -> Void
+    let onDeleteFile: () -> Void
+    @State private var meta: VideoItemMeta?
+
+    var body: some View {
+        Button(action: onResume) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .bottom) {
+                    VideoThumbnailView(url: url, meta: meta)
+                        .frame(width: 204, height: 114)
+                        .clipped()
+
+                    LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .center, endPoint: .bottom)
+                        .frame(height: 52)
+
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Theme.accent)
+                            Text(resumeLabel)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white)
+                            Spacer(minLength: 0)
+                            FormatBadge(ext: url.pathExtension)
+                        }
+                        .padding(.horizontal, 8)
+
+                        // Progress bar
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Color.white.opacity(0.24))
+                                Rectangle()
+                                    .fill(Theme.accent)
+                                    .frame(width: max(4, g.size.width * effectiveProgress))
+                            }
+                        }
+                        .frame(height: 3.5)
+                    }
+                }
+                .frame(width: 204, height: 114)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                Text(url.deletingPathExtension().lastPathComponent)
+                    .font(.footnote.weight(.semibold))
+                    .lineSpacing(2)
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(width: 204, alignment: .leading)
+            }
+            .padding(10)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 15))
+            .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Theme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(action: onResume) {
+                Label("जारी रखें (\(LocalDubSession.clock(entry.position)))", systemImage: "play.fill")
+            }
+            Button(action: onPlayFromStart) {
+                Label("शुरू से चलाएँ (0:00)", systemImage: "arrow.counterclockwise")
+            }
+            Button(action: onRemoveProgress) {
+                Label("जारी सूची से हटाएँ", systemImage: "xmark.circle")
+            }
+            Button(role: .destructive, action: onDeleteFile) {
+                Label("फाइल हटाएँ", systemImage: "trash")
+            }
+        }
+        .task(id: url) {
+            meta = await VideoMetadataCache.shared.load(for: url)
+        }
+    }
+
+    private var effectiveProgress: Double {
+        if entry.duration > 0 { return entry.progressFraction }
+        if let d = meta?.durationSeconds, d > 0 {
+            return min(1, max(0, entry.position / d))
+        }
+        return 0.15
+    }
+
+    private var resumeLabel: String {
+        let posStr = LocalDubSession.clock(entry.position)
+        let totalDur = entry.duration > 0 ? entry.duration : (meta?.durationSeconds ?? 0)
+        if totalDur > 0 {
+            return "\(posStr) / \(LocalDubSession.clock(totalDur))"
+        }
+        return "\(posStr) से आगे"
     }
 }

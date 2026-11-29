@@ -29,6 +29,9 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     @Published var pickWarning: String?
     @Published var extractedBlobFile: URL?
     @Published var extractingBlob = false
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    @Published var isLoading = false
 
     /// Live-dub messages (tick / cue / capmode / pcm / panel) are handed to the live session.
     var onLive: (([String: Any]) -> Void)?
@@ -113,7 +116,7 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
                 .replacingOccurrences(of: "[^\\p{L}\\p{N}._-]+", with: "_", options: .regularExpression)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
             let baseName = safeStem.isEmpty ? "video" : String(safeStem.prefix(50))
-            let dest = VideoLibrary.folder.appendingPathComponent("\(baseName)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+            let dest = VideoLibrary.folder(for: .downloads).appendingPathComponent("\(baseName)-\(Int(Date().timeIntervalSince1970)).\(ext)")
             do {
                 try data.write(to: dest, options: .atomic)
                 extractedBlobFile = dest
@@ -176,6 +179,31 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
         webView?.evaluateJavaScript("window.__vdRescan && __vdRescan()")
     }
 
+    func goBack() { webView?.goBack() }
+    func goForward() { webView?.goForward() }
+    func reload() { webView?.reload() }
+
+    /// Navigates to a URL or runs a web search when keywords are typed.
+    func navigate(to rawInput: String) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let targetURL: URL?
+        if trimmed.contains(" ") || (!trimmed.contains(".") && !trimmed.contains("://")) {
+            var comps = URLComponents(string: "https://duckduckgo.com/")
+            comps?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+            targetURL = comps?.url
+        } else {
+            targetURL = LinkRouter.normalize(trimmed)
+        }
+        guard let u = targetURL else { return }
+        if let yt = LinkRouter.youtubeID(u) {
+            youtubeID = yt
+            return
+        }
+        currentPageURL = u
+        webView?.load(URLRequest(url: u))
+    }
+
     func tryBlobDownload() {
         extractingBlob = true
         pickWarning = nil
@@ -189,6 +217,9 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        isLoading = true
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
         if let u = webView.url {
             currentPageURL = u
         }
@@ -197,9 +228,24 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoading = false
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
         if let u = webView.url { currentPageURL = u }
         if let t = webView.title, !t.isEmpty { title = t }
         rescan()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        isLoading = false
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        isLoading = false
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -240,8 +286,8 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     private var isVideoPlaying = false
     private var seenCueKeys: [String: Date] = [:]
 
-    private var cueContinuation: AsyncStream<[String: Any]>.Continuation?
-    private var cueWorker: Task<Void, Never>?
+    private var pendingCues: [[String: Any]] = []
+    private var cueDraining = false
     private var lineSub: AnyCancellable?
 
     init(finder: WebFinder) {
@@ -260,21 +306,27 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
                 self.syncPanel(lineText: cur?.text ?? "")
             }
         }
-        startCueWorker()
     }
 
-    private func startCueWorker() {
-        cueWorker?.cancel()
-        cueContinuation?.finish()
-        let (stream, cont) = AsyncStream<[String: Any]>.makeStream()
-        cueContinuation = cont
-        cueWorker = Task { @MainActor [weak self] in
-            for await m in stream {
-                guard let self, !Task.isCancelled else { break }
-                if self.active {
-                    await self.processCueSerial(m)
-                }
-            }
+    private func enqueueCue(_ m: [String: Any]) {
+        pendingCues.append(m)
+        guard !cueDraining else { return }
+        cueDraining = true
+        Task { @MainActor [weak self] in
+            await self?.drainCueQueue()
+        }
+    }
+
+    private func drainCueQueue() async {
+        defer { cueDraining = false }
+        while active && !pendingCues.isEmpty && !Task.isCancelled {
+            // Translate the very first cue solo if nothing is ready yet so speech starts fast;
+            // batch upcoming prefetched cues (up to 8 at once) for 40 s lookahead efficiency.
+            let batchLimit = engine.lines.isEmpty ? 1 : 8
+            let count = min(batchLimit, pendingCues.count)
+            let rawBatch = Array(pendingCues.prefix(count))
+            pendingCues.removeFirst(count)
+            await processCueBatch(rawBatch)
         }
     }
 
@@ -289,6 +341,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         engine.originalLevel = Float(state.origVolume)
         engine.autoSlow = state.autoSlow
         engine.preferredVoiceID = state.voiceIDs[target.rawValue].flatMap { $0.isEmpty ? nil : $0 }
+        engine.userSpeed = userSpeed
         try? AVAudioSessionHelper.activate()
         syncPanel()
     }
@@ -310,6 +363,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     func stop() {
         active = false
         prepared = false
+        pendingCues.removeAll()
         seenCueKeys.removeAll()
         finder.js("window.__vdCap && (__vdCap.stop(), __vdCap.setGain(1))")
         engine.stop()
@@ -330,6 +384,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         engine.preferredVoiceID = appState?.voiceIDs[newLang.rawValue].flatMap { $0.isEmpty ? nil : $0 }
         prepared = false
         canTranslate = false
+        pendingCues.removeAll()
         seenCueKeys.removeAll()
         if active {
             status = "भाषा बदली (\(newLang.hindiName)) — सुन रहा हूँ…"
@@ -346,14 +401,14 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
 
     func setUserSpeed(_ speed: Float) {
         userSpeed = speed
+        engine.userSpeed = speed
         finder.js("window.__vdCap && __vdCap.setUserSpeed(\(speed))")
         syncPanel()
     }
 
     func close() {
         stop()
-        cueWorker?.cancel()
-        cueContinuation?.finish()
+        engine.shutdown()
         translator.stop()
     }
 
@@ -397,7 +452,12 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
             if !src.isEmpty && !lastSrc.isEmpty && src != lastSrc {
                 engine.setLines([])
                 prepared = false
+                pendingCues.removeAll()
                 seenCueKeys.removeAll()
+            } else if lastTickTime > 0 && abs(t - lastTickTime) > 2.2 {
+                // User scrubbed/jumped in the web player: realign DubEngine prefetch queue
+                seenCueKeys.removeAll()
+                engine.seek(to: t)
             }
             if !src.isEmpty { lastSrc = src }
             lastTickTime = t
@@ -425,7 +485,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         case "cue":
             captions = true
             if active {
-                cueContinuation?.yield(m)
+                enqueueCue(m)
             }
 
         case "capfail":
@@ -459,29 +519,45 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         }
     }
 
-    private func processCueSerial(_ m: [String: Any]) async {
+    private struct ParsedCueItem {
+        let rawStart: Double
+        let rawEnd: Double
+        let text: String
+        let effectiveSrc: String
+    }
+
+    private func processCueBatch(_ batch: [[String: Any]]) async {
         guard active else { return }
-        guard let text = (m["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
-        let rawStart = (m["start"] as? NSNumber)?.doubleValue ?? lastTickTime
-        let rawEnd = (m["end"] as? NSNumber)?.doubleValue ?? (rawStart + 3.0)
-
-        let dedupeKey = "\(Int((rawStart * 2).rounded()))|\(text)"
         let nowDate = Date()
-        seenCueKeys = seenCueKeys.filter { nowDate.timeIntervalSince($0.value) < 25 }
-        if seenCueKeys[dedupeKey] != nil { return }
-        seenCueKeys[dedupeKey] = nowDate
+        // Keep dedupe keys for 90s so 40s-ahead prefetched cues are never re-added before playback
+        seenCueKeys = seenCueKeys.filter { nowDate.timeIntervalSince($0.value) < 90 }
 
-        let rawLang = (m["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? capLang
-        let normalizedSrc = LangUtil.base(rawLang)
-        let effectiveSrc = normalizedSrc.isEmpty ? LangUtil.infer(fromText: text) : normalizedSrc
+        var valid: [ParsedCueItem] = []
+        for m in batch {
+            guard let text = (m["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            let rawStart = (m["start"] as? NSNumber)?.doubleValue ?? lastTickTime
+            let rawEnd = (m["end"] as? NSNumber)?.doubleValue ?? (rawStart + 3.0)
+            // Skip cues already far behind the playhead
+            if rawEnd < lastTickTime - 0.5 { continue }
+
+            let dedupeKey = "\(Int((rawStart * 2).rounded()))|\(text)"
+            if seenCueKeys[dedupeKey] != nil { continue }
+            seenCueKeys[dedupeKey] = nowDate
+
+            let rawLang = (m["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? capLang
+            let normalizedSrc = LangUtil.base(rawLang)
+            let effectiveSrc = normalizedSrc.isEmpty ? LangUtil.infer(fromText: text) : normalizedSrc
+            valid.append(ParsedCueItem(rawStart: rawStart, rawEnd: rawEnd, text: text, effectiveSrc: effectiveSrc))
+        }
+        guard !valid.isEmpty, let firstItem = valid.first else { return }
 
         if !prepared {
-            status = "अनुवाद तैयार हो रहा है…"
+            status = "डब तैयार हो रहा है…"
             syncPanel()
-            if LangUtil.same(effectiveSrc, target.rawValue) {
+            if LangUtil.same(firstItem.effectiveSrc, target.rawValue) {
                 canTranslate = false
             } else {
-                let srcLocale = LangUtil.appleLanguage(fromWhisper: effectiveSrc, sampleText: text)
+                let srcLocale = LangUtil.appleLanguage(fromWhisper: firstItem.effectiveSrc, sampleText: firstItem.text)
                 canTranslate = await translator.prepare(source: srcLocale, target: target.localeLanguage)
                 if !canTranslate {
                     warning = "इस भाषा का सीधा अनुवाद उपलब्ध नहीं है — मूल सबटाइटल पढ़ रहा हूँ।"
@@ -494,43 +570,73 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
 
         guard active else { return }
 
-        var out = text
+        var texts = valid.map(\.text)
         if canTranslate {
             do {
-                if let translated = try await translator.translate([text]).first, !translated.isEmpty {
-                    out = translated
+                let translated = try await translator.translate(texts)
+                if translated.count == texts.count {
+                    texts = zip(texts, translated).map { orig, tr in tr.isEmpty ? orig : tr }
                 }
             } catch {
                 warning = "अनुवाद में देरी (\(error.localizedDescription)) — मूल लाइन बोल रहा हूँ।"
             }
         }
-        if target == .hi && hinglish {
-            out = Hinglish.shared.convert(out, english: LangUtil.same(effectiveSrc, "en") ? text : nil)
+
+        var built: [DubLine] = []
+        let now = lastTickTime
+        for (i, item) in valid.enumerated() {
+            var out = texts[i]
+            if target == .hi && hinglish {
+                out = Hinglish.shared.convert(out, english: LangUtil.same(item.effectiveSrc, "en") ? item.text : nil)
+            }
+            let trimmedOut = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedOut.isEmpty else { continue }
+
+            // Preserve future cue start times (up to 40s ahead) so DubEngine pre-synthesizes them in advance;
+            // only nudge cues that arrived slightly late so they can still speak immediately.
+            let alignedStart = item.rawStart < now - 0.8 ? max(item.rawStart, now - 0.1) : item.rawStart
+            let minDuration = max(1.8, Double(trimmedOut.count) / max(8.0, target.charsPerSecond))
+            let alignedEnd = max(item.rawEnd, alignedStart + minDuration)
+
+            built.append(DubLine(id: nextID, start: alignedStart, end: alignedEnd, source: item.text, text: trimmedOut, pitch: nil))
+            nextID += 1
         }
 
-        // Align cue timing with current video clock so live cues still speak even after initial translation latency.
-        let now = lastTickTime
-        let alignedStart = rawStart < now - 1.5 ? max(rawStart, now - 0.15) : rawStart
-        let minDuration = max(1.8, Double(out.count) / max(8.0, target.charsPerSecond))
-        let alignedEnd = max(rawEnd, alignedStart + minDuration)
+        guard !built.isEmpty else { return }
+        engine.append(built)
 
-        let line = DubLine(id: nextID, start: alignedStart, end: alignedEnd, source: text, text: out, pitch: nil)
-        nextID += 1
-        engine.append([line])
-
-        // Immediately tick if the video is playing so speech starts without waiting for the next 150ms web tick.
+        // Tick with the TRUE video clock (never jump lastTickTime forward to a future cue's start!).
         if active {
-            engine.tick(time: max(lastTickTime, alignedStart), playing: isVideoPlaying || lastTickTime > 0)
+            engine.tick(time: lastTickTime, playing: isVideoPlaying)
         }
     }
 }
 
-// MARK: - Web Browser + Live Dub + Video Picker & Downloader View
+// MARK: - Web Tab View (Bottom Tab Bar: "वेब") & WebBrowserView
+
+struct WebTabView: View {
+    @AppStorage("lastWebTabURL") private var savedURLString = "https://archive.org/details/movies"
+
+    private var initialURL: URL {
+        URL(string: savedURLString) ?? URL(string: "https://archive.org/details/movies")!
+    }
+
+    var body: some View {
+        WebBrowserView(url: initialURL, embeddedInTab: true) { visited in
+            savedURLString = visited.absoluteString
+        }
+    }
+}
 
 struct WebBrowserView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var finder: WebFinder
     @StateObject private var live: WebLiveDubSession
+    var embeddedInTab: Bool = false
+    var onURLChanged: ((URL) -> Void)? = nil
+
+    @State private var addressInput = ""
+    @FocusState private var addressFocused: Bool
     @State private var showLinkField = false
     @State private var manualDownloadLink = ""
     @State private var isFullScreen = false
@@ -538,35 +644,48 @@ struct WebBrowserView: View {
     @State private var orbPanelOpen = false
     @State private var fsHideTask: Task<Void, Never>?
 
-    init(url: URL) {
+    private static let quickSites: [(title: String, url: String, isYouTube: Bool)] = [
+        ("YouTube", "https://m.youtube.com", false),
+        ("TED Talks", "https://www.ted.com/talks", false),
+        ("Archive Movies", "https://archive.org/details/movies", false),
+        ("Wikimedia", "https://commons.wikimedia.org/wiki/Category:Videos", false)
+    ]
+
+    init(url: URL, embeddedInTab: Bool = false, onURLChanged: ((URL) -> Void)? = nil) {
         let f = WebFinder(start: url)
         _finder = StateObject(wrappedValue: f)
         _live = StateObject(wrappedValue: WebLiveDubSession(finder: f))
+        self.embeddedInTab = embeddedInTab
+        self.onURLChanged = onURLChanged
+        _addressInput = State(initialValue: url.absoluteString)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if !isFullScreen {
+                addressBar
+                if embeddedInTab {
+                    quickSitesRow
+                }
+            }
+
             ZStack(alignment: .topLeading) {
                 WebViewHost { finder.makeWebView() }
                     .ignoresSafeArea(edges: isFullScreen ? .all : [])
 
-                // Visible live dub status pill right on the player edge when live dub is active
+                // Small visible live dub status pill (+ optional debug lag overlay)
                 if live.active && !isFullScreen {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(live.engine.current != nil ? Theme.accent : Theme.gold)
-                            .frame(width: 8, height: 8)
-                        Text(live.engine.current != nil
-                             ? "डब बोल रहा है · \(state.target.hindiName)"
-                             : (live.status.isEmpty ? "सुन रहा हूँ…" : live.status))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        DubStatusPill(
+                            engine: live.engine,
+                            dubEnabled: live.active,
+                            waitingForDub: live.active && !live.captions && live.engine.lines.isEmpty,
+                            targetLanguage: state.target
+                        )
+                        if state.showDubLag {
+                            DubLagOverlay(engine: live.engine)
+                        }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Theme.deep.opacity(0.86), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5), lineWidth: 1))
                     .padding(10)
                     .allowsHitTesting(false)
                 }
@@ -582,40 +701,52 @@ struct WebBrowserView: View {
                 } else if let warn = finder.pickWarning ?? live.warning {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill").foregroundStyle(Theme.gold)
-                        Text(warn).font(.caption).foregroundStyle(Theme.gold)
+                        Text(warn).font(.caption).lineSpacing(2).foregroundStyle(Theme.gold)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Theme.deep)
+                    .background(Theme.card)
                 }
 
                 bottomControls
             }
         }
+        .background(Theme.deep.ignoresSafeArea())
         .translationHost(live.translator)
-        .navigationTitle(finder.title.isEmpty ? (finder.currentPageURL.host ?? "वेब") : finder.title)
+        .navigationTitle(embeddedInTab ? "" : (finder.title.isEmpty ? (finder.currentPageURL.host ?? "वेब") : finder.title))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isFullScreen ? .hidden : .visible, for: .navigationBar)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                LanguageMenu {
-                    live.switchLanguage(state.target)
-                }
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isFullScreen = true
-                        fsShowControls = true
+            if !embeddedInTab {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    LanguageMenu {
+                        live.switchLanguage(state.target)
                     }
-                    scheduleHideWebFS()
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    Button {
+                        enterWebFullScreen()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .frame(minWidth: 36, minHeight: 44)
+                    }
+                    .accessibilityLabel("Fullscreen")
                 }
-                .accessibilityLabel("Fullscreen")
             }
         }
         .keepScreenAwake()
         .onAppear { live.configure(state: state) }
-        .onDisappear { live.close() }
+        .onDisappear {
+            if !embeddedInTab {
+                live.close()
+            } else {
+                live.stop()
+            }
+        }
+        .onChange(of: finder.currentPageURL) { _, newURL in
+            if !addressFocused {
+                addressInput = newURL.absoluteString
+            }
+            onURLChanged?(newURL)
+        }
         .onChange(of: finder.youtubeID) { _, id in
             if let id { state.path.append(.youtube(id)); finder.youtubeID = nil }
         }
@@ -629,6 +760,144 @@ struct WebBrowserView: View {
         }
     }
 
+    private var addressBar: some View {
+        HStack(spacing: 6) {
+            Button { finder.goBack() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(finder.canGoBack ? .white : .white.opacity(0.3))
+                    .frame(width: 40, height: 44)
+            }
+            .disabled(!finder.canGoBack)
+
+            Button { finder.goForward() } label: {
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(finder.canGoForward ? .white : .white.opacity(0.3))
+                    .frame(width: 36, height: 44)
+            }
+            .disabled(!finder.canGoForward)
+
+            HStack(spacing: 6) {
+                Image(systemName: finder.isLoading ? "arrow.clockwise" : "globe")
+                    .font(.caption)
+                    .foregroundStyle(Theme.accent)
+                TextField("वेबसाइट या वीडियो खोजें / URL डालें", text: $addressInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .focused($addressFocused)
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                    .onSubmit { submitAddress() }
+
+                if !addressInput.isEmpty && addressFocused {
+                    Button { addressInput = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.5))
+                            .frame(width: 28, height: 28)
+                    }
+                } else {
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            addressInput = clip
+                            submitAddress()
+                        }
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.caption)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 32, height: 32)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 40)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 11))
+
+            if embeddedInTab {
+                Menu {
+                    Picker("भाषा", selection: Binding(
+                        get: { state.target },
+                        set: { live.switchLanguage($0) }
+                    )) {
+                        ForEach(DubLanguage.allCases) { l in Text("\(l.name) — \(l.hindiName)").tag(l) }
+                    }
+                } label: {
+                    Text(state.target.name)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                }
+
+                Button { enterWebFullScreen() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 44)
+                }
+                .accessibilityLabel("Fullscreen")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Theme.deep)
+    }
+
+    private var quickSitesRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Self.quickSites, id: \.title) { site in
+                    Button {
+                        addressFocused = false
+                        addressInput = site.url
+                        finder.navigate(to: site.url)
+                    } label: {
+                        Text(site.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 34)
+                            .background(Theme.card, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+        }
+        .background(Theme.deep)
+    }
+
+    private func submitAddress() {
+        addressFocused = false
+        let raw = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        if let direct = LinkRouter.normalize(raw) {
+            if let yt = LinkRouter.youtubeID(direct) {
+                state.path.append(.youtube(yt))
+                return
+            }
+            if MediaFormat.allPlayableExtensions.contains(direct.pathExtension.lowercased()) || Downloader.looksLikeHLS(direct) {
+                state.path.append(.download(direct))
+                return
+            }
+        }
+        finder.navigate(to: raw)
+    }
+
+    private func enterWebFullScreen() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            isFullScreen = true
+            fsShowControls = true
+        }
+        scheduleHideWebFS()
+    }
+
     private var bottomControls: some View {
         VStack(alignment: .leading, spacing: 8) {
             // 1. Live subtitle dub toggle
@@ -636,10 +905,11 @@ struct WebBrowserView: View {
                 if live.active {
                     Button { live.stop() } label: {
                         Label("लाइव डब बंद करें", systemImage: "stop.circle.fill")
-                            .frame(maxWidth: .infinity)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
                     }
                     .buttonStyle(.bordered)
-                    .tint(Theme.gold)
+                    .tint(Theme.accent)
                 } else {
                     Button { live.start() } label: {
                         Label(
@@ -648,10 +918,12 @@ struct WebBrowserView: View {
                                 : "लाइव \(state.target.hindiName) डब (सबटाइटल से)",
                             systemImage: "captions.bubble.fill"
                         )
-                        .frame(maxWidth: .infinity)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 36)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.accent)
+                    .foregroundStyle(Theme.onAccent)
                 }
             }
 
@@ -662,10 +934,10 @@ struct WebBrowserView: View {
                 } label: {
                     Label(finder.picked ? "वीडियो चुना ✓ (बदलें)" : "वीडियो चुनें (टैप)", systemImage: "hand.tap.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.bordered)
-                .tint(finder.picked ? Theme.accent : Theme.gold)
+                .tint(Theme.accent)
 
                 Button {
                     triggerDownloadChosenVideo()
@@ -675,18 +947,19 @@ struct WebBrowserView: View {
                             ProgressView().tint(.white)
                             Text("सेव हो रहा है…")
                         }
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 36)
                     } else {
                         Label(
                             finder.picked ? "चुनी हुई डाउनलोड करें" : "डाउनलोड और डब",
                             systemImage: "arrow.down.circle.fill"
                         )
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 36)
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(finder.videos.isEmpty && !finder.hasBlobUrl ? .gray : Theme.accent)
+                .tint(finder.videos.isEmpty && !finder.hasBlobUrl ? Theme.elevated : Theme.accent)
+                .foregroundStyle(finder.videos.isEmpty && !finder.hasBlobUrl ? .white.opacity(0.75) : Theme.onAccent)
                 .disabled(finder.extractingBlob)
             }
 
@@ -699,8 +972,9 @@ struct WebBrowserView: View {
                         .lineLimit(1)
                     Spacer()
                     Button("पिक हटाएँ") { finder.clearPick() }
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.7))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(minHeight: 32)
                 }
             }
 
@@ -712,20 +986,23 @@ struct WebBrowserView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .font(.footnote)
-                        .padding(8)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+                        .padding(10)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
                     Button {
                         if let clip = UIPasteboard.general.string { manualDownloadLink = clip }
                     } label: {
                         Image(systemName: "doc.on.clipboard")
-                            .padding(8)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+                            .frame(width: 44, height: 44)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
                     }
                     Button("Download") {
                         startManualLinkDownload()
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    .foregroundStyle(Theme.onAccent)
                     .font(.footnote.weight(.bold))
+                    .frame(minHeight: 44)
                     .disabled(manualDownloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.top, 6)
@@ -733,28 +1010,24 @@ struct WebBrowserView: View {
                 Label("लिंक पेस्ट करके डाउनलोड करें", systemImage: "link.badge.plus")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.85))
+                    .frame(minHeight: 36)
             }
-
-            Text(live.active
-                 ? (live.captions ? "सबटाइटल से तुरंत \(state.target.hindiName) आवाज़ आ रही है।" : "वीडियो में CC/Subtitles चालू करें, या “डाउनलोड और डब” से पूरा वीडियो फोन पर डब करें।")
-                 : "सबटाइटल वाले वीडियो के लिए “लाइव डब” दबाएँ, या वीडियो पर टैप करके डाउनलोड और डब करें।")
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.68))
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.deep)
     }
 
     private var webFullScreenOverlay: some View {
         ZStack {
-            // Top-left exit fullscreen pill (auto-hides with controls)
+            // Top-left exit fullscreen pill + debug lag overlay
             if fsShowControls {
                 VStack {
-                    HStack {
+                    HStack(spacing: 8) {
                         Button {
                             orbPanelOpen = false
-                            withAnimation(.easeInOut(duration: 0.2)) { isFullScreen = false }
+                            withAnimation(.easeOut(duration: 0.18)) { isFullScreen = false }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -762,9 +1035,12 @@ struct WebBrowserView: View {
                             }
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
                             .background(.black.opacity(0.68), in: Capsule())
+                        }
+                        if live.active && state.showDubLag {
+                            DubLagOverlay(engine: live.engine)
                         }
                         Spacer()
                     }
@@ -774,26 +1050,25 @@ struct WebBrowserView: View {
                 }
             }
 
-            // Wake button strip along top edge when controls are hidden so WKWebView stays interactive
             if !fsShowControls && !orbPanelOpen {
                 VStack {
                     Color.clear
                         .frame(height: 36)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.18)) { fsShowControls = true }
+                            withAnimation(.easeOut(duration: 0.18)) { fsShowControls = true }
                             scheduleHideWebFS()
                         }
                     Spacer()
                 }
             }
 
-            // Fullscreen dubbed caption banner
             if live.active, live.captionsVisible, let line = live.engine.current {
                 VStack {
                     Spacer()
                     Text(line.text)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 17.5, weight: .semibold))
+                        .lineSpacing(4)
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
@@ -804,7 +1079,6 @@ struct WebBrowserView: View {
                 .allowsHitTesting(false)
             }
 
-            // Floating Assistant Orb + Slide-Out Panel (always reachable in web fullscreen; wakes on tap)
             FullscreenAssistantOrb(
                 controlsVisible: true,
                 panelOpen: $orbPanelOpen,
@@ -834,7 +1108,7 @@ struct WebBrowserView: View {
         fsHideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled, !orbPanelOpen else { return }
-            withAnimation(.easeInOut(duration: 0.2)) { fsShowControls = false }
+            withAnimation(.easeOut(duration: 0.2)) { fsShowControls = false }
         }
     }
 
@@ -1025,11 +1299,12 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
         }
 
         let name = Downloader.fileName(for: suggested, url: reqURL, mimeType: mime)
-        var dest = VideoLibrary.folder.appendingPathComponent(name)
+        let downloadsFolder = VideoLibrary.folder(for: .downloads)
+        var dest = downloadsFolder.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: dest.path) {
             let stem = (name as NSString).deletingPathExtension
             let ext = (name as NSString).pathExtension
-            dest = VideoLibrary.folder.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+            dest = downloadsFolder.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)")
         }
         let result: Result<URL, Error>
         do {
@@ -1140,7 +1415,7 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
             let stem = ((playlistURL.deletingPathExtension().lastPathComponent).isEmpty || playlistURL.deletingPathExtension().lastPathComponent == "master" || playlistURL.deletingPathExtension().lastPathComponent == "index")
                 ? "stream-\(Int(Date().timeIntervalSince1970))"
                 : playlistURL.deletingPathExtension().lastPathComponent
-            let dest = VideoLibrary.folder.appendingPathComponent("\(stem).\(ext)")
+            let dest = VideoLibrary.folder(for: .downloads).appendingPathComponent("\(stem).\(ext)")
             try? FileManager.default.removeItem(at: dest)
             FileManager.default.createFile(atPath: dest.path, contents: nil)
             let outHandle = try FileHandle(forWritingTo: dest)

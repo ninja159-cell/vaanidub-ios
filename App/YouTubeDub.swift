@@ -84,7 +84,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
     }
 
     func close() {
-        engine.stop()
+        engine.shutdown()
         translator.stop()
         webView?.evaluateJavaScript("window.__vd && __vd.stop()")
         webView?.stopLoading()
@@ -238,10 +238,26 @@ struct YouTubeDubView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WebViewHost { session.makeWebView() }
+            ZStack(alignment: .topLeading) {
+                WebViewHost { session.makeWebView() }
+                VStack(alignment: .leading, spacing: 4) {
+                    DubStatusPill(
+                        engine: session.engine,
+                        dubEnabled: !session.noCaptions,
+                        waitingForDub: !session.status.isEmpty && session.engine.lines.isEmpty,
+                        targetLanguage: state.target
+                    )
+                    if state.showDubLag {
+                        DubLagOverlay(engine: session.engine)
+                    }
+                }
+                .padding(10)
+                .allowsHitTesting(false)
+            }
             DubStrip(engine: session.engine, status: session.status, warning: session.warning,
                      note: session.noCaptions ? "इस वीडियो में सबटाइटल नहीं हैं, इसलिए YouTube पर डब नहीं हो सकता। वीडियो डाउनलोड करके “फाइल से चलाएँ” से खोलें — तब फोन खुद सुनकर अनुवाद करेगा।" : nil)
         }
+        .background(Theme.deep.ignoresSafeArea())
         .translationHost(session.translator)
         .navigationTitle("YouTube · \(state.target.hindiName)")
         .navigationBarTitleDisplayMode(.inline)

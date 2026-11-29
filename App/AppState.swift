@@ -12,6 +12,8 @@ enum Route: Hashable {
 enum AppTab: String, Hashable {
     case home
     case videos
+    case web
+    case settings
 }
 
 enum MediaFormat {
@@ -98,6 +100,10 @@ final class AppState: ObservableObject {
     @Published var ytMuteWhileSpeaking: Bool = (AppState.d.object(forKey: "ytMute") as? Bool) ?? true {
         didSet { AppState.d.set(ytMuteWhileSpeaking, forKey: "ytMute") }
     }
+    /// Debug toggle ("डब लैग दिखाओ") overlaying average line.start vs actual audio start lag.
+    @Published var showDubLag: Bool = (AppState.d.object(forKey: "showDubLag") as? Bool) ?? false {
+        didSet { AppState.d.set(showDubLag, forKey: "showDubLag") }
+    }
     /// Chosen voice identifier per language ("" = automatic best voice)
     @Published var voiceIDs: [String: String] = (AppState.d.dictionary(forKey: "voiceIDs") as? [String: String]) ?? [:] {
         didSet { AppState.d.set(voiceIDs, forKey: "voiceIDs") }
@@ -139,7 +145,7 @@ final class AppState: ObservableObject {
         var skipped: [String] = []
         for f in files {
             if MediaFormat.isSupportedFile(f) {
-                if let local = try? VideoLibrary.importFile(f) {
+                if let local = try? VideoLibrary.importFile(f, source: .shared) {
                     firstPlayable = firstPlayable ?? local
                 }
             } else {
@@ -157,14 +163,14 @@ final class AppState: ObservableObject {
     }
 
     /// Called for files shared/opened from other apps (Telegram, Files, …) and for links.
-    func open(url: URL) {
+    func open(url: URL, source: VideoLibrary.ImportSource = .shared) {
         if url.isFileURL {
             guard MediaFormat.isSupportedFile(url) else {
                 banner = "यह फाइल (.\(url.pathExtension.lowercased())) वीडियो या ऑडियो फॉर्मैट नहीं है।"
                 return
             }
             do {
-                let local = try VideoLibrary.importFile(url)
+                let local = try VideoLibrary.importFile(url, source: source)
                 libraryVersion += 1
                 selectedTab = .videos
                 path = [.local(local)]
@@ -188,7 +194,6 @@ final class AppState: ObservableObject {
 enum LinkRouter {
     static func normalize(_ text: String) -> URL? {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // a shared text often has words around the link: take the first URL in it
         if let d = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue),
            let m = d.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), let u = m.url {
             return u
@@ -223,8 +228,15 @@ enum LinkRouter {
     }
 }
 
-/// The app's own video library in Documents (`Documents/Videos` + files dropped into `Documents/`).
+/// The app's own video library in Documents (`Documents/Videos/<Source>` + user folders in `Documents/`).
 enum VideoLibrary {
+    enum ImportSource: String {
+        case files = "Files"
+        case cameraRoll = "CameraRoll"
+        case downloads = "Downloads"
+        case shared = "Shared"
+    }
+
     static var documentsRoot: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
@@ -235,22 +247,28 @@ enum VideoLibrary {
         return f
     }
 
-    static func importFile(_ url: URL) throws -> URL {
+    static func folder(for source: ImportSource) -> URL {
+        let f = folder.appendingPathComponent(source.rawValue, isDirectory: true)
+        try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+        return f
+    }
+
+    static func importFile(_ url: URL, source: ImportSource? = nil) throws -> URL {
         let fm = FileManager.default
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        let parent = url.deletingLastPathComponent().standardizedFileURL
-        let videosDir = folder.standardizedFileURL
-        let docsDir = documentsRoot.standardizedFileURL
+        let stdPath = url.standardizedFileURL.path
+        let docsPath = documentsRoot.standardizedFileURL.path
 
-        // Already stored in Documents/Videos or top-level Documents (not temporary Inbox)
-        if parent == videosDir || (parent == docsDir && !url.path.contains("/Inbox/")) {
+        // Already inside Documents (excluding temporary Inbox) -> keep in place
+        if stdPath.hasPrefix(docsPath + "/") && !stdPath.contains("/Inbox/") {
             return url
         }
 
+        let targetDir = source.map { folder(for: $0) } ?? folder
         let cleanName = url.lastPathComponent.isEmpty ? "video.\(url.pathExtension)" : url.lastPathComponent
-        var dest = folder.appendingPathComponent(cleanName)
+        var dest = targetDir.appendingPathComponent(cleanName)
         if fm.fileExists(atPath: dest.path) {
             let a = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? -1
             let b = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? -2
@@ -261,7 +279,7 @@ enum VideoLibrary {
             let stem = url.deletingPathExtension().lastPathComponent
             let ext = url.pathExtension
             let suffix = ext.isEmpty ? "" : ".\(ext)"
-            dest = folder.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970))\(suffix)")
+            dest = targetDir.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970))\(suffix)")
         }
 
         // Fast O(1) move when iOS drops an "Open in / Copy to VaaniDub" file into Documents/Inbox
@@ -274,7 +292,6 @@ enum VideoLibrary {
         do {
             try fm.copyItem(at: url, to: dest)
         } catch {
-            // Coordinated fallback for external FileProviders / iCloud Drive documents opened in-place
             var coordErr: NSError?
             var copyErr: Error?
             NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordErr) { coordinatedURL in
@@ -300,14 +317,20 @@ enum VideoLibrary {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .isDirectoryKey]
         var seen = Set<String>()
         var result: [URL] = []
+        let skipDirs: Set<String> = ["Inbox", "voices"]
 
-        for dir in [folder, documentsRoot] {
+        func scanDirectory(_ dir: URL, depth: Int) {
             let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? []
             for u in items {
                 let name = u.lastPathComponent
                 if name.hasPrefix(".") { continue }
                 let vals = try? u.resourceValues(forKeys: Set(keys))
-                if vals?.isDirectory == true { continue }
+                if vals?.isDirectory == true {
+                    if depth < 2 && !skipDirs.contains(name) {
+                        scanDirectory(u, depth: depth + 1)
+                    }
+                    continue
+                }
                 guard MediaFormat.isSupportedFile(u) else { continue }
                 let std = u.standardizedFileURL.path
                 if seen.insert(std).inserted {
@@ -316,6 +339,9 @@ enum VideoLibrary {
             }
         }
 
+        _ = folder // ensure Videos exists
+        scanDirectory(documentsRoot, depth: 0)
+
         return result.sorted {
             let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -323,7 +349,123 @@ enum VideoLibrary {
         }
     }
 
+    /// Human-readable source folder label for grouping in My Videos.
+    static func sourceFolderName(for url: URL) -> String {
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        let docs = documentsRoot.standardizedFileURL
+        let vids = folder.standardizedFileURL
+        if parent == docs { return "Documents" }
+        if parent == vids { return "अन्य वीडियो" }
+        switch parent.lastPathComponent {
+        case ImportSource.downloads.rawValue: return "डाउनलोड (Downloads)"
+        case ImportSource.cameraRoll.rawValue: return "कैमरा रोल (Camera Roll)"
+        case ImportSource.files.rawValue: return "फाइल्स (Files)"
+        case ImportSource.shared.rawValue: return "शेयर किए गए (Shared)"
+        default: return parent.lastPathComponent
+        }
+    }
+
     static func delete(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
+        Task { @MainActor in
+            WatchProgressStore.shared.remove(for: url)
+        }
+    }
+}
+
+// MARK: - Persistent Resume Position & Continue Watching Store
+
+struct WatchProgressEntry: Codable, Equatable {
+    var key: String
+    var position: Double
+    var duration: Double
+    var updatedAt: Date
+
+    var isCompleted: Bool {
+        guard duration > 10 else { return false }
+        return position >= duration - 6.0 || (position / duration) >= 0.96
+    }
+
+    var progressFraction: Double {
+        guard duration > 0 else { return 0 }
+        return min(1, max(0, position / duration))
+    }
+}
+
+@MainActor
+final class WatchProgressStore: ObservableObject {
+    static let shared = WatchProgressStore()
+
+    @Published private(set) var entries: [String: WatchProgressEntry] = [:]
+    private let defaultsKey = "watchProgress.v1"
+    private var lastSavedAt: Double = 0
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode([String: WatchProgressEntry].self, from: data) {
+            entries = decoded
+        }
+    }
+
+    /// Uses a path relative to `Documents/` so iOS sandbox container UUID changes across sideloads never break resume.
+    nonisolated static func key(for url: URL) -> String {
+        let docs = VideoLibrary.documentsRoot.standardizedFileURL.path
+        let full = url.standardizedFileURL.path
+        if full.hasPrefix(docs + "/") {
+            return String(full.dropFirst(docs.count + 1))
+        }
+        return url.lastPathComponent
+    }
+
+    func record(url: URL, position: Double, duration: Double, force: Bool = false) {
+        guard position.isFinite, position >= 1.5 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && now - lastSavedAt < 2.5 { return }
+        lastSavedAt = now
+
+        let k = Self.key(for: url)
+        let prevDur = entries[k]?.duration ?? 0
+        let effDur = duration.isFinite && duration > 0 ? duration : prevDur
+        entries[k] = WatchProgressEntry(key: k, position: position, duration: effDur, updatedAt: Date())
+        persist()
+    }
+
+    func resumePosition(for url: URL) -> Double? {
+        guard let e = entries[Self.key(for: url)] else { return nil }
+        guard e.position >= 3.0, !e.isCompleted else { return nil }
+        return e.position
+    }
+
+    func entry(for url: URL) -> WatchProgressEntry? {
+        entries[Self.key(for: url)]
+    }
+
+    func remove(for url: URL) {
+        let k = Self.key(for: url)
+        if entries.removeValue(forKey: k) != nil {
+            persist()
+        }
+    }
+
+    func continueWatching(from allFiles: [URL]? = nil) -> [(url: URL, entry: WatchProgressEntry)] {
+        let files = allFiles ?? VideoLibrary.list()
+        var matched: [(url: URL, entry: WatchProgressEntry)] = []
+        for u in files {
+            if let e = entries[Self.key(for: u)], e.position >= 3.0, !e.isCompleted {
+                matched.append((u, e))
+            }
+        }
+        return matched.sorted { $0.entry.updatedAt > $1.entry.updatedAt }
+    }
+
+    private func persist() {
+        // Bound stored history to 150 most recent videos
+        if entries.count > 150 {
+            let keep = entries.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(120)
+            entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0) })
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
     }
 }

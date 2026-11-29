@@ -5,57 +5,128 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+enum VideoSortOrder: String, CaseIterable, Identifiable {
+    case dateNewest
+    case dateOldest
+    case nameAZ
+    case nameZA
+    case sizeLargest
+    case sizeSmallest
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dateNewest: return "तारीख (नया पहले)"
+        case .dateOldest: return "तारीख (पुराना पहले)"
+        case .nameAZ: return "नाम (A → Z)"
+        case .nameZA: return "नाम (Z → A)"
+        case .sizeLargest: return "साइज़ (बड़ा पहले)"
+        case .sizeSmallest: return "साइज़ (छोटा पहले)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .dateNewest, .dateOldest: return "तारीख"
+        case .nameAZ, .nameZA: return "नाम"
+        case .sizeLargest, .sizeSmallest: return "साइज़"
+        }
+    }
+}
+
 struct MyVideosView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var progressStore = WatchProgressStore.shared
     @AppStorage("videosGridMode") private var gridMode = false
+    @AppStorage("videosSortOrder") private var sortOrder: VideoSortOrder = .dateNewest
+    @AppStorage("videosGroupByFolder") private var groupByFolder = false
+
     @State private var files: [URL] = []
     @State private var searchText = ""
+    @State private var showLinkSheet = false
     @State private var downloadLink = ""
     @FocusState private var downloadFocused: Bool
     @State private var showDocumentPicker = false
     @State private var showPhotoPicker = false
     @State private var importing = false
+    @State private var shareItem: ShareableURL?
 
     // Optional live camera-roll recordings section when Photo Library access is granted
     @State private var photoAuth: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @State private var cameraAssets: [PHAsset] = []
 
-    private var filteredFiles: [URL] {
+    private var sortedFilteredFiles: [URL] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return files }
-        return files.filter { $0.lastPathComponent.localizedCaseInsensitiveContains(q) }
+        let base = q.isEmpty
+            ? files
+            : files.filter {
+                $0.lastPathComponent.localizedCaseInsensitiveContains(q)
+                    || VideoLibrary.sourceFolderName(for: $0).localizedCaseInsensitiveContains(q)
+            }
+        return base.sorted { a, b in
+            switch sortOrder {
+            case .dateNewest:
+                return Self.fileDate(a) > Self.fileDate(b)
+            case .dateOldest:
+                return Self.fileDate(a) < Self.fileDate(b)
+            case .nameAZ:
+                return a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending
+            case .nameZA:
+                return a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedDescending
+            case .sizeLargest:
+                return Self.fileBytes(a) > Self.fileBytes(b)
+            case .sizeSmallest:
+                return Self.fileBytes(a) < Self.fileBytes(b)
+            }
+        }
+    }
+
+    private struct VideoFolderSection: Identifiable {
+        var id: String { folder.isEmpty ? "__all__" : folder }
+        let folder: String
+        let items: [URL]
+    }
+
+    private var groupedSections: [VideoFolderSection] {
+        let list = sortedFilteredFiles
+        if !groupByFolder {
+            return [VideoFolderSection(folder: "", items: list)]
+        }
+        var order: [String] = []
+        var map: [String: [URL]] = [:]
+        for u in list {
+            let folder = VideoLibrary.sourceFolderName(for: u)
+            if map[folder] == nil { order.append(folder) }
+            map[folder, default: []].append(u)
+        }
+        return order.map { VideoFolderSection(folder: $0, items: map[$0] ?? []) }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                headerBar
-                importBar
-                linkDownloadBox
-                if files.count > 2 || !searchText.isEmpty {
-                    searchBar
-                }
+        VStack(spacing: 0) {
+            topHeaderArea
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+                .background(Theme.deep)
 
-                if importing {
-                    HStack(spacing: 10) {
-                        ProgressView().tint(Theme.accent)
-                        Text("वीडियो जोड़ा जा रहा है…")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.85))
+            if sortedFilteredFiles.isEmpty && cameraAssets.isEmpty {
+                ScrollView {
+                    VStack(spacing: 18) {
+                        emptyStateView
+                        cameraRollAccessCard
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(18)
                 }
-
-                documentsSection
-
-                cameraRollSection
+                .refreshable { reload() }
+            } else if gridMode {
+                gridContent
+            } else {
+                listContent
             }
-            .padding(20)
         }
         .background(Theme.deep.ignoresSafeArea())
-        .refreshable { reload() }
         .sheet(isPresented: $showDocumentPicker) {
             DocumentVideoPicker { pickedURLs in
                 handlePickedDocuments(pickedURLs)
@@ -75,6 +146,9 @@ struct MyVideosView: View {
                 importing = true
             }
         }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: [item.url])
+        }
         .onAppear {
             reload()
             refreshCameraRollIfAuthorized()
@@ -84,93 +158,435 @@ struct MyVideosView: View {
         }
     }
 
-    private var headerBar: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("My Videos")
-                    .font(.system(size: 30, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.white)
-                Text("सभी फॉर्मैट (MKV, MP4, AVI, TS, FLV, WMV…) चलाएँ और डब करें")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.7))
+    // MARK: - Top Header, Search, Sort & Group Controls
+
+    private var topHeaderArea: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("मेरी वीडियो")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("\(files.count) सेव किए वीडियो · डब भाषा: \(state.target.hindiName)")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                Spacer()
+
+                // Add Menu (Files, Camera Roll, Link Download)
+                Menu {
+                    Button { showDocumentPicker = true } label: {
+                        Label("फाइल से जोड़ें (MKV, MP4…)", systemImage: "folder.badge.plus")
+                    }
+                    Button { showPhotoPicker = true } label: {
+                        Label("कैमरा रोल से चुनें", systemImage: "photo.on.rectangle.angled")
+                    }
+                    Button { withAnimation(.easeOut(duration: 0.18)) { showLinkSheet.toggle() } } label: {
+                        Label("लिंक से डाउनलोड करें", systemImage: "arrow.down.circle")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(Theme.onAccent)
+                        .frame(width: 44, height: 44)
+                        .background(Theme.accent, in: Circle())
+                }
+                .accessibilityLabel("Add video")
+
+                // Grid / List Toggle
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { gridMode.toggle() }
+                } label: {
+                    Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2")
+                        .font(.headline)
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 44, height: 44)
+                        .background(Theme.card, in: Circle())
+                }
+                .accessibilityLabel(gridMode ? "List view" : "Grid view")
             }
-            Spacer()
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { gridMode.toggle() }
-            } label: {
-                Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2")
-                    .font(.headline)
+
+            if showLinkSheet {
+                linkDownloadBar
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // Search + Sort + Folder Grouping Row
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.55))
+                    TextField("खोजें (नाम या फॉर्मैट)…", text: $searchText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.white.opacity(0.55))
+                                .frame(width: 36, height: 36)
+                        }
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .frame(minHeight: 44)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+
+                // Sort Menu
+                Menu {
+                    Picker("क्रम (Sort)", selection: $sortOrder) {
+                        ForEach(VideoSortOrder.allCases) { opt in
+                            Text(opt.title).tag(opt)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.caption.weight(.bold))
+                        Text(sortOrder.shortLabel)
+                            .font(.caption.weight(.semibold))
+                    }
                     .foregroundStyle(Theme.accent)
-                    .padding(9)
-                    .background(Theme.card, in: Circle())
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                }
+
+                // Group by Source Folder Toggle
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { groupByFolder.toggle() }
+                } label: {
+                    Image(systemName: groupByFolder ? "folder.fill" : "folder")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(groupByFolder ? Theme.onAccent : .white.opacity(0.85))
+                        .frame(width: 44, height: 44)
+                        .background(groupByFolder ? Theme.accent : Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .accessibilityLabel("फ़ोल्डर अनुसार समूह")
             }
-            .accessibilityLabel(gridMode ? "List view" : "Grid view")
+
+            if importing {
+                HStack(spacing: 10) {
+                    ProgressView().tint(Theme.accent)
+                    Text("वीडियो जोड़ा जा रहा है…")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+            }
         }
     }
 
-    private var searchBar: some View {
+    private var linkDownloadBar: some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.white.opacity(0.6))
-            TextField("वीडियो खोजें (MKV, MP4, AVI…)", text: $searchText)
+            TextField("सीधा वीडियो लिंक (MP4, MKV, M3U8…)", text: $downloadLink)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .submitLabel(.go)
+                .focused($downloadFocused)
+                .onSubmit(startLinkDownload)
+                .font(.footnote)
                 .foregroundStyle(.white)
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.white.opacity(0.6))
-                }
+            Button {
+                if let s = UIPasteboard.general.string { downloadLink = s }
+            } label: {
+                Image(systemName: "doc.on.clipboard")
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 40, height: 40)
             }
+            Button(action: startLinkDownload) {
+                Text("डाउनलोड")
+                    .font(.footnote.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .background(
+                        downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? Theme.elevated : Theme.accent,
+                        in: RoundedRectangle(cornerRadius: 9)
+                    )
+                    .foregroundStyle(
+                        downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? .white.opacity(0.5) : Theme.onAccent
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .padding(10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var linkDownloadBox: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("लिंक से वीडियो डाउनलोड करें", systemImage: "arrow.down.circle.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-            HStack(spacing: 8) {
-                TextField("सीधा वीडियो लिंक (MP4, MKV, M3U8 या पेज URL)", text: $downloadLink)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .submitLabel(.go)
-                    .focused($downloadFocused)
-                    .onSubmit(startLinkDownload)
-                    .font(.subheadline)
-                    .foregroundStyle(.white)
-                Button {
-                    if let s = UIPasteboard.general.string { downloadLink = s }
-                } label: {
-                    Image(systemName: "doc.on.clipboard")
+    // MARK: - List Content (Native iOS Swipe-to-Delete & Swipe-to-Share)
+
+    private var listContent: some View {
+        List {
+            if sortedFilteredFiles.isEmpty {
+                emptyStateView
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18))
+            } else {
+                ForEach(groupedSections) { section in
+                    Section {
+                        ForEach(section.items, id: \.self) { url in
+                            VideoListRow(
+                                url: url,
+                                progress: progressStore.entry(for: url),
+                                showFolderTag: !groupByFolder,
+                                onTap: { state.path.append(.local(url)) },
+                                onShare: { shareItem = ShareableURL(url: url) },
+                                onDelete: { deleteVideo(url) }
+                            )
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    deleteVideo(url)
+                                } label: {
+                                    Label("हटाएँ", systemImage: "trash.fill")
+                                }
+                                Button {
+                                    shareItem = ShareableURL(url: url)
+                                } label: {
+                                    Label("शेयर", systemImage: "square.and.arrow.up")
+                                }
+                                .tint(Theme.accent)
+                            }
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                Button {
+                                    shareItem = ShareableURL(url: url)
+                                } label: {
+                                    Label("शेयर", systemImage: "square.and.arrow.up")
+                                }
+                                .tint(Theme.accent)
+                            }
+                        }
+                    } header: {
+                        if !section.folder.isEmpty {
+                            folderHeader(name: section.folder, count: section.items.count)
+                                .textCase(nil)
+                        }
+                    }
+                }
+            }
+
+            // Camera roll section at bottom
+            Section {
+                if photoAuth == .authorized || photoAuth == .limited {
+                    ForEach(cameraAssets, id: \.localIdentifier) { asset in
+                        CameraAssetRow(asset: asset) { openCameraAsset(asset) }
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
+                    }
+                } else {
+                    cameraRollAccessCard
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 16, trailing: 18))
+                }
+            } header: {
+                HStack {
+                    Text("कैमरा रोल रिकॉर्डिंग")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Spacer()
+                    Button("चुनें…") { showPhotoPicker = true }
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accent)
                 }
-                Button(action: startLinkDownload) {
-                    Text("Download")
-                        .font(.subheadline.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? Color.white.opacity(0.14) : Theme.accent,
-                            in: RoundedRectangle(cornerRadius: 8)
-                        )
-                        .foregroundStyle(
-                            downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? Color.white.opacity(0.5) : Color(red: 0.01, green: 0.14, blue: 0.13)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .textCase(nil)
+                .padding(.top, 8)
             }
-            .padding(10)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .refreshable { reload() }
+    }
+
+    // MARK: - Grid Content
+
+    private var gridContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if sortedFilteredFiles.isEmpty {
+                    emptyStateView
+                } else {
+                    ForEach(groupedSections) { section in
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !section.folder.isEmpty {
+                                folderHeader(name: section.folder, count: section.items.count)
+                            }
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                                ForEach(section.items, id: \.self) { url in
+                                    VideoGridCard(
+                                        url: url,
+                                        progress: progressStore.entry(for: url),
+                                        onTap: { state.path.append(.local(url)) },
+                                        onShare: { shareItem = ShareableURL(url: url) },
+                                        onDelete: { deleteVideo(url) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                cameraRollGridFooter
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 28)
+        }
+        .refreshable { reload() }
+    }
+
+    private func folderHeader(name: String, count: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder.fill")
+                .font(.caption)
+                .foregroundStyle(Theme.accent)
+            Text(name)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.white)
+            Text("(\(count))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.55))
+            Spacer()
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Clear Empty State with Action
+
+    private var emptyStateView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: searchText.isEmpty ? "film.stack" : "magnifyingglass")
+                .font(.system(size: 40))
+                .foregroundStyle(Theme.accent)
+
+            Text(searchText.isEmpty ? "अभी कोई वीडियो सेव नहीं है" : "कोई मिलता-जुलता वीडियो नहीं मिला")
+                .font(.headline)
+                .foregroundStyle(.white)
+
+            Text(searchText.isEmpty
+                 ? "MKV, MP4, AVI, MOV, TS, WebM — किसी भी फॉर्मैट का वीडियो जोड़ें और तुरंत अपनी भाषा में सुनें।"
+                 : "“\(searchText)” नाम का कोई वीडियो नहीं मिला।")
+                .font(.footnote)
+                .lineSpacing(3)
+                .foregroundStyle(.white.opacity(0.68))
+                .multilineTextAlignment(.center)
+
+            if searchText.isEmpty {
+                HStack(spacing: 10) {
+                    Button { showDocumentPicker = true } label: {
+                        Label("फाइल चुनें", systemImage: "folder.badge.plus")
+                            .font(.subheadline.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    .foregroundStyle(Theme.onAccent)
+
+                    Button { showPhotoPicker = true } label: {
+                        Label("कैमरा रोल", systemImage: "photo.on.rectangle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                }
+                .padding(.top, 4)
+            } else {
+                Button {
+                    searchText = ""
+                } label: {
+                    Text("खोज साफ़ करें")
+                        .font(.subheadline.weight(.bold))
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .foregroundStyle(Theme.onAccent)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border, lineWidth: 1))
+    }
+
+    private var cameraRollAccessCard: some View {
+        Button { requestPhotoAccess() } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.title3)
+                    .foregroundStyle(Theme.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("कैमरा रोल के वीडियो यहाँ दिखाएँ")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("अनुमति दें या ऊपर + बटन से बिना पूरी अनुमति के एक वीडियो चुनें")
+                        .font(.caption)
+                        .lineSpacing(2)
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .padding(14)
+            .frame(minHeight: 58)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var cameraRollGridFooter: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("कैमरा रोल रिकॉर्डिंग")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("चुनें…") { showPhotoPicker = true }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(minHeight: 44)
+            }
+            if photoAuth == .authorized || photoAuth == .limited {
+                if !cameraAssets.isEmpty {
+                    LazyVStack(spacing: 8) {
+                        ForEach(cameraAssets, id: \.localIdentifier) { asset in
+                            CameraAssetRow(asset: asset) { openCameraAsset(asset) }
+                        }
+                    }
+                }
+            } else {
+                cameraRollAccessCard
+            }
+        }
+    }
+
+    // MARK: - Actions & Sort Helpers
+
+    private static func fileDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+    }
+
+    private static func fileBytes(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
 
     private func startLinkDownload() {
@@ -182,6 +598,7 @@ struct MyVideosView: View {
             return
         }
         downloadLink = ""
+        showLinkSheet = false
         if let yt = LinkRouter.youtubeID(url) {
             state.path.append(.youtube(yt))
             return
@@ -189,188 +606,13 @@ struct MyVideosView: View {
         state.path.append(.download(url))
     }
 
-    // MARK: - Top Import Action Buttons (Browse Files + Camera Roll PHPicker)
-
-    private var importBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                showDocumentPicker = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.title3)
-                        .foregroundStyle(Theme.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Browse Files")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text("MKV, MP4, AVI, TS…")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.7))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-            }
-
-            Button {
-                showPhotoPicker = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.title3)
-                        .foregroundStyle(Theme.gold)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Camera Roll")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text("रिकॉर्डिंग चुनें")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.7))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-            }
-        }
-    }
-
-    // MARK: - App Documents Videos Section
-
-    @ViewBuilder
-    private var documentsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("ऐप के वीडियो (\(filteredFiles.count))")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Spacer()
-                if !files.isEmpty {
-                    Text(DubLanguage.allCases.first { $0 == state.target }?.hindiName ?? "")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Theme.accent.opacity(0.2), in: Capsule())
-                        .foregroundStyle(Theme.accent)
-                }
-            }
-
-            if filteredFiles.isEmpty {
-                emptyDocumentsCard
-            } else if gridMode {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
-                    ForEach(filteredFiles, id: \.self) { url in
-                        VideoGridCard(url: url, onTap: {
-                            state.path.append(.local(url))
-                        }, onDelete: {
-                            deleteVideo(url)
-                        })
-                    }
-                }
-            } else {
-                LazyVStack(spacing: 10) {
-                    ForEach(filteredFiles, id: \.self) { url in
-                        VideoListRow(url: url, onTap: {
-                            state.path.append(.local(url))
-                        }, onDelete: {
-                            deleteVideo(url)
-                        })
-                    }
-                }
-            }
-        }
-    }
-
-    private var emptyDocumentsCard: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "film.stack")
-                .font(.system(size: 38))
-                .foregroundStyle(Theme.accent.opacity(0.85))
-            Text(searchText.isEmpty ? "अभी कोई वीडियो सेव नहीं है" : "कोई मिलता-जुलता वीडियो नहीं मिला")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-            Text("ऊपर “Browse Files” या “Camera Roll” से कोई भी वीडियो (MKV, AVI, MP4, MOV, TS, FLV, WMV…) चुनें, या Telegram / Files से “Open in / Copy to VaaniDub” करें।")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.7))
-                .multilineTextAlignment(.center)
-        }
-        .padding(22)
-        .frame(maxWidth: .infinity)
-        .background(Theme.card.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    // MARK: - Camera Roll Recordings Section
-
-    @ViewBuilder
-    private var cameraRollSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("कैमरा रोल रिकॉर्डिंग")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Spacer()
-                Button("चुनें…") { showPhotoPicker = true }
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.accent)
-            }
-
-            if photoAuth == .authorized || photoAuth == .limited {
-                if cameraAssets.isEmpty {
-                    Text("कैमरा रोल में कोई वीडियो नहीं मिला — “चुनें…” दबाकर वीडियो खोलें।")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.card.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
-                } else {
-                    LazyVStack(spacing: 10) {
-                        ForEach(cameraAssets, id: \.localIdentifier) { asset in
-                            CameraAssetRow(asset: asset) {
-                                openCameraAsset(asset)
-                            }
-                        }
-                    }
-                }
-            } else {
-                Button {
-                    requestPhotoAccess()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "video.badge.checkmark")
-                            .font(.title3)
-                            .foregroundStyle(Theme.gold)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("कैमरा रोल के वीडियो यहाँ दिखाएँ")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                            Text("अनुमति दें या ऊपर “Camera Roll” बटन से बिना पूरी अनुमति के एक वीडियो चुनें")
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.7))
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .foregroundStyle(.white.opacity(0.6))
-                    }
-                    .padding(14)
-                    .background(Theme.card.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
-                }
-            }
-        }
-    }
-
-    // MARK: - Actions
-
     private func reload() {
         files = VideoLibrary.list()
     }
 
     private func deleteVideo(_ url: URL) {
         VideoLibrary.delete(url)
+        state.libraryVersion += 1
         reload()
     }
 
@@ -382,7 +624,7 @@ struct MyVideosView: View {
             var lastError: String?
             for u in urls {
                 do {
-                    let dest = try VideoLibrary.importFile(u)
+                    let dest = try VideoLibrary.importFile(u, source: .files)
                     imported.append(dest)
                 } catch {
                     lastError = error.localizedDescription
@@ -443,7 +685,7 @@ struct MyVideosView: View {
         opts.deliveryMode = .highQualityFormat
         PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, _ in
             if let urlAsset = avAsset as? AVURLAsset {
-                let imported = try? VideoLibrary.importFile(urlAsset.url)
+                let imported = try? VideoLibrary.importFile(urlAsset.url, source: .cameraRoll)
                 Task { @MainActor in
                     importing = false
                     state.libraryVersion += 1
@@ -453,7 +695,7 @@ struct MyVideosView: View {
             } else {
                 Task { @MainActor in
                     importing = false
-                    state.banner = "कैमरा रोल वीडियो पढ़ने में दिक्कत आई — कृपया ऊपर “Camera Roll” बटन से चुनें।"
+                    state.banner = "कैमरा रोल वीडियो पढ़ने में दिक्कत आई — कृपया ऊपर + बटन से चुनें।"
                 }
             }
         }
@@ -464,20 +706,51 @@ struct MyVideosView: View {
 
 private struct VideoListRow: View {
     let url: URL
+    let progress: WatchProgressEntry?
+    let showFolderTag: Bool
     let onTap: () -> Void
+    let onShare: () -> Void
     let onDelete: () -> Void
     @State private var meta: VideoItemMeta?
 
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                VideoThumbnailView(url: url, meta: meta)
-                    .frame(width: 112, height: 66)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                ZStack(alignment: .bottomTrailing) {
+                    VideoThumbnailView(url: url, meta: meta)
+                        .frame(width: 116, height: 66)
+                        .clipped()
+
+                    if let dur = meta?.durationText {
+                        Text(dur)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+                            .padding(5)
+                    }
+
+                    if let frac = resumeFraction {
+                        VStack {
+                            Spacer()
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Rectangle().fill(Color.white.opacity(0.24))
+                                    Rectangle().fill(Theme.accent).frame(width: max(3, g.size.width * frac))
+                                }
+                            }
+                            .frame(height: 3)
+                        }
+                    }
+                }
+                .frame(width: 116, height: 66)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(url.deletingPathExtension().lastPathComponent)
                         .font(.subheadline.weight(.semibold))
+                        .lineSpacing(2)
                         .foregroundStyle(.white)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -486,11 +759,15 @@ private struct VideoListRow: View {
                         FormatBadge(ext: url.pathExtension)
                         Text(meta?.sizeText ?? VideoMetadataCache.quickSizeText(url))
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.68))
-                        if let dur = meta?.durationText {
-                            Text("· \(dur)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.68))
+                            .foregroundStyle(.white.opacity(0.65))
+                        if showFolderTag {
+                            let folder = VideoLibrary.sourceFolderName(for: url)
+                            if folder != "अन्य वीडियो" {
+                                Text("· \(folder.components(separatedBy: " ").first ?? folder)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.5))
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -501,13 +778,14 @@ private struct VideoListRow: View {
             }
             .padding(10)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.border, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .contextMenu {
             Button(action: onTap) {
                 Label("चलाएँ और डब करें", systemImage: "play.fill")
             }
-            ShareLink(item: url) {
+            Button(action: onShare) {
                 Label("शेयर करें", systemImage: "square.and.arrow.up")
             }
             Button(role: .destructive, action: onDelete) {
@@ -517,58 +795,105 @@ private struct VideoListRow: View {
         .task(id: url) {
             meta = await VideoMetadataCache.shared.load(for: url)
         }
+    }
+
+    private var resumeFraction: Double? {
+        guard let p = progress, p.position >= 3 else { return nil }
+        if p.duration > 0 { return p.progressFraction }
+        if let d = meta?.durationSeconds, d > 0 { return min(1, max(0, p.position / d)) }
+        return nil
     }
 }
 
 private struct VideoGridCard: View {
     let url: URL
+    let progress: WatchProgressEntry?
     let onTap: () -> Void
+    let onShare: () -> Void
     let onDelete: () -> Void
     @State private var meta: VideoItemMeta?
 
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: onTap) {
                 ZStack(alignment: .bottomTrailing) {
                     VideoThumbnailView(url: url, meta: meta)
                         .frame(height: 104)
                         .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .clipped()
 
                     if let dur = meta?.durationText {
                         Text(dur)
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
                             .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 5))
                             .padding(6)
                     }
-                }
 
+                    if let frac = resumeFraction {
+                        VStack {
+                            Spacer()
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Rectangle().fill(Color.white.opacity(0.24))
+                                    Rectangle().fill(Theme.accent).frame(width: max(3, g.size.width * frac))
+                                }
+                            }
+                            .frame(height: 3)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onTap) {
                 Text(url.deletingPathExtension().lastPathComponent)
                     .font(.caption.weight(.semibold))
+                    .lineSpacing(2)
                     .foregroundStyle(.white)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
+            }
+            .buttonStyle(.plain)
 
-                HStack(spacing: 6) {
-                    FormatBadge(ext: url.pathExtension)
-                    Text(meta?.sizeText ?? VideoMetadataCache.quickSizeText(url))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.65))
-                    Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                FormatBadge(ext: url.pathExtension)
+                Text(meta?.sizeText ?? VideoMetadataCache.quickSizeText(url))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.62))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Menu {
+                    Button(action: onTap) {
+                        Label("चलाएँ और डब करें", systemImage: "play.fill")
+                    }
+                    Button(action: onShare) {
+                        Label("शेयर करें", systemImage: "square.and.arrow.up")
+                    }
+                    Button(role: .destructive, action: onDelete) {
+                        Label("हटाएँ", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
                 }
             }
-            .padding(10)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.border, lineWidth: 1))
         .contextMenu {
             Button(action: onTap) {
                 Label("चलाएँ और डब करें", systemImage: "play.fill")
             }
-            ShareLink(item: url) {
+            Button(action: onShare) {
                 Label("शेयर करें", systemImage: "square.and.arrow.up")
             }
             Button(role: .destructive, action: onDelete) {
@@ -579,24 +904,31 @@ private struct VideoGridCard: View {
             meta = await VideoMetadataCache.shared.load(for: url)
         }
     }
-}
 
-private struct FormatBadge: View {
-    let ext: String
-    var body: some View {
-        let label = ext.isEmpty ? "VIDEO" : ext.uppercased()
-        let isVLC = !MediaFormat.nativeExtensions.contains(ext.lowercased())
-        Text(label)
-            .font(.system(size: 9, weight: .heavy, design: .rounded))
-            .padding(.horizontal, 5).padding(.vertical, 2)
-            .background((isVLC ? Theme.gold : Theme.accent).opacity(0.22), in: RoundedRectangle(cornerRadius: 4))
-            .foregroundStyle(isVLC ? Theme.gold : Theme.accent)
+    private var resumeFraction: Double? {
+        guard let p = progress, p.position >= 3 else { return nil }
+        if p.duration > 0 { return p.progressFraction }
+        if let d = meta?.durationSeconds, d > 0 { return min(1, max(0, p.position / d)) }
+        return nil
     }
 }
 
-// MARK: - Thumbnail View (Native AVAssetImageGenerator + Film-Strip Placeholder for VLC formats)
+struct FormatBadge: View {
+    let ext: String
+    var body: some View {
+        let label = ext.isEmpty ? "VIDEO" : ext.uppercased()
+        Text(label)
+            .font(.system(size: 9.5, weight: .bold))
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(Theme.accent.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+            .foregroundStyle(Theme.accent)
+    }
+}
 
-private struct VideoThumbnailView: View {
+// MARK: - Thumbnail View (Shared with HomeView Continue Watching)
+
+struct VideoThumbnailView: View {
     let url: URL
     let meta: VideoItemMeta?
 
@@ -619,26 +951,25 @@ private struct FilmStripPlaceholder: View {
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [Color(red: 0.05, green: 0.18, blue: 0.20), Color(red: 0.02, green: 0.09, blue: 0.11)],
+                colors: [Theme.elevated, Theme.deep],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            // Film-strip sprocket holes top & bottom
             VStack {
                 sprocketBar
                 Spacer()
                 sprocketBar
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .padding(.horizontal, 6)
 
             VStack(spacing: 3) {
                 Image(systemName: "film")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(Theme.accent)
                 Text(ext.isEmpty ? "VIDEO" : ext.uppercased())
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.8))
             }
         }
     }
@@ -647,8 +978,8 @@ private struct FilmStripPlaceholder: View {
         HStack(spacing: 6) {
             ForEach(0..<7, id: \.self) { _ in
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(.white.opacity(0.18))
-                    .frame(width: 8, height: 4)
+                    .fill(.white.opacity(0.14))
+                    .frame(width: 8, height: 3.5)
             }
         }
     }
@@ -685,16 +1016,17 @@ private struct CameraAssetRow: View {
                         FormatBadge(ext: "CAMERA")
                         Text(LocalDubSession.clock(asset.duration))
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(.white.opacity(0.68))
                     }
                 }
                 Spacer()
                 Image(systemName: "play.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(Theme.gold)
+                    .foregroundStyle(Theme.accent)
             }
             .padding(10)
-            .background(Theme.card.opacity(0.8), in: RoundedRectangle(cornerRadius: 13))
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 13))
+            .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Theme.border, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .task(id: asset.localIdentifier) {
@@ -734,6 +1066,7 @@ private struct CameraAssetRow: View {
 
 struct VideoItemMeta: @unchecked Sendable {
     let sizeText: String
+    let durationSeconds: Double?
     let durationText: String?
     let thumbnail: UIImage?
 }
@@ -776,7 +1109,7 @@ actor VideoMetadataCache {
         }
 
         let durText = durSeconds.flatMap { $0 > 0 ? LocalDubSession.clock($0) : nil }
-        let meta = VideoItemMeta(sizeText: sizeStr, durationText: durText, thumbnail: thumbImage)
+        let meta = VideoItemMeta(sizeText: sizeStr, durationSeconds: durSeconds, durationText: durText, thumbnail: thumbImage)
         cache[key] = meta
         return meta
     }
@@ -881,8 +1214,7 @@ struct CameraRollVideoPicker: UIViewControllerRepresentable {
                     defer { group.leave() }
                     if let tempURL {
                         do {
-                            // Must copy synchronously before this closure returns (iOS deletes tempURL right after)
-                            let dest = try VideoLibrary.importFile(tempURL)
+                            let dest = try VideoLibrary.importFile(tempURL, source: .cameraRoll)
                             lock.lock()
                             imported.append(dest)
                             lock.unlock()

@@ -4,23 +4,53 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    var isSheet: Bool = false
+
     @State private var previewSynth = AVSpeechSynthesizer()
     @State private var previewPCM = PCMPlayer()
 
     var body: some View {
-        NavigationStack {
+        VStack(alignment: .leading, spacing: 0) {
+            if !isSheet {
+                HStack {
+                    Text("सेटिंग")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+                .background(Theme.deep)
+            }
+
             Form {
-                Section("डब") {
+                Section {
                     Picker("भाषा", selection: $state.target) {
                         ForEach(DubLanguage.allCases) { Text("\($0.name) — \($0.hindiName)").tag($0) }
                     }
+                    .listRowBackground(Theme.card)
+
                     Picker("आवाज़ का तरीका", selection: $state.voiceMode) {
                         ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
                     }
+                    .listRowBackground(Theme.card)
+
                     if state.target == .hi {
                         Toggle("आम बोलचाल वाली हिंदी (Hinglish)", isOn: $state.hinglish)
+                            .listRowBackground(Theme.card)
                     }
+
                     Toggle("डब पीछे रहे तो वीडियो थोड़ा धीमा करें", isOn: $state.autoSlow)
+                        .listRowBackground(Theme.card)
+
+                    Toggle("डब लैग दिखाओ", isOn: $state.showDubLag)
+                        .listRowBackground(Theme.card)
+                } header: {
+                    Text("डब")
+                } footer: {
+                    Text("“डब लैग दिखाओ” चालू करने पर प्लेयर पर औसत डब लैग (लाइन का समय बनाम असली ऑडियो शुरू होने का समय) और प्री-सिंथेसिस बफ़र दिखता है।")
+                        .lineSpacing(2)
                 }
 
                 Section {
@@ -37,19 +67,33 @@ struct SettingsView: View {
                             Text("iPhone · \(v.name) · \(VoiceCatalog.qualityName(v)) \(VoiceCatalog.genderName(v))").tag(v.identifier)
                         }
                     }
-                    Button("आवाज़ सुनें") { preview() }
+                    .listRowBackground(Theme.card)
+
+                    Button {
+                        preview()
+                    } label: {
+                        Label("आवाज़ सुनें", systemImage: "speaker.wave.2.fill")
+                            .frame(minHeight: 36)
+                    }
+                    .listRowBackground(Theme.card)
+
                     if state.target == .hi && VoiceLibrary.packs.contains(where: { $0.crashedBefore }) {
-                        Button("बंद हुई आवाज़ें फिर से आज़माएँ") { VoiceLibrary.packs.forEach { $0.resetCrashFlag() } }
+                        Button("बंद हुई आवाज़ें फिर से आज़माएँ") {
+                            VoiceLibrary.packs.forEach { $0.resetCrashFlag() }
+                        }
+                        .listRowBackground(Theme.card)
                     }
                 } header: {
                     Text("\(state.target.hindiName) की आवाज़ (कहानीकार)")
                 } footer: {
                     if state.target == .hi {
                         Text(VoiceLibrary.hasHindiVoices
-                             ? "रोहन और प्रथम असली आदमियों की रिकॉर्डिंग से बनी आवाज़ें हैं। “किरदार के हिसाब से” में आदमी/औरत/लड़की की आवाज़ अपने आप चुनी जाती है।"
+                             ? "रोहन, प्रथम और कोकोरो न्यूरल आवाज़ें 40 सेकंड आगे से प्री-सिंथेसाइज़ होती हैं ताकि हर लाइन समय पर बोले।"
                              : "फोन वाली आवाज़ें इस ऐप में नहीं लगीं — iPhone की आवाज़ इस्तेमाल हो रही है।")
+                            .lineSpacing(2)
                     } else {
-                        Text("और अच्छी आवाज़ें: iPhone Settings → Accessibility → Spoken Content → Voices → \(state.target.hindiName) → “Enhanced/Premium” आवाज़ डाउनलोड करें। पुरुष/महिला आवाज़ यहीं चुनें।")
+                        Text("और अच्छी आवाज़ें: iPhone Settings → Accessibility → Spoken Content → Voices → \(state.target.hindiName) → “Enhanced/Premium” आवाज़ डाउनलोड करें।")
+                            .lineSpacing(2)
                     }
                 }
 
@@ -57,41 +101,68 @@ struct SettingsView: View {
                     HStack {
                         Text("मूल आवाज़")
                         Slider(value: $state.origVolume, in: 0...1)
-                        Text("\(Int(state.origVolume * 100))%").monospacedDigit().frame(width: 44)
+                            .tint(Theme.accent)
+                        Text("\(Int(state.origVolume * 100))%")
+                            .monospacedDigit()
+                            .frame(width: 44, alignment: .trailing)
                     }
-                    Toggle("YouTube: डब बोलते समय मूल आवाज़ बंद", isOn: $state.ytMuteWhileSpeaking)
+                    .listRowBackground(Theme.card)
+
+                    Toggle("YouTube / वेब: डब बोलते समय मूल आवाज़ बंद", isOn: $state.ytMuteWhileSpeaking)
+                        .listRowBackground(Theme.card)
                 } header: {
                     Text("मूल आवाज़ (डब बोलते समय)")
                 } footer: {
-                    Text("फाइल वाले वीडियो में मूल आवाज़ धीमी होती है; YouTube में iPhone सिर्फ़ बंद/चालू करने देता है।")
+                    Text("फाइल वाले वीडियो में डब बोलते समय मूल आवाज़ अपने-आप धीमी हो जाती है।")
+                        .lineSpacing(2)
                 }
 
                 Section {
                     Picker("मॉडल", selection: $state.model) {
                         ForEach(WhisperModel.allCases) { Text($0.title).tag($0) }
                     }
+                    .listRowBackground(Theme.card)
                 } header: {
                     Text("बोली पहचानना (फाइल वाले वीडियो)")
                 } footer: {
-                    Text("पहली बार मॉडल इंटरनेट से डाउनलोड होता है, फिर बिना इंटरनेट चलता है। अनुवाद Apple का on-device Translation करता है — पहली बार भाषा डाउनलोड करने को पूछेगा।")
+                    Text("पहली बार मॉडल इंटरनेट से डाउनलोड होता है, फिर बिना इंटरनेट चलता है। अनुवाद Apple का on-device Translation करता है।")
+                        .lineSpacing(2)
                 }
 
                 Section("बारे में") {
-                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
-                    Text("YouTube वीडियो YouTube के सबटाइटल और उसके अनुवाद से डब होते हैं। बाकी वीडियो फोन पर Whisper से सुनकर, Apple Translation से अनुवाद करके, iPhone की आवाज़ों में बोले जाते हैं।")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.6")
+                        .listRowBackground(Theme.card)
+                    Text("सबटाइटल वाले वीडियो तुरंत सबटाइटल से डब होते हैं। बाकी वीडियो फोन पर Whisper से सुनकर, Apple Translation से अनुवाद करके, ऑन-डिवाइस न्यूरल या iPhone आवाज़ों में बोले जाते हैं।")
+                        .font(.footnote)
+                        .lineSpacing(3)
+                        .foregroundStyle(.secondary)
+                        .listRowBackground(Theme.card)
                 }
             }
-            .navigationTitle("सेटिंग्स")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("हो गया") { dismiss() } } }
+            .scrollContentBackground(.hidden)
         }
+        .background(Theme.deep.ignoresSafeArea())
+        .tint(Theme.accent)
         .preferredColorScheme(.dark)
+        .onDisappear {
+            previewSynth.stopSpeaking(at: .immediate)
+            previewPCM.shutdown()
+        }
+        .toolbar {
+            if isSheet {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("हो गया") { dismiss() }
+                }
+            }
+        }
     }
 
     private var defaultLabel: String {
         if state.target == .hi, let v = VoiceLibrary.defaultNarrator {
-            return "अपने आप (\(v.0.speakers[min(v.1, v.0.speakers.count - 1)].name))"
+            let speakerName = v.0.speakers.first(where: { $0.sid == v.1 })?.name
+                ?? v.0.speakers.first?.name
+                ?? v.0.name
+            return "अपने आप (\(speakerName))"
         }
         return "अपने आप (सबसे अच्छी)"
     }

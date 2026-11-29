@@ -11,10 +11,15 @@ import sys, zipfile
 
 src, pack, out = sys.argv[1:4]
 with zipfile.ZipFile(pack) as p:
-    files = {n: p.read(n) for n in p.namelist() if not n.endswith('/')}
+    files = {
+        n: p.read(n) for n in p.namelist()
+        if not n.endswith('/') and not n.startswith('__MACOSX/') and '/._' not in n and not n.endswith('/.DS_Store')
+    }
 assert any(n.startswith('voices/espeak-ng-data/') for n in files), 'voices/espeak-ng-data missing'
-packs = sorted({n.split('/')[1] for n in files if n.endswith('/tokens.txt')})
+packs = sorted({n.split('/')[1] for n in files if n.startswith('voices/') and n.endswith('/tokens.txt')})
 assert packs, 'no voice pack (voices/<name>/tokens.txt) found'
+for pk in packs:
+    assert any(f.startswith(f'voices/{pk}/') and f.lower().endswith('.onnx') for f in files), f'no .onnx model in voices/{pk}/'
 with zipfile.ZipFile(src) as zi, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zo:
     app = next(n.split('/')[1] for n in zi.namelist() if n.startswith('Payload/') and n.count('/') >= 2)
     for item in zi.infolist():

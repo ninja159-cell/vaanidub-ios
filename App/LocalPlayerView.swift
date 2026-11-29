@@ -7,12 +7,16 @@ struct LocalPlayerView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var session: LocalDubSession
     @State private var showSource = false
+    @State private var showControls = true
     @State private var isFullScreen = false
-    @State private var fsShowControls = true
+    @State private var isLocked = false
+    @State private var isZoomFill = false
     @State private var fsCaptions = true
     @State private var orbPanelOpen = false
     @State private var hideTask: Task<Void, Never>?
     var onSwitchToVLC: (() -> Void)? = nil
+
+    private static let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     init(url: URL, onSwitchToVLC: (() -> Void)? = nil) {
         _session = StateObject(wrappedValue: LocalDubSession(url: url))
@@ -21,50 +25,39 @@ struct LocalPlayerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack(alignment: .bottomTrailing) {
-                VideoPlayer(player: session.player)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .background(.black)
+            playerViewport(fullScreen: false)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .background(.black)
 
-                Button {
-                    isFullScreen = true
-                    scheduleHideFSControls()
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(8)
-                        .background(.black.opacity(0.65), in: Circle())
-                }
-                .padding(10)
-                .accessibilityLabel("Fullscreen")
-            }
-
-            if !session.finished && session.duration > 0 {
+            if !session.finished && session.duration > 0 && session.processedUntil > 0 {
                 ProgressView(value: min(1, session.processedUntil / max(session.duration, 1)))
                     .tint(Theme.accent)
-                    .padding(.horizontal, 14).padding(.top, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
             }
+
             DubStrip(
                 engine: session.engine,
-                status: !session.dubEnabled
-                    ? "डब बंद है — मूल आवाज़ चल रही है"
-                    : (session.waiting && session.status.isEmpty ? "आगे का हिस्सा तैयार हो रहा है…" : session.status),
+                status: session.displayStatus,
                 warning: session.error ?? session.warning,
                 showSource: showSource
             )
+
             List {
                 if let lang = session.sourceLanguage {
                     LabeledContent("वीडियो की भाषा", value: LangUtil.displayName(lang))
+                        .listRowBackground(Theme.card)
                 }
                 if session.usingCaptions {
                     LabeledContent("तरीका", value: "वीडियो की सबटाइटल से (तेज़)")
+                        .listRowBackground(Theme.card)
                 }
                 Toggle("डब आवाज़ चालू", isOn: Binding(
                     get: { session.dubEnabled },
                     set: { session.setDubEnabled($0, state: state) }
                 ))
-                // Dub language, changeable right here.
+                .listRowBackground(Theme.card)
+
                 Picker("डब की भाषा", selection: Binding(
                     get: { state.target },
                     set: { newLang in
@@ -74,19 +67,39 @@ struct LocalPlayerView: View {
                     })) {
                     ForEach(DubLanguage.allCases, id: \.self) { l in Text(l.hindiName).tag(l) }
                 }
+                .listRowBackground(Theme.card)
+
                 Picker("स्पीड (Speed)", selection: Binding(
                     get: { session.userSpeed },
                     set: { session.setUserSpeed($0) }
                 )) {
-                    Text("0.75×").tag(Float(0.75))
-                    Text("1×").tag(Float(1.0))
-                    Text("1.25×").tag(Float(1.25))
-                    Text("1.5×").tag(Float(1.5))
-                    Text("2×").tag(Float(2.0))
+                    ForEach(Self.speeds, id: \.self) { s in
+                        Text(s == floor(s) ? "\(Int(s))×" : String(format: "%.2g×", s)).tag(s)
+                    }
                 }
+                .listRowBackground(Theme.card)
+
+                if session.currentTime > 10 {
+                    Button {
+                        WatchProgressStore.shared.remove(for: session.url)
+                        session.seek(to: 0)
+                    } label: {
+                        Label("शुरू से चलाएँ (0:00)", systemImage: "arrow.counterclockwise")
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .listRowBackground(Theme.card)
+                }
+
                 Toggle("मूल लाइन भी दिखाएँ", isOn: $showSource)
+                    .listRowBackground(Theme.card)
+
                 Section("लाइनें") {
-                    LinesList(engine: session.engine)
+                    LinesList(engine: session.engine) { lineStart in
+                        if session.duration > 0 {
+                            session.seek(to: lineStart / session.duration)
+                        }
+                    }
+                    .listRowBackground(Theme.card)
                 }
             }
             .listStyle(.insetGrouped)
@@ -98,12 +111,25 @@ struct LocalPlayerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if session.pip.isSupported && (session.pipPossible || session.pipActive) {
+                    Button {
+                        session.pip.toggle()
+                    } label: {
+                        Image(systemName: session.pipActive ? "pip.exit" : "pip.enter")
+                            .frame(minWidth: 36, minHeight: 44)
+                    }
+                    .accessibilityLabel("Picture in Picture")
+                }
                 Button {
                     isFullScreen = true
-                    scheduleHideFSControls()
+                    showControls = true
+                    scheduleHideControls()
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(minWidth: 36, minHeight: 44)
                 }
+                .accessibilityLabel("Fullscreen")
+
                 if let onSwitchToVLC {
                     Button {
                         session.close()
@@ -121,6 +147,7 @@ struct LocalPlayerView: View {
         .keepScreenAwake()
         .onAppear {
             session.start(state: state)
+            scheduleHideControls()
             // Auto-route to VLC if AVPlayer cannot decode this mp4/mov container's video/audio stream
             if let onSwitchToVLC {
                 Task { @MainActor in
@@ -139,189 +166,185 @@ struct LocalPlayerView: View {
         }
     }
 
+    @ViewBuilder
+    private func playerViewport(fullScreen: Bool) -> some View {
+        ZStack {
+            AVPlayerLayerSurface(
+                session: session,
+                isFullScreenSurface: fullScreen,
+                isZoomFill: isZoomFill
+            )
+
+            PlayerInteractiveOverlay(
+                title: session.url.deletingPathExtension().lastPathComponent,
+                fullScreen: fullScreen,
+                isPlaying: session.playingNow,
+                isBufferingOrGating: session.dubEnabled && session.waiting,
+                currentTime: session.currentTime,
+                duration: session.duration,
+                userSpeed: session.userSpeed,
+                showControls: $showControls,
+                isLocked: $isLocked,
+                isZoomFill: $isZoomFill,
+                engine: session.engine,
+                dubEnabled: session.dubEnabled,
+                waitingForDub: session.waiting && session.dubEnabled,
+                targetLanguage: state.target,
+                showDubLag: state.showDubLag,
+                showPiPButton: session.pip.isSupported && (session.pipPossible || session.pipActive),
+                isPiPActive: session.pipActive,
+                onTogglePiP: { session.pip.toggle() },
+                onTogglePlay: { session.userTogglePlay() },
+                onSkip: { session.skip(by: $0) },
+                onScrubChanged: { frac, editing in session.handleScrub(fraction: frac, editing: editing) },
+                onSelectSpeed: { session.setUserSpeed($0) },
+                onToggleFullScreen: {
+                    orbPanelOpen = false
+                    isFullScreen.toggle()
+                    showControls = true
+                    scheduleHideControls()
+                },
+                onCloseFullScreen: {
+                    orbPanelOpen = false
+                    isFullScreen = false
+                },
+                onActivity: { scheduleHideControls() }
+            )
+        }
+    }
+
     private var fullScreenPlayer: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            AVPlayerLayerSurface(player: session.player)
+            playerViewport(fullScreen: true)
                 .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        fsShowControls.toggle()
-                    }
-                    if fsShowControls { scheduleHideFSControls() }
-                }
-
-            if fsShowControls {
-                ZStack {
-                    Color.black.opacity(0.36)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            if orbPanelOpen {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) { orbPanelOpen = false }
-                            } else {
-                                withAnimation(.easeInOut(duration: 0.18)) { fsShowControls = false }
-                            }
-                        }
-
-                    HStack(spacing: 38) {
-                        Button {
-                            session.skip(by: -10)
-                            scheduleHideFSControls()
-                        } label: {
-                            Image(systemName: "gobackward.10")
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-
-                        Button {
-                            session.userTogglePlay()
-                            scheduleHideFSControls()
-                        } label: {
-                            Image(systemName: session.playingNow ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 52))
-                                .foregroundStyle(.white)
-                        }
-
-                        Button {
-                            session.skip(by: 10)
-                            scheduleHideFSControls()
-                        } label: {
-                            Image(systemName: "goforward.10")
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                    }
-
-                    VStack {
-                        HStack {
-                            Button {
-                                orbPanelOpen = false
-                                isFullScreen = false
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.title2)
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .padding(16)
-                            }
-                            Text(session.url.deletingPathExtension().lastPathComponent)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Spacer()
-                        }
-                        Spacer()
-                        HStack(spacing: 10) {
-                            Text(LocalDubSession.clock(session.currentTime))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.white)
-
-                            Slider(
-                                value: Binding(
-                                    get: { session.duration > 0 ? min(1, max(0, session.currentTime / session.duration)) : 0 },
-                                    set: { session.seek(to: $0); scheduleHideFSControls() }
-                                ),
-                                in: 0...1
-                            )
-                            .tint(Theme.accent)
-
-                            Text(LocalDubSession.clock(session.duration))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.white)
-
-                            Button {
-                                orbPanelOpen = false
-                                isFullScreen = false
-                            } label: {
-                                Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(4)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 22)
-                    }
-                }
-            }
 
             if fsCaptions, session.dubEnabled, let line = session.engine.current {
                 VStack {
                     Spacer()
                     Text(line.text)
                         .font(.system(size: 18, weight: .semibold))
+                        .lineSpacing(4)
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 10))
-                        .padding(.bottom, fsShowControls ? 76 : 24)
+                        .padding(.bottom, (showControls && !isLocked) ? 78 : 26)
                 }
                 .allowsHitTesting(false)
             }
 
-            FullscreenAssistantOrb(
-                controlsVisible: fsShowControls,
-                panelOpen: $orbPanelOpen,
-                dubEnabled: session.dubEnabled,
-                onToggleDub: { session.setDubEnabled($0, state: state) },
-                dubLanguage: state.target,
-                onSelectLanguage: { newLang in
-                    state.target = newLang
-                    session.restart(state: state)
-                },
-                captionsEnabled: fsCaptions,
-                onToggleCaptions: { fsCaptions = $0 },
-                playbackSpeed: session.userSpeed,
-                onSelectSpeed: { session.setUserSpeed($0) },
-                statusText: !session.status.isEmpty ? session.status : (session.dubEnabled ? "डब चालू · \(state.target.hindiName)" : "डब बंद"),
-                onInteract: { scheduleHideFSControls() }
-            )
+            if !isLocked {
+                FullscreenAssistantOrb(
+                    controlsVisible: showControls,
+                    panelOpen: $orbPanelOpen,
+                    dubEnabled: session.dubEnabled,
+                    onToggleDub: { session.setDubEnabled($0, state: state) },
+                    dubLanguage: state.target,
+                    onSelectLanguage: { newLang in
+                        state.target = newLang
+                        session.restart(state: state)
+                    },
+                    captionsEnabled: fsCaptions,
+                    onToggleCaptions: { fsCaptions = $0 },
+                    playbackSpeed: session.userSpeed,
+                    onSelectSpeed: { session.setUserSpeed($0) },
+                    statusText: !session.displayStatus.isEmpty
+                        ? session.displayStatus
+                        : (session.dubEnabled ? "डब चालू · \(state.target.hindiName)" : "डब बंद"),
+                    onInteract: { scheduleHideControls() }
+                )
+            }
         }
     }
 
-    private func scheduleHideFSControls() {
+    private func scheduleHideControls() {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled, session.playingNow, !orbPanelOpen else { return }
-            withAnimation(.easeInOut(duration: 0.2)) { fsShowControls = false }
+            guard !Task.isCancelled, !session.isScrubbing, !orbPanelOpen else { return }
+            if session.playingNow || isLocked {
+                withAnimation(.easeOut(duration: 0.2)) { showControls = false }
+            }
         }
     }
 }
 
 private struct AVPlayerLayerSurface: UIViewRepresentable {
-    let player: AVPlayer
+    @ObservedObject var session: LocalDubSession
+    let isFullScreenSurface: Bool
+    let isZoomFill: Bool
 
     final class PlayerUIView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        var isFullScreen = false
+        weak var ownerSession: LocalDubSession?
     }
 
     func makeUIView(context: Context) -> PlayerUIView {
         let v = PlayerUIView()
         v.backgroundColor = .black
-        v.playerLayer.videoGravity = .resizeAspect
-        v.playerLayer.player = player
+        v.clipsToBounds = true
+        v.isUserInteractionEnabled = false
+        v.isFullScreen = isFullScreenSurface
+        v.ownerSession = session
+        v.playerLayer.videoGravity = isZoomFill ? .resizeAspectFill : .resizeAspect
+        if isFullScreenSurface {
+            session.attachFullScreenLayer(v.playerLayer)
+        } else {
+            session.attachInlineLayer(v.playerLayer)
+        }
         return v
     }
 
     func updateUIView(_ uiView: PlayerUIView, context: Context) {
-        if uiView.playerLayer.player !== player {
-            uiView.playerLayer.player = player
+        let targetGravity: AVLayerVideoGravity = isZoomFill ? .resizeAspectFill : .resizeAspect
+        if uiView.playerLayer.videoGravity != targetGravity {
+            uiView.playerLayer.videoGravity = targetGravity
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PlayerUIView, coordinator: ()) {
+        guard uiView.isFullScreen else { return }
+        let layer = uiView.playerLayer
+        let session = uiView.ownerSession
+        Task { @MainActor in
+            session?.detachFullScreenLayer(layer)
         }
     }
 }
 
 struct LinesList: View {
     @ObservedObject var engine: DubEngine
+    var onTapLine: ((Double) -> Void)? = nil
+
     var body: some View {
         ForEach(engine.lines) { l in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(LocalDubSession.clock(l.start)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                Text(l.text).font(.callout).fontWeight(engine.current?.id == l.id ? .bold : .regular)
+            let active = engine.current?.id == l.id
+            Button {
+                onTapLine?(l.start)
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Text(LocalDubSession.clock(l.start))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(active ? Theme.accent : .white.opacity(0.5))
+                        .frame(width: 44, alignment: .leading)
+                        .padding(.top, 2)
+                    Text(l.text)
+                        .font(.callout)
+                        .lineSpacing(3)
+                        .fontWeight(active ? .bold : .regular)
+                        .foregroundStyle(active ? Theme.accent : .white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
     }
 }

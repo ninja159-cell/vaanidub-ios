@@ -111,12 +111,22 @@ final class VoicePack: @unchecked Sendable {
 
     /// Speaks `text` with speaker `sid`; `speed` > 1 is faster. Returns mono samples + rate.
     func synthesize(_ text: String, sid: Int, speed: Float) async -> (samples: [Float], sampleRate: Int)? {
+        guard let res = await synthesizeWithMetrics(text, sid: sid, speed: speed, urgent: true) else { return nil }
+        return (res.samples, res.sampleRate)
+    }
+
+    /// Synthesizes `text` and measures pure synthesis compute seconds (excluding model load) so
+    /// DubEngine can estimate per-character synthesis cost (`secPerChar`) and prioritize urgent lines.
+    func synthesizeWithMetrics(_ text: String, sid: Int, speed: Float, urgent: Bool = false) async -> (samples: [Float], sampleRate: Int, computeSeconds: Double)? {
         await withCheckedContinuation { cont in
-            queue.async {
+            let qos: DispatchQoS = urgent ? .userInitiated : .utility
+            queue.async(qos: qos) {
                 guard let tts = self.engine() else { cont.resume(returning: nil); return }
+                let t0 = CFAbsoluteTimeGetCurrent()
                 let audio = tts.generate(text: text, sid: sid, speed: speed)
+                let elapsed = max(0.001, CFAbsoluteTimeGetCurrent() - t0)
                 let samples = audio.samples
-                cont.resume(returning: samples.isEmpty ? nil : (samples, Int(audio.sampleRate)))
+                cont.resume(returning: samples.isEmpty ? nil : (samples, Int(audio.sampleRate), elapsed))
             }
         }
     }
@@ -137,11 +147,14 @@ enum VoiceLibrary {
         var out: [VoicePack] = []
         for root in roots {
             let shared = root.appendingPathComponent("espeak-ng-data")
-            let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-            for dir in dirs where dir.lastPathComponent != "espeak-ng-data" {
+            let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            for dir in dirs where dir.lastPathComponent != "espeak-ng-data" && !dir.lastPathComponent.hasPrefix(".") {
                 guard fm.fileExists(atPath: dir.appendingPathComponent("tokens.txt").path) else { continue }
-                let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-                guard let model = items.first(where: { $0.pathExtension.lowercased() == "onnx" }) else { continue }
+                // Pick the single .onnx in the pack folder (e.g. model.int8.onnx or hi_IN-rohan-medium.int8.onnx),
+                // ignoring any hidden / macOS AppleDouble files.
+                let items = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                guard let model = items.first(where: { $0.pathExtension.lowercased() == "onnx" && !$0.lastPathComponent.hasPrefix("._") }) else { continue }
                 let own = dir.appendingPathComponent("espeak-ng-data")
                 let data = fm.fileExists(atPath: own.path) ? own : shared
                 guard fm.fileExists(atPath: data.path) else { continue }
@@ -171,8 +184,8 @@ enum VoiceLibrary {
 
     /// The default Hindi storyteller: a real recorded man when available.
     static var defaultNarrator: (VoicePack, Int)? {
-        for n in narratorOrder { if let p = pack(n) { return (p, 0) } }
-        return usablePacks.first.map { ($0, 0) }
+        for n in narratorOrder { if let p = pack(n) { return (p, p.speakers.first?.sid ?? 0) } }
+        return usablePacks.first.map { ($0, $0.speakers.first?.sid ?? 0) }
     }
 
     /// Per-character choice by pitch class (deep man, young man, woman, girl).
@@ -209,6 +222,20 @@ final class PCMPlayer {
     private(set) var isPaused = false
     private var generation = 0
 
+    func prepare(sampleRate: Int) {
+        guard sampleRate > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false) else { return }
+        if format == nil || format!.sampleRate != fmt.sampleRate {
+            if engine.isRunning { engine.stop() }
+            if format != nil { engine.disconnectNodeOutput(node) } else { engine.attach(node) }
+            engine.connect(node, to: engine.mainMixerNode, format: fmt)
+            format = fmt
+        }
+        if !engine.isRunning {
+            try? engine.start()
+        }
+    }
+
     func play(_ samples: [Float], sampleRate: Int, done: @escaping @MainActor () -> Void) {
         guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
               let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) else { done(); return }
@@ -216,12 +243,7 @@ final class PCMPlayer {
         samples.withUnsafeBufferPointer { src in
             buf.floatChannelData![0].update(from: src.baseAddress!, count: samples.count)
         }
-        if format == nil || format!.sampleRate != fmt.sampleRate {
-            if engine.isRunning { engine.stop() }
-            if format != nil { engine.disconnectNodeOutput(node) } else { engine.attach(node) }
-            engine.connect(node, to: engine.mainMixerNode, format: fmt)
-            format = fmt
-        }
+        prepare(sampleRate: sampleRate)
         do { if !engine.isRunning { try engine.start() } } catch { done(); return }
         generation += 1
         let gen = generation
@@ -245,5 +267,10 @@ final class PCMPlayer {
         node.stop()
         isPlaying = false
         isPaused = false
+    }
+
+    func shutdown() {
+        stop()
+        if engine.isRunning { engine.stop() }
     }
 }
