@@ -1,32 +1,30 @@
-# VaaniDub R8 / ProGuard rules.
-#
-# The release build is shrunk and obfuscated so the app's logic (the dub engine,
-# the live-capture pipeline) is not trivially readable after decompiling the APK.
-# This is the Android-native equivalent of what the "stop reverse engineering"
-# tools do; R8 ships with the Android toolchain and actually rewrites the DEX.
-#
-# The keeps below protect the few things that are looked up by name at runtime and
-# would break if renamed.
+# VaaniDub R8 / ProGuard rules (full mode).
 
-# --- WebView <-> JavaScript bridge (methods are called by name from our JS) ---
+# --- WebView <-> JavaScript bridge (called by name from shared JS) ---
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# --- sherpa-onnx: JNI. The native .so resolves these classes and fields by name. ---
+# --- sherpa-onnx: JNI native bindings ---
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
 
-# --- ML Kit translate: dynamic model loading / reflection ---
+# --- ML Kit Translate & Text Recognition (unbundled Play Services) ---
 -keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.internal.mlkit_translate.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_text_common.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_text_bundled_common.** { *; }
 -dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
 
-# --- Media3 / ExoPlayer and AndroidX ship their own consumer rules; silence stray warnings ---
+# --- Apache Commons Compress optional codecs not used by tar.bz2 ---
 -dontwarn org.apache.commons.compress.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.tukaani.xz.**
+-dontwarn org.brotli.**
 
-# Keep source-free stack traces readable enough to map crash reports if needed.
+# Keep clean stack traces for crash diagnostics
 -renamesourcefileattribute SourceFile
 -keepattributes SourceFile,LineNumberTable

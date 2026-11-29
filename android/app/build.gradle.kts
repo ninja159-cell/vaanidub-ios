@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,45 +15,72 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("VD_VERSION_CODE") ?: "1").toInt()
-        versionName = "0.6.3"
+        versionName = "1.0.0"
         ndk { abiFilters += listOf("arm64-v8a") }
+        resourceConfigurations += listOf("hi", "en")
     }
 
     signingConfigs {
-        create("sideload") {
-            // A development key kept in the repo so updates install over the previous build.
-            // For the Play Store use Play App Signing with a private upload key instead.
-            storeFile = file("../keystore/vaanidub-sideload.jks")
-            storePassword = "vaanidub-sideload"
-            keyAlias = "vaanidub"
-            keyPassword = "vaanidub-sideload"
+        create("release") {
+            val ksB64 = System.getenv("VD_KEYSTORE_B64")?.trim()
+            val ksPass = System.getenv("VD_KEYSTORE_PASS")
+            val alias = System.getenv("VD_KEY_ALIAS")
+            val keyPass = System.getenv("VD_KEY_PASS")
+            if (!ksB64.isNullOrEmpty() && !ksPass.isNullOrEmpty() && !alias.isNullOrEmpty() && !keyPass.isNullOrEmpty()) {
+                val tmpKs = file("${layout.buildDirectory.get().asFile}/tmp/vd-release.jks")
+                tmpKs.parentFile.mkdirs()
+                tmpKs.writeBytes(Base64.getMimeDecoder().decode(ksB64))
+                storeFile = tmpKs
+                storePassword = ksPass
+                keyAlias = alias
+                keyPassword = keyPass
+            } else {
+                // Fallback to the local sideload key when CI signing secrets are not set.
+                storeFile = file("../keystore/vaanidub-sideload.jks")
+                storePassword = "vaanidub-sideload"
+                keyAlias = "vaanidub"
+                keyPassword = "vaanidub-sideload"
+            }
         }
     }
 
     buildTypes {
         release {
-            // Shrink + obfuscate the release DEX so the app is harder to reverse-engineer.
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("sideload")
+            signingConfig = signingConfigs.getByName("release")
         }
         debug {
-            signingConfig = signingConfigs.getByName("sideload")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     packaging {
-        jniLibs { useLegacyPackaging = true }
-        resources { excludes += "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE*,NOTICE*}" }
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += listOf("**/armeabi-v7a/**", "**/x86/**", "**/x86_64/**")
+        }
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE*,NOTICE*}",
+                "/META-INF/*.kotlin_module",
+                "kotlin/**/*.kotlin_builtins",
+                "DebugProbesKt.bin"
+            )
+        }
     }
 }
 
@@ -61,6 +90,7 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -71,7 +101,13 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
 
+    // On-device translation (downloads language models on demand)
     implementation("com.google.mlkit:translate:17.0.3")
+
+    // Unbundled Play-services ML Kit Text Recognition (keeps APK small; Latin + Devanagari)
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-devanagari:16.0.1")
+
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
     implementation("org.apache.commons:commons-compress:1.27.1")

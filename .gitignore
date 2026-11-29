@@ -9,3 +9,4 @@ VaaniDub.xcodeproj/
 build/
 out/
 __pycache__/
+android/.kotlin/

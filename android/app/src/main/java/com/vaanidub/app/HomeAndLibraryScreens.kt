@@ -1,0 +1,650 @@
+package com.vaanidub.app
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@Composable
+fun HomeScreen(
+    prefs: Prefs,
+    onGoRoute: (Route) -> Unit,
+    onSwitchTab: (AppTab) -> Unit,
+    onOpenFile: (Uri) -> Unit,
+) {
+    val context = LocalContext.current
+    var link by remember { mutableStateOf("") }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(onOpenFile)
+    }
+
+    val voiceDownloads by VoiceDownloader.active.collectAsState()
+    val voiceError by VoiceDownloader.lastError.collectAsState()
+    val videoDownloads by VideoDownloadManager.downloads.collectAsState()
+
+    val hasHindiVoice = remember(prefs.voiceVersion) { VoiceLibrary.hasHindiPacks(context) }
+    val prathamEntry = remember { OfficialVoiceCatalog.byId("pratham")!! }
+    val prathamDl = voiceDownloads[prathamEntry.id]
+
+    val continueItems = remember(prefs.libraryVersion) { prefs.allWatchProgress().take(8) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(VdColors.Deep)
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        // Header
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.GraphicEq, null, tint = VdColors.Accent, modifier = Modifier.size(34.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("VaaniDub", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
+                Text("ऑन-डिवाइस हिंदी डबिंग · v1.0.0", color = VdColors.TextSecondary, fontSize = 12.sp)
+            }
+            IconButton(onClick = { onSwitchTab(AppTab.SETTINGS) }) {
+                Icon(Icons.Filled.Settings, "सेटिंग्स", tint = Color.White)
+            }
+        }
+
+        // First-launch voice download card (shown until a Hindi voice pack is installed or dismissed)
+        if (!hasHindiVoice && !prefs.voiceCardDismissed) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = VdColors.CardBg,
+                border = BorderStroke(1.dp, VdColors.Accent.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.RecordVoiceOver, null, tint = VdColors.Accent, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "हिंदी आवाज़ डाउनलोड करें (प्रथम, ~64 MB)",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (prathamDl == null) {
+                            IconButton(onClick = { prefs.dismissVoiceCard() }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Filled.Close, "बंद करें", tint = VdColors.TextSecondary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                    Text(
+                        "असली-जैसी ऑफ़लाइन हिंदी आवाज़ के लिए प्रथम पैक डाउनलोड करें। तब तक Android की सिस्टम आवाज़ चलेगी।",
+                        color = VdColors.TextSecondary,
+                        fontSize = 12.5.sp,
+                    )
+                    if (prathamDl != null) {
+                        if (prathamDl.progress >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { prathamDl.progress },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = VdColors.Accent,
+                                trackColor = VdColors.Elevated,
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = VdColors.Accent)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(prathamDl.statusText, color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { VoiceDownloader.cancel(prathamEntry.id) }) {
+                                Text("रद्द करें", color = VdColors.Gold)
+                            }
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { VoiceDownloader.start(context, prathamEntry, prefs) },
+                                colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                            ) {
+                                Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("डाउनलोड करें (~64 MB)", fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(onClick = { onSwitchTab(AppTab.SETTINGS) }) {
+                                Text("सभी आवाज़ें", color = VdColors.Accent)
+                            }
+                        }
+                    }
+                    voiceError?.let { Text("⚠ $it", color = VdColors.Gold, fontSize = 12.sp) }
+                }
+            }
+        }
+
+        // Dub target language chips
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("किस भाषा में सुनना है?", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                DubLanguage.entries.forEach { l ->
+                    FilterChip(
+                        selected = prefs.target == l,
+                        onClick = { prefs.changeTarget(l) },
+                        label = { Text(l.title) },
+                    )
+                }
+            }
+        }
+
+        // Continue Watching strip
+        if (continueItems.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("जहाँ छोड़ा था वहाँ से देखें", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    continueItems.forEach { entry ->
+                        ContinueCard(entry) { onGoRoute(Route.Local(entry.source, entry.title)) }
+                    }
+                }
+            }
+        }
+
+        // Primary Actions Grid: Open file, मेरी वीडियो, Web, YouTube
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                HomeActionCard(
+                    title = "फाइल खोलें",
+                    subtitle = "MP4, MKV, AVI, MOV",
+                    icon = Icons.Filled.FolderOpen,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    picker.launch(arrayOf("video/*", "audio/*", "application/octet-stream"))
+                }
+                HomeActionCard(
+                    title = "मेरी वीडियो",
+                    subtitle = "लाइब्रेरी और फोल्डर",
+                    icon = Icons.Filled.VideoLibrary,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onSwitchTab(AppTab.VIDEOS)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                HomeActionCard(
+                    title = "YouTube डब",
+                    subtitle = "YouTube CC + OCR",
+                    icon = Icons.Filled.SmartDisplay,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onGoRoute(Route.Web("https://m.youtube.com"))
+                }
+                HomeActionCard(
+                    title = "वेब ब्राउज़र",
+                    subtitle = "लाइव डब + डाउनलोड",
+                    icon = Icons.Filled.Language,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onSwitchTab(AppTab.WEB)
+                }
+            }
+        }
+
+        // Paste link card (Play/Dub OR Download directly)
+        Surface(shape = RoundedCornerShape(16.dp), color = VdColors.CardBg, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("लिंक पेस्ट करें (YouTube / वेब / वीडियो लिंक)", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                OutlinedTextField(
+                    value = link,
+                    onValueChange = { link = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("https://youtube.com/... या वीडियो लिंक") },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { LinkRouter.normalize(link)?.let { onGoRoute(LinkRouter.route(it)) } },
+                        enabled = link.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("चलाओ और डब करो", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { LinkRouter.normalize(link)?.let { onGoRoute(Route.Download(it)) } },
+                        enabled = link.isNotBlank(),
+                    ) {
+                        Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("डाउनलोड")
+                    }
+                }
+            }
+        }
+
+        // Active Downloads summary if any
+        val runningDls = videoDownloads.filter { it.isRunning }
+        if (runningDls.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("चल रहे डाउनलोड", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                runningDls.forEach { dl ->
+                    DownloadItemCard(dl, onOpen = { path -> onGoRoute(Route.Local(path, dl.title)) })
+                }
+            }
+        }
+
+        // Share tip card
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = VdColors.CardBg.copy(alpha = 0.72f),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(Icons.Filled.Share, null, tint = VdColors.Accent, modifier = Modifier.size(22.dp))
+                Column {
+                    Text("Telegram, WhatsApp या गैलरी से", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                    Text("वीडियो खोलें → Share → VaaniDub चुनें। वीडियो सीधा यहाँ खुलकर डब होगा।", color = VdColors.TextSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun HomeActionCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = VdColors.CardBg,
+        border = BorderStroke(1.dp, VdColors.Border),
+        modifier = modifier.clickable(onClick = onClick),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(icon, null, tint = VdColors.Accent, modifier = Modifier.size(24.dp))
+            Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, maxLines = 1)
+            Text(subtitle, color = VdColors.TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun ContinueCard(entry: WatchProgressEntry, onClick: () -> Unit) {
+    val context = LocalContext.current
+    var meta by remember(entry.source) { mutableStateOf(VideoMetaCache.peek(entry.source)) }
+    LaunchedEffect(entry.source) {
+        if (meta == null) meta = VideoMetaCache.load(context, entry.source)
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = VdColors.CardBg,
+        modifier = Modifier.width(164.dp).clickable(onClick = onClick),
+    ) {
+        Column {
+            Box(Modifier.fillMaxWidth().height(92.dp).background(Color.Black)) {
+                val bmp = meta?.thumbnail
+                if (bmp != null) {
+                    Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                } else {
+                    Icon(Icons.Filled.PlayCircle, null, tint = VdColors.Accent, modifier = Modifier.size(34.dp).align(Alignment.Center))
+                }
+                Text(
+                    SystemInfo.formatClock(entry.positionSec),
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
+            LinearProgressIndicator(
+                progress = { entry.fraction },
+                modifier = Modifier.fillMaxWidth().height(3.dp),
+                color = VdColors.Accent,
+                trackColor = VdColors.Elevated,
+            )
+            Text(
+                entry.title.ifBlank { "वीडियो" },
+                color = Color.White,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(8.dp),
+            )
+        }
+    }
+}
+
+/** मेरी वीडियो library screen: app videos + user-picked SAF folders, thumbnails, duration, non-destructive remove. */
+@Composable
+fun MyVideosScreen(
+    prefs: Prefs,
+    onOpenVideo: (source: String, title: String) -> Unit,
+    onOpenFile: (Uri) -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var items by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    val downloads by VideoDownloadManager.downloads.collectAsState()
+
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) {
+            onNotify("फोल्डर नहीं चुना गया। आप कभी भी ‘फोल्डर जोड़ें’ से वीडियो फोल्डर जोड़ सकते हैं।")
+            return@rememberLauncherForActivityResult
+        }
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            prefs.addSafFolder(uri.toString())
+        }.onFailure {
+            onNotify("फोल्डर की अनुमति नहीं मिली: ${it.message}")
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(onOpenFile)
+    }
+
+    LaunchedEffect(prefs.libraryVersion) {
+        loading = true
+        items = VideoLibrary.scanAll(context, prefs)
+        loading = false
+    }
+
+    val safFolders = remember(prefs.libraryVersion) { prefs.safFolders() }
+
+    Column(Modifier.fillMaxSize().background(VdColors.Deep).statusBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("मेरी वीडियो", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { folderPicker.launch(null) }) {
+                Icon(Icons.Filled.CreateNewFolder, null, tint = VdColors.Accent, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("फोल्डर जोड़ें", color = VdColors.Accent)
+            }
+            IconButton(onClick = { filePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) }) {
+                Icon(Icons.Filled.Add, "फाइल खोलें", tint = Color.White)
+            }
+        }
+
+        if (safFolders.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                safFolders.forEach { f ->
+                    val label = Uri.parse(f).lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/') ?: "फोल्डर"
+                    InputChip(
+                        selected = true,
+                        onClick = { prefs.removeSafFolder(f) },
+                        label = { Text(label, fontSize = 12.sp) },
+                        trailingIcon = { Icon(Icons.Filled.Close, "हटाएँ", modifier = Modifier.size(14.dp)) },
+                    )
+                }
+            }
+        }
+
+        if (downloads.isNotEmpty()) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                downloads.take(3).forEach { dl ->
+                    DownloadItemCard(dl, onOpen = { path -> onOpenVideo(path, dl.title) })
+                }
+            }
+        }
+
+        when {
+            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = VdColors.Accent)
+            }
+            items.isEmpty() -> Column(
+                Modifier.fillMaxSize().padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(Icons.Filled.VideoLibrary, null, tint = VdColors.Accent.copy(alpha = 0.7f), modifier = Modifier.size(54.dp))
+                Spacer(Modifier.height(12.dp))
+                Text("अभी कोई वीडियो नहीं है", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "अपने फोन का कोई फोल्डर जोड़ें (जैसे Movies / Downloads) या डाउनलोड किए वीडियो यहाँ अपने-आप दिखेंगे।",
+                    color = VdColors.TextSecondary,
+                    fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = { folderPicker.launch(null) },
+                    colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                ) {
+                    Text("फोल्डर चुनें", fontWeight = FontWeight.Bold)
+                }
+            }
+            else -> LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(items, key = { it.id }) { item ->
+                    LibraryVideoRow(
+                        item = item,
+                        progress = prefs.watchProgress(item.source),
+                        onPlay = { onOpenVideo(item.source, item.title) },
+                        onRestart = {
+                            prefs.clearWatchProgress(item.source)
+                            onOpenVideo(item.source, item.title)
+                        },
+                        onRemoveFromLibrary = {
+                            // Only removes entry from VaaniDub library — never deletes user's file!
+                            VideoLibrary.removeFromLibrary(prefs, item)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryVideoRow(
+    item: LibraryItem,
+    progress: WatchProgressEntry?,
+    onPlay: () -> Unit,
+    onRestart: () -> Unit,
+    onRemoveFromLibrary: () -> Unit,
+) {
+    val context = LocalContext.current
+    var meta by remember(item.source) { mutableStateOf(VideoMetaCache.peek(item.source)) }
+    var menuOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(item.source) {
+        if (meta == null) meta = VideoMetaCache.load(context, item.source)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = VdColors.CardBg,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onPlay),
+    ) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.size(width = 112.dp, height = 66.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black)) {
+                val bmp = meta?.thumbnail
+                if (bmp != null) {
+                    Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                } else {
+                    Icon(Icons.Filled.Movie, null, tint = VdColors.Accent.copy(alpha = 0.7f), modifier = Modifier.size(28.dp).align(Alignment.Center))
+                }
+                val dur = meta?.durationSec ?: 0.0
+                if (dur > 0.5) {
+                    Text(
+                        SystemInfo.formatClock(dur),
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                            .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
+                }
+                if (progress != null && progress.fraction > 0.02f) {
+                    LinearProgressIndicator(
+                        progress = { progress.fraction },
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp),
+                        color = VdColors.Accent,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                    )
+                }
+            }
+
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val info = listOfNotNull(
+                    item.sourceLabel,
+                    if (item.sizeBytes > 0) SystemInfo.formatBytes(item.sizeBytes) else null,
+                ).joinToString(" · ")
+                Text(info, color = VdColors.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
+            }
+
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Filled.MoreVert, "विकल्प", tint = VdColors.TextSecondary)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = VdColors.CardBg) {
+                    DropdownMenuItem(
+                        text = { Text("चलाएँ", color = Color.White) },
+                        onClick = { menuOpen = false; onPlay() },
+                    )
+                    if (progress != null) {
+                        DropdownMenuItem(
+                            text = { Text("शुरू से चलाएँ (0:00)", color = Color.White) },
+                            onClick = { menuOpen = false; onRestart() },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("लाइब्रेरी से हटाएँ (फाइल सुरक्षित रहेगी)", color = VdColors.Gold) },
+                        onClick = { menuOpen = false; onRemoveFromLibrary() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DownloadItemCard(dl: ActiveVideoDownload, onOpen: (String) -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = VdColors.CardBg,
+        border = BorderStroke(1.dp, VdColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(dl.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                when {
+                    dl.isRunning -> TextButton(onClick = { VideoDownloadManager.cancel(dl.id) }) { Text("रद्द करें", color = VdColors.Gold, fontSize = 12.sp) }
+                    dl.donePath != null -> TextButton(onClick = { onOpen(dl.donePath) }) { Text("चलाएँ", color = VdColors.Accent, fontSize = 12.sp) }
+                    else -> IconButton(onClick = { VideoDownloadManager.dismiss(dl.id) }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Filled.Close, "बंद करें", tint = VdColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+            if (dl.isRunning) {
+                if (dl.progress >= 0f) {
+                    LinearProgressIndicator(progress = { dl.progress }, modifier = Modifier.fillMaxWidth(), color = VdColors.Accent, trackColor = VdColors.Elevated)
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = VdColors.Accent)
+                }
+                val bytesTxt = if (dl.totalBytes > 0) "${SystemInfo.formatBytes(dl.downloadedBytes)} / ${SystemInfo.formatBytes(dl.totalBytes)}"
+                else SystemInfo.formatBytes(dl.downloadedBytes)
+                Text("डाउनलोड हो रहा है… $bytesTxt", color = VdColors.TextSecondary, fontSize = 11.5.sp)
+            } else if (dl.donePath != null) {
+                Text("डाउनलोड पूरा — मेरी वीडियो में जुड़ गया", color = VdColors.Accent, fontSize = 12.sp)
+            } else if (dl.cancelled) {
+                Text("डाउनलोड रद्द किया गया", color = VdColors.TextSecondary, fontSize = 12.sp)
+            } else if (dl.error != null) {
+                Text("⚠ ${dl.error}", color = VdColors.Gold, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+fun DownloadScreen(
+    prefs: Prefs,
+    url: String,
+    suggestedName: String?,
+    onDoneOpen: (path: String, title: String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val dlId = remember(url) { VideoDownloadManager.start(context, prefs, url, suggestedName) }
+    val allDownloads by VideoDownloadManager.downloads.collectAsState()
+    val dl = allDownloads.firstOrNull { it.id == dlId }
+
+    LaunchedEffect(dl?.donePath) {
+        dl?.donePath?.let { path -> onDoneOpen(path, dl.title) }
+    }
+
+    Column(Modifier.fillMaxSize().background(VdColors.Deep)) {
+        VdTopBar("डाउनलोड", onBack)
+        Column(
+            Modifier.fillMaxSize().padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(Icons.Filled.CloudDownload, null, tint = VdColors.Accent, modifier = Modifier.size(48.dp))
+            Spacer(Modifier.height(14.dp))
+            Text(dl?.title ?: "वीडियो डाउनलोड हो रहा है…", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Spacer(Modifier.height(16.dp))
+            if (dl != null && dl.isRunning) {
+                if (dl.progress >= 0f) {
+                    LinearProgressIndicator(progress = { dl.progress }, color = VdColors.Accent, trackColor = VdColors.Elevated, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Text("${(dl.progress * 100).toInt()}% · ${SystemInfo.formatBytes(dl.downloadedBytes)} / ${SystemInfo.formatBytes(dl.totalBytes)}", color = VdColors.TextSecondary, fontSize = 13.sp)
+                } else {
+                    CircularProgressIndicator(color = VdColors.Accent)
+                    Spacer(Modifier.height(8.dp))
+                    Text(SystemInfo.formatBytes(dl.downloadedBytes), color = VdColors.TextSecondary, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(20.dp))
+                OutlinedButton(onClick = { VideoDownloadManager.cancel(dlId); onBack() }) {
+                    Text("डाउनलोड रद्द करें", color = VdColors.Gold)
+                }
+            } else if (dl?.error != null) {
+                Text("⚠ ${dl.error}", color = VdColors.Gold, fontSize = 14.sp)
+                Spacer(Modifier.height(16.dp))
+                Button(onClick = onBack) { Text("वापस जाएँ") }
+            }
+        }
+    }
+}

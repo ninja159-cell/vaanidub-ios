@@ -1,148 +1,387 @@
 package com.vaanidub.app
 
 import android.content.Context
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
-/** What the engine needs from a player (ExoPlayer for files, the YouTube page for YouTube). */
+/** What the engine needs from a player (ExoPlayer for local files, WebView for YouTube/web). */
 interface DubPlayback {
     fun setOriginalLevel(level: Float)
     fun setRate(rate: Float)
 }
 
-/** The Android text-to-speech engine (Google voices), shared by the whole app. */
-object SystemTts {
-    var tts: TextToSpeech? = null
-        private set
-    @Volatile var ready = false
-        private set
-    private val listeners = mutableMapOf<String, (Boolean) -> Unit>()
-    private val startListeners = mutableMapOf<String, () -> Unit>()
-    private val main = Handler(Looper.getMainLooper())
-
-    fun init(context: Context) {
-        if (tts != null) return
-        tts = TextToSpeech(context.applicationContext) { status ->
-            ready = status == TextToSpeech.SUCCESS
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) { id?.let { k -> main.post { startListeners.remove(k)?.invoke() } } }
-                override fun onDone(id: String?) { id?.let { k -> main.post { listeners.remove(k)?.invoke(true) } } }
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) { id?.let { k -> main.post { listeners.remove(k)?.invoke(false) } } }
-                override fun onStop(id: String?, interrupted: Boolean) { id?.let { k -> main.post { listeners.remove(k)?.invoke(false) } } }
-            })
-        }
-    }
-
-    fun voices(lang: DubLanguage): List<Voice> {
-        val t = tts ?: return emptyList()
-        if (!ready) return emptyList()
-        return (runCatching { t.voices }.getOrNull() ?: emptySet())
-            .filter { it.locale.language == lang.locale.language && !it.isNetworkConnectionRequired }
-            .sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
-    }
-
-    /** Google voice names tell the gender for the common Hindi voices. */
-    fun label(v: Voice): String {
-        val n = v.name.lowercase()
-        val gender = when {
-            Regex("-x-(hid|hie|hic-?m|iom|iol)").containsMatchIn(n) || n.contains("male") && !n.contains("female") -> "पुरुष"
-            Regex("-x-(hia|hic|cfn|sfg|tpf)").containsMatchIn(n) || n.contains("female") -> "महिला"
-            else -> ""
-        }
-        val q = if (v.quality >= Voice.QUALITY_HIGH) "बढ़िया" else "सामान्य"
-        return "Android · ${v.name.substringAfter("-x-").substringBefore("-")} · $q ${gender}".trim()
-    }
-
-    fun speak(text: String, voice: Voice?, lang: DubLanguage, rate: Float, pitch: Float, onStart: () -> Unit, onDone: (Boolean) -> Unit) {
-        val t = tts
-        if (t == null || !ready) { onDone(false); return }
-        if (voice != null) t.voice = voice else t.language = lang.locale
-        t.setSpeechRate(rate)
-        t.setPitch(pitch)
-        val id = "vd" + System.nanoTime()
-        listeners[id] = onDone
-        startListeners[id] = onStart
-        t.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), id)
-    }
-
-    fun stop() { tts?.stop() }
-}
-
 /**
- * Speaks dub lines in time with a playing video: picks the line for the current time, fits its speed
- * into the gap, lowers the original audio while it talks and slows the video a little when behind.
+ * Prefetch DubEngine modeled on docs/desktop-reference/scheduler.js + iOS DubEngine.swift:
+ * - 40 s lookahead pre-synthesis on a background coroutine with PCM cache
+ * - Playback gate (`isFirstUpcomingLineReady`) so the first line is ready before playback rolls
+ * - 0.12 s speak lead so lines start within <= 0.2 s
+ * - Urgency preemption on seek or imminent lines, zero double audio on seek
+ * - Original audio ducking, ±1 s timing offset, display-only SDH tags, last-resort auto-slow
+ * - Per-line pitch male/female speaker selection
  */
 class DubEngine(private val context: Context) {
+    companion object {
+        const val LOOKAHEAD_WINDOW = 40.0
+        const val SPEAK_LEAD = 0.12
+        private const val MAX_LATE_TOL = 1.35
+        private const val SLOW_RATE = 0.94f
+        private const val BEHIND_TO_SLOW = 1.35
+        private const val MIN_SLOW_DWELL = 0.80
+        private const val AHEAD_TO_RESTORE = 0.35
+    }
+
     private val _lines = MutableStateFlow<List<DubLine>>(emptyList())
     val lines: StateFlow<List<DubLine>> = _lines
     private val _current = MutableStateFlow<DubLine?>(null)
     val current: StateFlow<DubLine?> = _current
+    private val _isSpeakingNow = MutableStateFlow(false)
+    val isSpeakingNow: StateFlow<Boolean> = _isSpeakingNow
     private val _slowed = MutableStateFlow(false)
     val slowed: StateFlow<Boolean> = _slowed
 
-    var playback: DubPlayback? = null
-    var language = DubLanguage.HI
-    var voiceMode = VoiceMode.NARRATOR
-    var originalLevel = 0.25f
-    var autoSlow = true
-    var voiceId = ""
-    /** Live mode: lines arrive a little after they were said; speak them as soon as they come. */
-    var live = false
+    // Optional lag metrics ("डब लैग दिखाओ")
+    private val _avgLagSeconds = MutableStateFlow(0.0)
+    val avgLagSeconds: StateFlow<Double> = _avgLagSeconds
+    private val _lastLagDeltaSeconds = MutableStateFlow(0.0)
+    val lastLagDeltaSeconds: StateFlow<Double> = _lastLagDeltaSeconds
+    private val _prefetchedReadyCount = MutableStateFlow(0)
+    val prefetchedReadyCount: StateFlow<Int> = _prefetchedReadyCount
+    private val _spokenLineCount = MutableStateFlow(0)
+    val spokenLineCount: StateFlow<Int> = _spokenLineCount
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    var playback: DubPlayback? = null
+    var live: Boolean = false
+    var autoSlow: Boolean = true
+
+    var dubEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                silence()
+                _current.value = null
+                _isSpeakingNow.value = false
+                if (_slowed.value) { setRate(1f); _slowed.value = false }
+                playback?.setOriginalLevel(1f)
+            } else if (lastTime >= 0) {
+                resync(lastTime)
+                pumpPrefetch(lastTime)
+            }
+        }
+
+    var language: DubLanguage = DubLanguage.HI
+        set(value) {
+            if (field != value) {
+                field = value
+                handleSettingsChange(resetMetrics = true)
+            }
+        }
+
+    var voiceMode: VoiceMode = VoiceMode.NARRATOR
+        set(value) {
+            if (field != value) {
+                field = value
+                handleSettingsChange(resetMetrics = true)
+            }
+        }
+
+    var originalLevel: Float = 0.25f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            if (_isSpeakingNow.value && dubEnabled) {
+                playback?.setOriginalLevel(field)
+            }
+        }
+
+    var voiceId: String = ""
+        set(value) {
+            if (field != value) {
+                field = value
+                handleSettingsChange(resetMetrics = true)
+            }
+        }
+
+    var userSpeed: Float = 1.0f
+        set(value) {
+            val clamped = value.coerceIn(0.5f, 2.0f)
+            if (abs(field - clamped) > 0.04f) {
+                field = clamped
+                handleSettingsChange(resetMetrics = false)
+            }
+        }
+
+    /** User timing offset in seconds (-1.0..+1.0). Positive = dub speaks later. */
+    var timingOffset: Double = 0.0
+        set(value) {
+            val clamped = value.coerceIn(-1.0, 1.0)
+            if (abs(field - clamped) > 0.001) {
+                field = clamped
+                handleTimingOffsetChange()
+            }
+        }
+
+    private data class CachedAudio(
+        val lineId: Int,
+        val samples: FloatArray,
+        val sampleRate: Int,
+        val factor: Double,
+        val settingsKey: String,
+    )
+
+    private sealed class SynthEntry {
+        data class Ready(val audio: CachedAudio) : SynthEntry()
+        data object Failed : SynthEntry()
+    }
+
+    private sealed class Choice {
+        data class Pack(val pack: VoicePack, val sid: Int) : Choice()
+        data class Sys(val voice: Voice?, val pitch: Float) : Choice()
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val pcm = PcmPlayer()
     private val main = Handler(Looper.getMainLooper())
-    private var busy = false
-    private var token = 0
-    private var next = 0
-    private var lastTime = -1.0
-    private var pausedByVideo = false
-    private var restore: Runnable? = null
 
-    // Auto-slow tuning (same as iOS): a gentler slowdown with a minimum dwell + catch-up margin and
-    // no redundant rate changes, so the picture doesn't judder each time speed switches.
+    private val cache = HashMap<Int, SynthEntry>()
+    private val playedIds = HashSet<Int>()
+    private var synthGen = 0
+    private var prefetchJob: Job? = null
+    private var inFlightId: Int? = null
+    private var inFlightUrgent = false
+    private var secPerChar: Double? = null
+    private var learnedCharsPerSec: Double? = null
+    private var gateWaitStartedAtMs: Long? = null
+    private var gatingLineId: Int? = null
+
+    private var busy = false
+    private var speakToken = 0
+    private var speakJob: Job? = null
+    private var next = 0
+    private var lastRawTime = -1.0
+    private var lastTime = -1.0
+    private var lastTickWallMs = 0L
+    private var lastPlayingState = false
+    private var pausedByVideo = false
+    private var restoreRunnable: Runnable? = null
     private var slowedSince = 0.0
     private var lastRate = 1f
+    private val lagSamples = ArrayDeque<Double>()
+
+    private val speaking: Boolean get() = busy || pcm.playing
+
+    private val currentSettingsKey: String
+        get() = "${language.code}|${voiceMode.id}|$voiceId|${"%.2f".format(userSpeed)}"
+
+    private fun shiftedTime(rawT: Double): Double = max(0.0, rawT - timingOffset)
+
     private fun setRate(r: Float) {
-        if (kotlin.math.abs(r - lastRate) < 0.001f) return
+        if (abs(r - lastRate) < 0.001f) return
         lastRate = r
         playback?.setRate(r)
     }
 
     fun setLines(new: List<DubLine>) {
-        _lines.value = new.sortedBy { it.start }
-        resync(maxOf(lastTime, 0.0))
+        silence()
+        _current.value = null
+        _isSpeakingNow.value = false
+        val sorted = new.sortedBy { it.start }
+        _lines.value = sorted
+        playedIds.clear()
+        cache.clear()
+        cancelPrefetch()
+        gateWaitStartedAtMs = null
+        gatingLineId = null
+        if (sorted.isEmpty()) resetLagStats()
+        val anchor = max(lastTime, 0.0)
+        if (anchor > 0.5) {
+            for (l in sorted) {
+                if (l.speakable && (l.end < anchor + 0.05 || (anchor - l.start > 1.0 && anchor - l.start > 0.5 * (l.end - l.start)))) {
+                    playedIds.add(l.id)
+                }
+            }
+        }
+        resync(anchor)
+        updateReadyCount()
+        if (sorted.isNotEmpty() && dubEnabled) pumpPrefetch(anchor)
     }
 
     fun append(more: List<DubLine>) {
         if (more.isEmpty()) return
-        _lines.value = (_lines.value + more).sortedBy { it.start }
-        resync(maxOf(lastTime, 0.0), keepSpeaking = true)
+        val combined = (_lines.value + more).sortedBy { it.start }
+        _lines.value = combined
+        val anchor = max(lastTime, 0.0)
+        resync(anchor, keepSpeaking = true)
+        evictCache(anchor)
+        if (dubEnabled) pumpPrefetch(anchor)
+    }
+
+    /** Immediately silences any active audio (zero double audio) and realigns prefetch queue. */
+    fun seek(rawT: Double) {
+        val clampedRaw = max(0.0, rawT)
+        val clamped = shiftedTime(clampedRaw)
+        lastRawTime = clampedRaw
+        lastTime = clamped
+        lastTickWallMs = System.currentTimeMillis()
+        gateWaitStartedAtMs = null
+        gatingLineId = null
+        silence()
+        _current.value = null
+        _isSpeakingNow.value = false
+        if (_slowed.value) { setRate(1f); _slowed.value = false }
+        playback?.setOriginalLevel(1f)
+
+        val l = _lines.value
+        val fid = inFlightId
+        if (fid != null) {
+            val fl = l.firstOrNull { it.id == fid }
+            if (fl == null || fl.end < clamped + 0.05 || fl.start > clamped + LOOKAHEAD_WINDOW || !inFlightUrgent) {
+                cancelPrefetch()
+            }
+        }
+
+        playedIds.clear()
+        if (live) {
+            for (x in l) if (x.speakable) playedIds.add(x.id)
+        } else {
+            for (x in l) {
+                if (x.speakable && (x.end < clamped + 0.05 || (clamped - x.start > 1.0 && clamped - x.start > 0.5 * (x.end - x.start)))) {
+                    playedIds.add(x.id)
+                }
+            }
+        }
+        resync(clamped)
+        updateDisplayOnlyCaption(clamped)
+        evictCache(clamped)
+        if (dubEnabled) pumpPrefetch(clamped)
     }
 
     fun stop() {
+        cancelPrefetch()
         silence()
         _current.value = null
+        _isSpeakingNow.value = false
+        gateWaitStartedAtMs = null
+        gatingLineId = null
         if (_slowed.value) { setRate(1f); _slowed.value = false }
         playback?.setOriginalLevel(1f)
     }
 
-    fun release() { stop() }
+    fun release() {
+        stop()
+        cache.clear()
+        playedIds.clear()
+        updateReadyCount()
+        scope.cancel()
+    }
+
+    private fun handleSettingsChange(resetMetrics: Boolean) {
+        cancelPrefetch()
+        cache.clear()
+        if (resetMetrics) {
+            learnedCharsPerSec = null
+            secPerChar = null
+        }
+        gateWaitStartedAtMs = null
+        gatingLineId = null
+        updateReadyCount()
+        if (_lines.value.isNotEmpty() && dubEnabled) {
+            pumpPrefetch(max(lastTime, 0.0))
+        }
+    }
+
+    private fun handleTimingOffsetChange() {
+        if (lastRawTime < 0) return
+        val eff = shiftedTime(lastRawTime)
+        lastTime = eff
+        playedIds.clear()
+        val curId = _current.value?.id
+        for (l in _lines.value) {
+            if (!l.speakable) continue
+            if (l.id == curId && _isSpeakingNow.value) {
+                playedIds.add(l.id)
+            } else if (l.end < eff + 0.05 || (eff - l.start > 1.0 && eff - l.start > 0.5 * (l.end - l.start))) {
+                playedIds.add(l.id)
+            }
+        }
+        resync(eff, keepSpeaking = _isSpeakingNow.value)
+        if (!_isSpeakingNow.value) updateDisplayOnlyCaption(eff)
+        if (dubEnabled) pumpPrefetch(eff)
+    }
+
+    private fun resetLagStats() {
+        lagSamples.clear()
+        _avgLagSeconds.value = 0.0
+        _lastLagDeltaSeconds.value = 0.0
+        _spokenLineCount.value = 0
+        _prefetchedReadyCount.value = 0
+    }
+
+    /** Returns true once the first upcoming line's neural audio is cached (gates playback start). */
+    fun isFirstUpcomingLineReady(rawT: Double, window: Double = 32.0): Boolean {
+        if (!dubEnabled) return true
+        val clamped = shiftedTime(max(0.0, rawT))
+        if (lastTime < 0) {
+            lastRawTime = max(0.0, rawT)
+            lastTime = clamped
+        }
+        evictCache(clamped)
+        val upcoming = _lines.value.firstOrNull { l ->
+            l.speakable && l.id !in playedIds && l.end > clamped + 0.2 && l.start > clamped - 2.5 && l.start <= clamped + window
+        } ?: run {
+            gateWaitStartedAtMs = null
+            gatingLineId = null
+            pumpPrefetch(clamped)
+            return true
+        }
+
+        return when (val c = choose(upcoming)) {
+            is Choice.Sys -> {
+                gateWaitStartedAtMs = null
+                gatingLineId = null
+                true
+            }
+            is Choice.Pack -> {
+                if (!c.pack.usable) {
+                    gateWaitStartedAtMs = null; gatingLineId = null; return true
+                }
+                val entry = cache[upcoming.id]
+                if ((entry is SynthEntry.Ready && entry.audio.settingsKey == currentSettingsKey) || entry is SynthEntry.Failed) {
+                    gateWaitStartedAtMs = null; gatingLineId = null; return true
+                }
+                val now = System.currentTimeMillis()
+                if (gatingLineId != upcoming.id || gateWaitStartedAtMs == null) {
+                    gatingLineId = upcoming.id
+                    gateWaitStartedAtMs = now
+                }
+                if (inFlightId != null && inFlightId != upcoming.id && !inFlightUrgent) {
+                    cancelPrefetch()
+                }
+                pumpPrefetch(clamped, forceUrgentId = upcoming.id)
+                (now - (gateWaitStartedAtMs ?: now)) > 12_000L
+            }
+        }
+    }
 
     private fun silence() {
-        token++
+        speakToken++
+        speakJob?.cancel()
+        speakJob = null
+        restoreRunnable?.let { main.removeCallbacks(it) }
+        restoreRunnable = null
         busy = false
+        _isSpeakingNow.value = false
         pausedByVideo = false
         SystemTts.stop()
         pcm.stop()
@@ -151,108 +390,420 @@ class DubEngine(private val context: Context) {
     private fun resync(t: Double, keepSpeaking: Boolean = false) {
         if (!keepSpeaking) { silence(); _current.value = null }
         val l = _lines.value
-        next = l.indexOfFirst { it.end > t + 0.2 && it.start > t - 1.0 }.let { if (it < 0) l.size else it }
-        if (keepSpeaking) _current.value?.let { cur ->
-            val i = l.indexOfFirst { it.id == cur.id }
-            if (i >= 0) next = maxOf(next, i + 1)
+        next = l.indexOfFirst { it.speakable && it.id !in playedIds && it.end > t + 0.25 && it.start > t - 2.5 }
+            .let { if (it < 0) l.size else it }
+        if (keepSpeaking && _isSpeakingNow.value) {
+            _current.value?.let { cur ->
+                val i = l.indexOfFirst { it.id == cur.id }
+                if (i >= 0) next = max(next, i + 1)
+            }
         }
     }
 
-    /** Call ~10× a second with the video time. */
-    fun tick(t: Double, playing: Boolean) {
-        val l = _lines.value
-        try {
-            if (!playing) {
-                if (pcm.playing) { pcm.pause(); pausedByVideo = true }
-                return
-            }
-            if (pausedByVideo) { pcm.resume(); pausedByVideo = false }
-            if (!live && lastTime >= 0 && (t < lastTime - 0.6 || t > lastTime + 2.5)) { stop(); resync(t) }
-            val late = if (live) 8.0 else 0.4
-            while (next < l.size && l[next].end < t - late && !busy) next++
-            if (next < l.size && l[next].start <= t + 0.1) {
-                if (!busy) { speak(l[next], t); next++ }
-                else if (autoSlow && t - l[next].start > 0.7 && !_slowed.value) {
-                    setRate(0.93f); _slowed.value = true; slowedSince = t
-                }
-            }
-            // Return to normal speed only once comfortably caught up AND after a short hold, so the
-            // rate doesn't flicker between slow and normal (which is what looked like stutter).
-            if (_slowed.value) {
-                val caughtUp = !busy || next >= l.size || l[next].start > t + 0.5
-                if (caughtUp && t - slowedSince > 0.5) { setRate(1f); _slowed.value = false }
-            }
-        } finally { lastTime = t }
+    private fun updateDisplayOnlyCaption(t: Double) {
+        if (speaking) return
+        val tagLine = _lines.value.firstOrNull { !it.speakable && it.start <= t + 0.05 && it.end >= t }
+        if (tagLine != null) {
+            if (_current.value?.id != tagLine.id) _current.value = tagLine
+        } else if (_current.value?.speakable == false) {
+            _current.value = null
+        }
     }
 
-    private sealed class Choice {
-        data class Pack(val pack: VoicePack, val sid: Int) : Choice()
-        data class Sys(val voice: Voice?, val pitch: Float) : Choice()
+    /** Call ~10x/sec with raw video time. Prefetch continues even while paused. */
+    fun tick(rawT: Double, playing: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (!live && lastRawTime >= 0 && (rawT < lastRawTime - 0.6 || rawT > lastRawTime + 2.5)) {
+            seek(rawT)
+            lastPlayingState = playing
+            return
+        }
+
+        val t = shiftedTime(rawT)
+        lastRawTime = rawT
+        lastTime = t
+        lastTickWallMs = nowMs
+        lastPlayingState = playing
+
+        if (!dubEnabled) {
+            if (playing) updateDisplayOnlyCaption(t)
+            return
+        }
+
+        evictCache(t)
+        pumpPrefetch(t)
+
+        if (!playing) {
+            if (pcm.playing && !pcm.paused) {
+                pcm.pause()
+                pausedByVideo = true
+            } else if (busy && !pcm.playing) {
+                // Android SystemTts cannot pause mid-utterance; stop immediately so it never talks over paused video.
+                val curLine = _current.value
+                silence()
+                if (curLine != null && curLine.speakable && curLine.end > t + 0.3) {
+                    playedIds.remove(curLine.id)
+                    resync(t)
+                }
+            }
+            updateDisplayOnlyCaption(t)
+            return
+        }
+        if (pausedByVideo) {
+            pcm.resume()
+            pausedByVideo = false
+        }
+
+        val l = _lines.value
+        while (next < l.size && !speaking) {
+            val cand = l[next]
+            val tooLate = if (live) t > max(cand.end + 6.0, cand.start + 8.0) else (cand.end < t - 0.35 || t > deadline(cand))
+            if (!cand.speakable || cand.id in playedIds || tooLate) {
+                if (cand.speakable) {
+                    playedIds.add(cand.id)
+                    cache.remove(cand.id)
+                }
+                next++
+            } else {
+                break
+            }
+        }
+        updateReadyCount()
+
+        if (next < l.size && l[next].speakable && l[next].start <= t + SPEAK_LEAD) {
+            if (!speaking) {
+                val line = l[next]
+                next++
+                speak(line, t)
+            } else if (autoSlow && !live && t - l[next].start > BEHIND_TO_SLOW && !_slowed.value) {
+                setRate(SLOW_RATE)
+                _slowed.value = true
+                slowedSince = t
+            }
+        } else if (!speaking) {
+            updateDisplayOnlyCaption(t)
+        }
+
+        if (_slowed.value) {
+            val caughtUp = !speaking || next >= l.size || l[next].start > t + AHEAD_TO_RESTORE
+            if (caughtUp && t - slowedSince > MIN_SLOW_DWELL) {
+                setRate(1f)
+                _slowed.value = false
+            }
+        }
+    }
+
+    private fun deadline(line: DubLine): Double = max(line.end + 0.85, line.start + MAX_LATE_TOL)
+
+    private fun estimatedVideoTimeNow(): Double {
+        if (lastTime < 0) return 0.0
+        if (!lastPlayingState || lastTickWallMs <= 0L) return lastTime
+        val dt = ((System.currentTimeMillis() - lastTickWallMs) / 1000.0).coerceIn(0.0, 0.5)
+        return lastTime + dt * (lastRate * max(0.25f, userSpeed)).toDouble()
+    }
+
+    private fun recordAudioStartLag(line: DubLine) {
+        val delta = estimatedVideoTimeNow() - line.start
+        val lag = max(0.0, delta)
+        _lastLagDeltaSeconds.value = delta
+        lagSamples.addLast(lag)
+        while (lagSamples.size > 30) lagSamples.removeFirst()
+        _avgLagSeconds.value = lagSamples.average()
+        _spokenLineCount.value = _spokenLineCount.value + 1
+    }
+
+    private fun cancelPrefetch() {
+        synthGen++
+        prefetchJob?.cancel()
+        prefetchJob = null
+        inFlightId = null
+        inFlightUrgent = false
+    }
+
+    private fun evictCache(t: Double) {
+        if (cache.isEmpty()) return
+        val l = _lines.value
+        val byId = l.associateBy { it.id }
+        val curId = _current.value?.id
+        var changed = false
+        val it = cache.keys.iterator()
+        while (it.hasNext()) {
+            val id = it.next()
+            if (id == curId && _isSpeakingNow.value) continue
+            val line = byId[id]
+            if (id in playedIds || line == null || line.end < t - 1.0 || line.start > t + LOOKAHEAD_WINDOW + 6.0) {
+                it.remove()
+                changed = true
+            }
+        }
+        if (changed) updateReadyCount()
+    }
+
+    private fun updateReadyCount() {
+        val key = currentSettingsKey
+        var c = 0
+        for (entry in cache.values) {
+            if (entry is SynthEntry.Ready && entry.audio.settingsKey == key && entry.audio.lineId !in playedIds) c++
+        }
+        if (_prefetchedReadyCount.value != c) _prefetchedReadyCount.value = c
+    }
+
+    private fun computeSpeedFactor(line: DubLine): Double {
+        val following = _lines.value.firstOrNull { it.speakable && it.start > line.start + 0.05 }
+        val until = following?.start ?: (line.end + 0.8)
+        val rawSlot = if (live) max(0.8, line.end - line.start + 0.3) else max(0.8, until - line.start)
+        val scaledSlot = max(0.65, rawSlot / max(0.5, userSpeed.toDouble()))
+        val cps = learnedCharsPerSec ?: language.charsPerSecond
+        val estimate = line.text.length / max(3.0, cps)
+        return (estimate / scaledSlot).coerceIn(1.0, 1.45)
+    }
+
+    private fun isLineUrgent(line: DubLine, t: Double, forceUrgentId: Int?): Boolean {
+        if (forceUrgentId == line.id || gatingLineId == line.id) return true
+        val lead = line.start - t
+        val spc = secPerChar
+        return if (spc != null) {
+            lead < max(1, line.text.length) * spc * max(0.75, userSpeed.toDouble()) * 1.2
+        } else {
+            lead < 3.0
+        }
+    }
+
+    private fun pumpPrefetch(t: Double, forceUrgentId: Int? = null) {
+        if (!dubEnabled) return
+        val key = currentSettingsKey
+        val l = _lines.value
+        val curId = _current.value?.id
+
+        if (inFlightId != null && !inFlightUrgent) {
+            val hasUrgent = l.any { x ->
+                x.speakable && x.id !in playedIds && x.id != inFlightId && x.id != curId &&
+                    x.end > t - 0.2 && x.start < t + LOOKAHEAD_WINDOW &&
+                    isLineUrgent(x, t, forceUrgentId) &&
+                    cache[x.id].let { it !is SynthEntry.Failed && !(it is SynthEntry.Ready && it.audio.settingsKey == key) } &&
+                    (choose(x) as? Choice.Pack)?.pack?.usable == true
+            }
+            if (hasUrgent) cancelPrefetch()
+        }
+
+        if (inFlightId != null) return
+
+        var chosenLine: DubLine? = null
+        var chosenPack: VoicePack? = null
+        var chosenSid = 0
+        var chosenUrgent = false
+
+        for (x in l) {
+            if (!x.speakable) continue
+            if (x.id in playedIds || (x.id == curId && _isSpeakingNow.value)) continue
+            if (x.end <= t - 0.25) continue
+            if (x.start >= t + LOOKAHEAD_WINDOW) break
+
+            val existing = cache[x.id]
+            if (existing is SynthEntry.Failed) continue
+            if (existing is SynthEntry.Ready && existing.audio.settingsKey == key) continue
+
+            val choice = choose(x) as? Choice.Pack ?: continue
+            if (!choice.pack.usable) continue
+
+            val gatingThis = (gatingLineId == x.id || forceUrgentId == x.id)
+            if (lastPlayingState && !gatingThis && !live) {
+                val spc = secPerChar
+                if (spc != null) {
+                    val readyAt = t + max(1, x.text.length) * spc * max(0.75, userSpeed.toDouble())
+                    if (readyAt > deadline(x) - 0.25) continue
+                }
+            }
+
+            val urgent = isLineUrgent(x, t, forceUrgentId)
+            if (urgent) {
+                chosenLine = x; chosenPack = choice.pack; chosenSid = choice.sid; chosenUrgent = true
+                break
+            }
+            if (chosenLine == null) {
+                chosenLine = x; chosenPack = choice.pack; chosenSid = choice.sid; chosenUrgent = false
+            }
+        }
+
+        val line = chosenLine ?: return
+        val pack = chosenPack ?: return
+        val factor = computeSpeedFactor(line)
+        val gen = synthGen
+        inFlightId = line.id
+        inFlightUrgent = chosenUrgent
+
+        prefetchJob = scope.launch {
+            val res = pack.synthesizeWithMetrics(line.text, chosenSid, factor.toFloat(), language.code)
+            if (gen != synthGen) return@launch
+            inFlightId = null
+            inFlightUrgent = false
+            prefetchJob = null
+
+            if (res != null) {
+                val chars = max(1, line.text.length)
+                val spc = res.computeSeconds / chars
+                secPerChar = secPerChar?.let { it * 0.6 + spc * 0.4 } ?: spc
+                val dur = if (res.sampleRate > 0) res.samples.size.toDouble() / res.sampleRate else 0.0
+                if (dur > 0.05 && factor > 0) {
+                    val cps = (chars / dur) / factor
+                    learnedCharsPerSec = learnedCharsPerSec?.let { it * 0.7 + cps * 0.3 } ?: cps
+                }
+                cache[line.id] = SynthEntry.Ready(CachedAudio(line.id, res.samples, res.sampleRate, factor, key))
+            } else {
+                cache[line.id] = SynthEntry.Failed
+            }
+            updateReadyCount()
+            evictCache(max(lastTime, 0.0))
+            pumpPrefetch(max(lastTime, 0.0))
+        }
     }
 
     private fun choose(line: DubLine): Choice {
         val sys = SystemTts.voices(language)
         val preferredSys = voiceId.removePrefix("sys:").takeIf { voiceId.startsWith("sys:") }
             ?.let { n -> sys.firstOrNull { it.name == n } }
-        val packsOK = language == DubLanguage.HI && VoiceLibrary.packs(context).isNotEmpty()
+        val packsOk = VoiceLibrary.usablePacks(context, language).isNotEmpty()
         val f0 = line.pitch
+
         if (voiceMode == VoiceMode.PER_CHAR && f0 != null) {
-            if (packsOK) VoiceLibrary.forPitch(context, f0)?.let { return Choice.Pack(it.first, it.second) }
+            if (packsOk) VoiceLibrary.forPitch(context, language, f0)?.let { return Choice.Pack(it.first, it.second) }
             val male = sys.firstOrNull { SystemTts.label(it).endsWith("पुरुष") }
             val female = sys.firstOrNull { SystemTts.label(it).endsWith("महिला") }
+            val fallback = preferredSys ?: female ?: male ?: sys.firstOrNull()
             return when {
-                f0 < 110 -> Choice.Sys(male ?: preferredSys, if (male != null) 0.9f else 0.75f)
-                f0 < 165 -> Choice.Sys(male ?: preferredSys, if (male != null) 1.05f else 0.88f)
-                f0 < 260 -> Choice.Sys(female ?: preferredSys, 1.0f)
-                else -> Choice.Sys(female ?: preferredSys, 1.3f)
+                f0 < 110 -> Choice.Sys(male ?: fallback, if (male != null) 0.9f else 0.75f)
+                f0 < 165 -> Choice.Sys(male ?: fallback, if (male != null) 1.05f else 0.88f)
+                f0 < 260 -> Choice.Sys(female ?: fallback, if (female != null) 1.0f else 1.25f)
+                else -> Choice.Sys(female ?: fallback, if (female != null) 1.25f else 1.4f)
             }
         }
-        if (packsOK) {
-            VoiceLibrary.resolve(context, voiceId)?.let { return Choice.Pack(it.first, it.second) }
-            if (preferredSys == null) VoiceLibrary.defaultNarrator(context)?.let { return Choice.Pack(it.first, it.second) }
+        if (packsOk) {
+            VoiceLibrary.resolve(context, voiceId)?.takeIf { it.first.supports(language) }
+                ?.let { return Choice.Pack(it.first, it.second) }
+            if (preferredSys == null) {
+                VoiceLibrary.defaultNarrator(context, language)?.let { return Choice.Pack(it.first, it.second) }
+            }
         }
         return Choice.Sys(preferredSys ?: sys.firstOrNull(), 1.0f)
     }
 
     private fun speak(line: DubLine, t: Double) {
-        val following = _lines.value.firstOrNull { it.start > line.start + 0.05 }
-        val until = following?.start ?: (line.end + 0.8)
-        val available = if (live) maxOf(0.8, line.end - line.start + 0.3) else maxOf(0.8, until - maxOf(t, line.start))
-        val estimate = line.text.length / language.charsPerSecond
-        val factor = (estimate / available).coerceIn(1.0, 1.45).toFloat()
+        if (!line.speakable || !dubEnabled) return
+        playedIds.add(line.id)
+        val factor = computeSpeedFactor(line).toFloat()
+        speakJob?.cancel()
+        speakJob = null
         _current.value = line
         busy = true
-        val my = ++token
+        _isSpeakingNow.value = true
+        val my = ++speakToken
+
         when (val c = choose(line)) {
-            is Choice.Pack -> scope.launch {
-                val audio = c.pack.synthesize(line.text, c.sid, factor)
-                if (my != token) return@launch
-                if (audio == null) { speakSystem(line, null, 1f, factor, my); return@launch }
-                started()
-                pcm.play(audio.first, audio.second) { if (my == token) finished() }
-                if (pausedByVideo) pcm.pause()
+            is Choice.Pack -> {
+                val cached = cache[line.id]
+                if (cached is SynthEntry.Ready && cached.audio.settingsKey == currentSettingsKey) {
+                    cache.remove(line.id)
+                    updateReadyCount()
+                    playPcm(cached.audio.samples, cached.audio.sampleRate, line, my)
+                    pumpPrefetch(t)
+                    return
+                }
+                if (cached is SynthEntry.Failed) {
+                    cache.remove(line.id)
+                    speakSystem(line, SystemTts.voices(language).firstOrNull(), 1f, factor, my)
+                    pumpPrefetch(t)
+                    return
+                }
+                speakJob = scope.launch {
+                    var ready: Pair<FloatArray, Int>? = null
+                    if (inFlightId == line.id && prefetchJob != null) {
+                        prefetchJob?.join()
+                        if (my != speakToken) return@launch
+                        val e = cache.remove(line.id)
+                        if (e is SynthEntry.Ready) {
+                            updateReadyCount()
+                            ready = e.audio.samples to e.audio.sampleRate
+                        }
+                    } else {
+                        if (inFlightId != null) cancelPrefetch()
+                        val res = c.pack.synthesizeWithMetrics(line.text, c.sid, factor, language.code)
+                        if (my != speakToken) return@launch
+                        if (res != null) {
+                            val spc = res.computeSeconds / max(1, line.text.length)
+                            secPerChar = secPerChar?.let { it * 0.6 + spc * 0.4 } ?: spc
+                            ready = res.samples to res.sampleRate
+                        }
+                    }
+                    if (my != speakToken) return@launch
+                    speakJob = null
+
+                    val nowT = estimatedVideoTimeNow()
+                    val l = _lines.value
+                    if (!live && nowT > deadline(line) + 0.6 && next < l.size && nowT >= l[next].start) {
+                        busy = false
+                        _isSpeakingNow.value = false
+                        _current.value = null
+                        pumpPrefetch(nowT)
+                        return@launch
+                    }
+
+                    val audio = ready
+                    if (audio == null) {
+                        speakSystem(line, SystemTts.voices(language).firstOrNull(), 1f, factor, my)
+                    } else {
+                        playPcm(audio.first, audio.second, line, my)
+                    }
+                    pumpPrefetch(nowT)
+                }
             }
             is Choice.Sys -> speakSystem(line, c.voice, c.pitch, factor, my)
         }
     }
 
+    private fun playPcm(samples: FloatArray, sampleRate: Int, line: DubLine, my: Int) {
+        recordAudioStartLag(line)
+        started()
+        pcm.play(samples, sampleRate) {
+            if (my == speakToken) finished()
+        }
+        if (pausedByVideo) pcm.pause()
+    }
+
     private fun speakSystem(line: DubLine, voice: Voice?, pitch: Float, factor: Float, my: Int) {
-        SystemTts.speak(line.text, voice, language, factor, pitch,
-            onStart = { if (my == token) started() },
-            onDone = { if (my == token) finished() })
+        SystemTts.speak(
+            text = line.text,
+            voice = voice,
+            lang = language,
+            rate = factor,
+            pitch = pitch,
+            onStart = {
+                if (my == speakToken) {
+                    recordAudioStartLag(line)
+                    started()
+                }
+            },
+            onDone = {
+                if (my == speakToken) finished()
+            },
+        )
     }
 
     private fun started() {
-        restore?.let { main.removeCallbacks(it) }
+        restoreRunnable?.let { main.removeCallbacks(it) }
+        restoreRunnable = null
         playback?.setOriginalLevel(originalLevel)
     }
 
     private fun finished() {
         busy = false
+        _isSpeakingNow.value = false
         _current.value = null
-        restore?.let { main.removeCallbacks(it) }
-        val r = Runnable { if (!busy) playback?.setOriginalLevel(1f) }
-        restore = r
+        if (lastTime >= 0) updateDisplayOnlyCaption(lastTime)
+        restoreRunnable?.let { main.removeCallbacks(it) }
+        val r = Runnable {
+            if (!speaking) playback?.setOriginalLevel(1f)
+        }
+        restoreRunnable = r
         main.postDelayed(r, 350)
     }
 }
