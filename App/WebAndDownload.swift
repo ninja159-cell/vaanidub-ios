@@ -35,9 +35,11 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
 
     /// Live-dub messages (tick / cue / capmode / pcm / panel) are handed to the live session.
     var onLive: (([String: Any]) -> Void)?
+    var onPageNavigated: (() -> Void)?
     weak var webView: WKWebView?
     let start: URL
     private var frames: [String: FrameState] = [:]
+    private var blobTimeoutTask: Task<Void, Never>?
 
     init(start: URL) {
         self.start = start
@@ -208,15 +210,26 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
         extractingBlob = true
         pickWarning = nil
         webView?.evaluateJavaScript("window.__vdExtractBlob && __vdExtractBlob()")
-        Task { @MainActor [weak self] in
+        blobTimeoutTask?.cancel()
+        blobTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard let self, self.extractingBlob else { return }
+            guard !Task.isCancelled, let self, self.extractingBlob else { return }
             self.extractingBlob = false
             self.pickWarning = "यह वीडियो स्ट्रीम सीधे डाउनलोड नहीं हो सकती — कृपया ऊपर 'लाइव डब' इस्तेमाल करें।"
         }
     }
 
+    func close() {
+        blobTimeoutTask?.cancel()
+        blobTimeoutTask = nil
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "vdweb")
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        blobTimeoutTask?.cancel()
+        blobTimeoutTask = nil
         isLoading = true
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
@@ -225,6 +238,7 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
         }
         frames.removeAll()
         recomputeMergedState()
+        onPageNavigated?()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -259,8 +273,9 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     }
 }
 
-/// Live dub for a video on any website: dubs straight from the page's subtitles (HTML5 textTracks,
-/// intercepted .vtt/.srt files, or live DOM caption overlays) in real time using Apple Translation + Vaani/iOS voices.
+/// Live dub for a video on any website: dubs from page subtitles (HTML5 textTracks, intercepted
+/// .vtt/.srt files, or DOM caption overlays) OR on-screen Vision OCR (`WKWebView.takeSnapshot(configuration:)` ~3 fps)
+/// with source priority (page subs > screen OCR), track picker, ASS/SDH cleanup, and hint pill.
 @MainActor
 final class WebLiveDubSession: ObservableObject, DubPlayback {
     @Published var active = false
@@ -270,11 +285,24 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     @Published var captionsVisible = true
     @Published var userSpeed: Float = 1.0
 
+    // Subtitle source selection, track picker & screen-subtitles hint
+    @Published var sourceChoice: SubtitleSourceChoice = .auto
+    @Published var activeSource: ActiveSubtitleSource = .none
+    @Published var availableTracks: [SubtitleTrackOption] = []
+    @Published var selectedTrackID: String? = nil
+    @Published var screenSubtitlesAlsoFound = false
+    @Published var screenHintDismissed = false
+
+    var showScreenHint: Bool {
+        screenSubtitlesAlsoFound && !screenHintDismissed && activeSource == .textSubtitles
+    }
+
     let engine = DubEngine()
     let translator = TranslatorBridge()
     private let finder: WebFinder
     private weak var appState: AppState?
     private var target: DubLanguage = .hi
+    private var ocrLanguage: OCRLanguageOption = .auto
     private var hinglish = true
     private var muteWhileSpeaking = true
     private var nextID = 0
@@ -286,20 +314,35 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     private var isVideoPlaying = false
     private var seenCueKeys: [String: Date] = [:]
 
+    private var videoRect: CGRect = .zero
+    private var overlayRects: [CGRect] = []
+    private let liveOCR = LiveOCREmitter()
+    private var ocrDetectedLang: String? = nil
+    private var ocrPrepared = false
+    private var ocrCanTranslate = false
+    private var sessionGen = 0
+
     private var pendingCues: [[String: Any]] = []
     private var cueDraining = false
+    private var cueDrainTask: Task<Void, Never>?
+    private var ocrTask: Task<Void, Never>?
+    private var screenProbeTask: Task<Void, Never>?
+    private var autoFallbackTask: Task<Void, Never>?
     private var lineSub: AnyCancellable?
 
     init(finder: WebFinder) {
         self.finder = finder
         engine.playback = self
         finder.onLive = { [weak self] m in self?.handle(m) }
+        finder.onPageNavigated = { [weak self] in self?.onPageNavigated() }
         lineSub = engine.$current.sink { [weak self] cur in
             guard let self else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.active, cur != nil {
+                if self.active, let cur, cur.speakable {
                     self.status = "डब बोल रहा है · \(self.target.hindiName)"
+                } else if self.active, self.activeSource == .screenOCR {
+                    self.status = "स्क्रीन सबटाइटल पढ़ रहा हूँ · \(self.target.hindiName)"
                 } else if self.active, self.captions {
                     self.status = "सुन रहा हूँ… (\(self.target.hindiName) डब चालू)"
                 }
@@ -308,31 +351,74 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         }
     }
 
+    private func onPageNavigated() {
+        cancelAsyncWork()
+        engine.stop()
+        engine.setLines([])
+        captions = false
+        availableTracks = []
+        selectedTrackID = nil
+        screenSubtitlesAlsoFound = false
+        screenHintDismissed = false
+        activeSource = .none
+        prepared = false
+        canTranslate = false
+        ocrPrepared = false
+        ocrCanTranslate = false
+        ocrDetectedLang = (ocrLanguage == .auto) ? nil : ocrLanguage.rawValue
+        lastSrc = ""
+        lastTickTime = 0
+        isVideoPlaying = false
+        videoRect = .zero
+        overlayRects = []
+        pendingCues.removeAll()
+        seenCueKeys.removeAll()
+        let emitter = liveOCR
+        Task { await emitter.reset() }
+        if active {
+            startPipelineForCurrentSource()
+        }
+    }
+
+    private func cancelAsyncWork() {
+        sessionGen += 1
+        cueDrainTask?.cancel(); cueDrainTask = nil
+        cueDraining = false
+        ocrTask?.cancel(); ocrTask = nil
+        screenProbeTask?.cancel(); screenProbeTask = nil
+        autoFallbackTask?.cancel(); autoFallbackTask = nil
+    }
+
     private func enqueueCue(_ m: [String: Any]) {
         pendingCues.append(m)
         guard !cueDraining else { return }
         cueDraining = true
-        Task { @MainActor [weak self] in
-            await self?.drainCueQueue()
+        let gen = sessionGen
+        cueDrainTask = Task { @MainActor [weak self] in
+            await self?.drainCueQueue(gen: gen)
         }
     }
 
-    private func drainCueQueue() async {
-        defer { cueDraining = false }
-        while active && !pendingCues.isEmpty && !Task.isCancelled {
-            // Translate the very first cue solo if nothing is ready yet so speech starts fast;
-            // batch upcoming prefetched cues (up to 8 at once) for 40 s lookahead efficiency.
+    private func drainCueQueue(gen: Int) async {
+        defer {
+            if gen == sessionGen {
+                cueDraining = false
+                cueDrainTask = nil
+            }
+        }
+        while active && gen == sessionGen && !pendingCues.isEmpty && !Task.isCancelled {
             let batchLimit = engine.lines.isEmpty ? 1 : 8
             let count = min(batchLimit, pendingCues.count)
             let rawBatch = Array(pendingCues.prefix(count))
             pendingCues.removeFirst(count)
-            await processCueBatch(rawBatch)
+            await processCueBatch(rawBatch, gen: gen)
         }
     }
 
     func configure(state: AppState) {
         self.appState = state
         target = state.target
+        ocrLanguage = state.ocrLanguage
         if state.target == .hi { VoiceLibrary.warmUp(state.voiceIDs["hi"]) }
         hinglish = state.hinglish
         muteWhileSpeaking = state.ytMuteWhileSpeaking
@@ -342,6 +428,8 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         engine.autoSlow = state.autoSlow
         engine.preferredVoiceID = state.voiceIDs[target.rawValue].flatMap { $0.isEmpty ? nil : $0 }
         engine.userSpeed = userSpeed
+        engine.timingOffset = state.dubOffset
+        captionsVisible = (state.captionMode != .off)
         try? AVAudioSessionHelper.activate()
         syncPanel()
     }
@@ -353,16 +441,65 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         active = true
         warning = nil
         seenCueKeys.removeAll()
-        status = captions
-            ? "सुन रहा हूँ… (\(target.hindiName) डब चालू)"
-            : "वीडियो चलाइए और सबटाइटल (CC) चालू रखें — सुन रहा हूँ…"
-        finder.js("window.__vdCap && __vdCap.start()")
+        startPipelineForCurrentSource()
         syncPanel()
+    }
+
+    private func startPipelineForCurrentSource() {
+        cancelAsyncWork()
+        let gen = sessionGen
+        ocrPrepared = false
+        ocrCanTranslate = false
+        ocrDetectedLang = (ocrLanguage == .auto) ? nil : ocrLanguage.rawValue
+
+        switch sourceChoice {
+        case .screenOCR:
+            activeSource = .screenOCR
+            status = "स्क्रीन पर लिखे सबटाइटल पढ़ रहा हूँ…"
+            finder.js("window.__vdCap && __vdCap.start()")
+            startWebOCRLoop(gen: gen)
+
+        case .whisper:
+            activeSource = .none
+            status = ""
+            warning = "वेब वीडियो में 'आवाज़ से (Whisper)' के लिए पहले वीडियो डाउनलोड करें — लाइव डब के लिए सबटाइटल या स्क्रीन OCR चुनें।"
+
+        case .textSubtitles:
+            activeSource = captions ? .textSubtitles : .none
+            status = captions
+                ? "सुन रहा हूँ… (\(target.hindiName) डब चालू)"
+                : "वीडियो चलाइए और सबटाइटल (CC) चालू रखें — सुन रहा हूँ…"
+            finder.js("window.__vdCap && __vdCap.start()")
+            startBackgroundWebScreenProbe(gen: gen)
+
+        case .auto:
+            finder.js("window.__vdCap && __vdCap.start()")
+            if captions {
+                activeSource = .textSubtitles
+                status = "सुन रहा हूँ… (\(target.hindiName) डब चालू)"
+                startBackgroundWebScreenProbe(gen: gen)
+            } else {
+                activeSource = .none
+                status = "सबटाइटल या स्क्रीन टेक्स्ट खोज रहा हूँ…"
+                // If page provides no text captions within 2.5 s, automatically activate on-screen Vision OCR!
+                autoFallbackTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard !Task.isCancelled, let self, self.active, gen == self.sessionGen, self.sourceChoice == .auto else { return }
+                    if !self.captions {
+                        self.activeSource = .screenOCR
+                        self.status = "स्क्रीन पर लिखे सबटाइटल पढ़ रहा हूँ…"
+                        self.startWebOCRLoop(gen: gen)
+                    }
+                }
+            }
+        }
     }
 
     func stop() {
         active = false
+        cancelAsyncWork()
         prepared = false
+        ocrPrepared = false
         pendingCues.removeAll()
         seenCueKeys.removeAll()
         finder.js("window.__vdCap && (__vdCap.stop(), __vdCap.setGain(1))")
@@ -372,6 +509,68 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     }
 
     func toggle() { active ? stop() : start() }
+
+    func selectSource(_ choice: SubtitleSourceChoice) {
+        sourceChoice = choice
+        if choice == .screenOCR { screenHintDismissed = true }
+        warning = nil
+        engine.stop()
+        engine.setLines([])
+        pendingCues.removeAll()
+        seenCueKeys.removeAll()
+        prepared = false
+        canTranslate = false
+        let emitter = liveOCR
+        Task { await emitter.reset() }
+        if active {
+            startPipelineForCurrentSource()
+        } else {
+            start()
+        }
+        syncPanel(lineText: "")
+    }
+
+    func selectTrack(_ trackID: String) {
+        selectedTrackID = trackID
+        sourceChoice = .textSubtitles
+        let escaped = trackID.replacingOccurrences(of: "'", with: "\\'")
+        finder.js("window.__vdCap && __vdCap.selectTrack('\(escaped)')")
+        selectSource(.textSubtitles)
+    }
+
+    func selectOCRLanguage(_ lang: OCRLanguageOption) {
+        appState?.ocrLanguage = lang
+        ocrLanguage = lang
+        ocrDetectedLang = (lang == .auto) ? nil : lang.rawValue
+        if active && (activeSource == .screenOCR || sourceChoice == .screenOCR) {
+            selectSource(.screenOCR)
+        }
+    }
+
+    func selectVoice(_ voiceID: String) {
+        appState?.voiceIDs[target.rawValue] = voiceID
+        if target == .hi { VoiceLibrary.warmUp(voiceID) }
+        engine.preferredVoiceID = voiceID.isEmpty ? nil : voiceID
+    }
+
+    func setOriginalVolume(_ vol: Double) {
+        appState?.origVolume = vol
+        engine.originalLevel = Float(vol)
+        muteWhileSpeaking = vol < 0.95
+        appState?.ytMuteWhileSpeaking = muteWhileSpeaking
+        if !muteWhileSpeaking {
+            finder.js("window.__vdCap && __vdCap.setGain(1)")
+        }
+    }
+
+    func setDubOffset(_ offset: Double) {
+        appState?.dubOffset = offset
+        engine.timingOffset = offset
+    }
+
+    func dismissScreenHint() {
+        screenHintDismissed = true
+    }
 
     func switchLanguage(_ newLang: DubLanguage) {
         guard newLang != target else { return }
@@ -384,11 +583,13 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         engine.preferredVoiceID = appState?.voiceIDs[newLang.rawValue].flatMap { $0.isEmpty ? nil : $0 }
         prepared = false
         canTranslate = false
+        ocrPrepared = false
+        ocrCanTranslate = false
         pendingCues.removeAll()
         seenCueKeys.removeAll()
         if active {
             status = "भाषा बदली (\(newLang.hindiName)) — सुन रहा हूँ…"
-            finder.js("window.__vdCap && __vdCap.start()")
+            startPipelineForCurrentSource()
         }
         syncPanel(lineText: "")
     }
@@ -408,6 +609,9 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
 
     func close() {
         stop()
+        lineSub?.cancel()
+        lineSub = nil
+        engine.playback = nil
         engine.shutdown()
         translator.stop()
     }
@@ -440,32 +644,266 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         finder.js("window.__vdCap && __vdCap.setRate(\(rate))")
     }
 
+    // MARK: - WebView On-Screen Vision OCR (`WKWebView.takeSnapshot(configuration:)` ~3 fps)
+
+    private func effectiveVideoRect(in webView: WKWebView) -> CGRect {
+        if videoRect.width >= 80 && videoRect.height >= 60 {
+            return videoRect
+        }
+        let b = webView.bounds
+        return CGRect(x: 0, y: 0, width: b.width, height: min(b.height, max(180, b.width * 9.0 / 16.0)))
+    }
+
+    private func startBackgroundWebScreenProbe(gen: Int) {
+        screenProbeTask?.cancel()
+        screenSubtitlesAlsoFound = false
+        let ocrLang = ocrLanguage
+        screenProbeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var hits = 0
+            for _ in 0..<8 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, gen == self.sessionGen, self.active, self.activeSource == .textSubtitles else { return }
+                guard self.isVideoPlaying, let wv = self.finder.webView else { continue }
+                let vr = self.effectiveVideoRect(in: wv)
+                guard let snap = await WebViewOCRSampler.captureBand(
+                    webView: wv, videoRect: vr, topFraction: 0.70, heightFraction: 0.30
+                ) else { continue }
+                let excluded = WebViewOCRSampler.mapOverlayRects(
+                    self.overlayRects,
+                    bandRectInWebView: snap.bandRectInWebView,
+                    imageWidth: snap.cgImage.width,
+                    imageHeight: snap.cgImage.height
+                )
+                let found = await Task.detached(priority: .utility) { () -> Bool in
+                    guard let extracted = VisionOCR.extractRGBA(from: snap.cgImage) else { return false }
+                    var rgba = extracted.bytes
+                    let bw = extracted.width
+                    let bh = extracted.height
+                    if !excluded.isEmpty {
+                        VisionOCR.maskOutRects(excluded, in: &rgba, width: bw, height: bh)
+                    }
+                    var mask = OCRCore.buildTextMask(rgba: rgba, width: bw, height: bh, frameHeight: snap.fullVideoHeightPixels, mode: .outlined)
+                    OCRCore.cleanMaskRows(&mask, minRowPixels: max(6, bw / 130), minLineH: max(6, bh / 35))
+                    guard mask.count >= max(32, (bw * bh) / 4200),
+                          let ocrImg = OCRCore.maskToOcrCGImage(mask, rgba: rgba) else { return false }
+                    if let res = VisionOCR.recognize(cgImage: ocrImg, language: ocrLang, detectedLanguage: nil, quality: .accurate) {
+                        let words = res.text.split(whereSeparator: { $0.isWhitespace }).count
+                        return words >= 2 || OCRCore.containsCJK(res.text)
+                    }
+                    return false
+                }.value
+                guard !Task.isCancelled, gen == self.sessionGen else { return }
+                if found {
+                    hits += 1
+                    if hits >= 2 {
+                        self.screenSubtitlesAlsoFound = true
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func startWebOCRLoop(gen: Int) {
+        ocrTask?.cancel()
+        let ocrLang = ocrLanguage
+        ocrTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.liveOCR.reset()
+            var frameCount = 0
+            while !Task.isCancelled && gen == self.sessionGen && self.active && self.activeSource == .screenOCR {
+                if self.isVideoPlaying, let wv = self.finder.webView {
+                    let vr = self.effectiveVideoRect(in: wv)
+                    let tNow = self.lastTickTime
+                    if let snap = await WebViewOCRSampler.captureBand(
+                        webView: wv, videoRect: vr, topFraction: 0.70, heightFraction: 0.30
+                    ) {
+                        let excluded = WebViewOCRSampler.mapOverlayRects(
+                            self.overlayRects,
+                            bandRectInWebView: snap.bandRectInWebView,
+                            imageWidth: snap.cgImage.width,
+                            imageHeight: snap.cgImage.height
+                        )
+                        let res = await self.liveOCR.processBandImage(
+                            snap.cgImage,
+                            fullFrameHeight: snap.fullVideoHeightPixels,
+                            at: tNow,
+                            isTop: false,
+                            ocrLanguage: ocrLang,
+                            detectedLanguage: self.ocrDetectedLang,
+                            quality: .fast,
+                            excludedRects: excluded
+                        )
+                        guard !Task.isCancelled, gen == self.sessionGen else { break }
+                        if let cue = res.cue {
+                            await self.ingestWebOCRCue(cue, inferredLang: res.detectedLanguage, gen: gen)
+                        } else if frameCount % 2 == 0,
+                                  let topSnap = await WebViewOCRSampler.captureBand(
+                                    webView: wv, videoRect: vr, topFraction: 0.0, heightFraction: 0.20
+                                  ) {
+                            let topExcl = WebViewOCRSampler.mapOverlayRects(
+                                self.overlayRects,
+                                bandRectInWebView: topSnap.bandRectInWebView,
+                                imageWidth: topSnap.cgImage.width,
+                                imageHeight: topSnap.cgImage.height
+                            )
+                            let topRes = await self.liveOCR.processBandImage(
+                                topSnap.cgImage,
+                                fullFrameHeight: topSnap.fullVideoHeightPixels,
+                                at: tNow,
+                                isTop: true,
+                                ocrLanguage: ocrLang,
+                                detectedLanguage: self.ocrDetectedLang,
+                                quality: .fast,
+                                excludedRects: topExcl
+                            )
+                            guard !Task.isCancelled, gen == self.sessionGen else { break }
+                            if let topCue = topRes.cue {
+                                await self.ingestWebOCRCue(topCue, inferredLang: topRes.detectedLanguage, gen: gen)
+                            }
+                        }
+                    }
+                    frameCount += 1
+                }
+                try? await Task.sleep(nanoseconds: 330_000_000) // ~3 fps
+            }
+        }
+    }
+
+    private func ingestWebOCRCue(_ cue: OCRCue, inferredLang: String?, gen: Int) async {
+        guard active, gen == sessionGen, !Task.isCancelled, activeSource == .screenOCR else { return }
+        guard let cleaned = SubtitleTextCleaner.cleanSDH(cue.text), !cleaned.isEmpty else { return }
+
+        let now = lastTickTime
+        if cleaned.isTagOnly {
+            engine.append([DubLine(
+                id: nextID,
+                start: now,
+                end: now + 2.2,
+                source: cleaned.displayText,
+                text: cleaned.displayText,
+                pitch: nil,
+                speakable: false
+            )])
+            nextID += 1
+            return
+        }
+
+        let speech = cleaned.speechText
+        if ocrDetectedLang == nil {
+            ocrDetectedLang = inferredLang ?? LangUtil.infer(fromText: speech)
+        }
+        let src = ocrDetectedLang ?? "en"
+        if !ocrPrepared {
+            ocrPrepared = true
+            if LangUtil.same(src, target.rawValue) {
+                ocrCanTranslate = false
+            } else {
+                ocrCanTranslate = await translator.prepare(
+                    source: LangUtil.appleLanguage(fromWhisper: src, sampleText: speech),
+                    target: target.localeLanguage
+                )
+            }
+        }
+        guard active, gen == sessionGen, !Task.isCancelled else { return }
+
+        var out = speech
+        if ocrCanTranslate {
+            out = (try? await translator.translate([speech]))?.first ?? speech
+        }
+        guard active, gen == sessionGen, !Task.isCancelled else { return }
+        if target == .hi && hinglish {
+            out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? speech : nil)
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let dur = max(1.8, Double(trimmed.count) / max(8.0, target.charsPerSecond))
+        engine.append([DubLine(
+            id: nextID,
+            start: max(0, lastTickTime),
+            end: max(0, lastTickTime) + dur,
+            source: cleaned.displayText,
+            text: trimmed,
+            pitch: nil,
+            speakable: true
+        )])
+        nextID += 1
+        engine.tick(time: lastTickTime, playing: isVideoPlaying)
+    }
+
     // MARK: - Incoming JS Messages
 
     private func handle(_ m: [String: Any]) {
         switch m["type"] as? String {
+        case "tracks":
+            if let arr = m["tracks"] as? [[String: Any]] {
+                let parsed: [SubtitleTrackOption] = arr.compactMap { d in
+                    guard let id = d["id"] as? String, !id.isEmpty else { return nil }
+                    let title = (d["title"] as? String) ?? id
+                    let lang = d["lang"] as? String
+                    return SubtitleTrackOption(id: id, title: title, language: lang, isImageTrack: false)
+                }
+                if parsed != availableTracks {
+                    availableTracks = parsed
+                }
+            }
+
         case "tick":
             let t = (m["t"] as? NSNumber)?.doubleValue ?? 0
             let playing = (m["playing"] as? Bool) ?? false
             let hasCap = (m["hasCaptions"] as? Bool) ?? false
             let src = m["src"] as? String ?? ""
+
+            if let vr = m["videoRect"] as? [String: Any],
+               let x = (vr["x"] as? NSNumber)?.doubleValue,
+               let y = (vr["y"] as? NSNumber)?.doubleValue,
+               let w = (vr["w"] as? NSNumber)?.doubleValue,
+               let h = (vr["h"] as? NSNumber)?.doubleValue,
+               w > 40, h > 40 {
+                videoRect = CGRect(x: x, y: y, width: w, height: h)
+            }
+            if let ovs = m["overlayRects"] as? [[String: Any]] {
+                overlayRects = ovs.compactMap { d in
+                    guard let x = (d["x"] as? NSNumber)?.doubleValue,
+                          let y = (d["y"] as? NSNumber)?.doubleValue,
+                          let w = (d["w"] as? NSNumber)?.doubleValue,
+                          let h = (d["h"] as? NSNumber)?.doubleValue,
+                          w > 2, h > 2 else { return nil }
+                    return CGRect(x: x, y: y, width: w, height: h)
+                }
+            }
+
             if !src.isEmpty && !lastSrc.isEmpty && src != lastSrc {
                 engine.setLines([])
                 prepared = false
+                ocrPrepared = false
                 pendingCues.removeAll()
                 seenCueKeys.removeAll()
+                screenSubtitlesAlsoFound = false
+                let emitter = liveOCR
+                Task { await emitter.reset() }
             } else if lastTickTime > 0 && abs(t - lastTickTime) > 2.2 {
-                // User scrubbed/jumped in the web player: realign DubEngine prefetch queue
                 seenCueKeys.removeAll()
                 engine.seek(to: t)
+                let emitter = liveOCR
+                Task { await emitter.reset() }
             }
             if !src.isEmpty { lastSrc = src }
             lastTickTime = t
             isVideoPlaying = playing
             if hasCap && !captions {
                 captions = true
-                if active && engine.current == nil {
+                if active && sourceChoice == .auto && activeSource != .textSubtitles {
+                    // Page captions just became available in Auto mode -> prefer Source 1 over OCR!
+                    let hadScreen = (activeSource == .screenOCR && !engine.lines.isEmpty)
+                    ocrTask?.cancel(); ocrTask = nil
+                    autoFallbackTask?.cancel(); autoFallbackTask = nil
+                    activeSource = .textSubtitles
+                    if hadScreen { screenSubtitlesAlsoFound = true }
                     status = "सबटाइटल मिल गए — \(target.hindiName) डब चालू"
+                    startBackgroundWebScreenProbe(gen: sessionGen)
                     syncPanel()
                 }
             }
@@ -477,20 +915,33 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
             if let l = m["lang"] as? String, !l.isEmpty { capLang = l }
             captions = true
             warning = nil
-            if active {
+            if active && sourceChoice != .screenOCR && sourceChoice != .whisper {
+                if activeSource == .screenOCR {
+                    ocrTask?.cancel(); ocrTask = nil
+                    if !engine.lines.isEmpty { screenSubtitlesAlsoFound = true }
+                }
+                autoFallbackTask?.cancel(); autoFallbackTask = nil
+                activeSource = .textSubtitles
                 status = "सबटाइटल मिल गए — \(target.hindiName) डब हो रहा है…"
+                startBackgroundWebScreenProbe(gen: sessionGen)
                 syncPanel()
             }
 
         case "cue":
             captions = true
-            if active {
+            if active && sourceChoice != .screenOCR && sourceChoice != .whisper {
+                if activeSource != .textSubtitles {
+                    ocrTask?.cancel(); ocrTask = nil
+                    autoFallbackTask?.cancel(); autoFallbackTask = nil
+                    activeSource = .textSubtitles
+                    startBackgroundWebScreenProbe(gen: sessionGen)
+                }
                 enqueueCue(m)
             }
 
         case "capfail":
-            if !captions {
-                warning = "इस वीडियो की आवाज़ सीधे नहीं पकड़ी जा सकी — वीडियो में सबटाइटल (CC) चालू करें या डाउनलोड करके डब करें।"
+            if !captions && sourceChoice == .textSubtitles {
+                warning = "इस वीडियो में पेज सबटाइटल नहीं मिले — स्रोत बदलकर 'स्क्रीन पर लिखे सबटाइटल' चुनें या डाउनलोड करके डब करें।"
             }
 
         case "panel":
@@ -522,90 +973,113 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     private struct ParsedCueItem {
         let rawStart: Double
         let rawEnd: Double
-        let text: String
+        let displayText: String
+        let speechText: String
+        let speakable: Bool
         let effectiveSrc: String
     }
 
-    private func processCueBatch(_ batch: [[String: Any]]) async {
-        guard active else { return }
+    private func processCueBatch(_ batch: [[String: Any]], gen: Int) async {
+        guard active, gen == sessionGen, !Task.isCancelled else { return }
         let nowDate = Date()
-        // Keep dedupe keys for 90s so 40s-ahead prefetched cues are never re-added before playback
         seenCueKeys = seenCueKeys.filter { nowDate.timeIntervalSince($0.value) < 90 }
 
         var valid: [ParsedCueItem] = []
         for m in batch {
-            guard let text = (m["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            guard let rawText = (m["text"] as? String),
+                  let cleaned = SubtitleTextCleaner.cleanSRTorVTT(rawText),
+                  !cleaned.isEmpty else { continue }
             let rawStart = (m["start"] as? NSNumber)?.doubleValue ?? lastTickTime
             let rawEnd = (m["end"] as? NSNumber)?.doubleValue ?? (rawStart + 3.0)
-            // Skip cues already far behind the playhead
             if rawEnd < lastTickTime - 0.5 { continue }
 
-            let dedupeKey = "\(Int((rawStart * 2).rounded()))|\(text)"
+            let dedupeKey = "\(Int((rawStart * 2).rounded()))|\(cleaned.displayText)"
             if seenCueKeys[dedupeKey] != nil { continue }
             seenCueKeys[dedupeKey] = nowDate
 
             let rawLang = (m["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? capLang
             let normalizedSrc = LangUtil.base(rawLang)
-            let effectiveSrc = normalizedSrc.isEmpty ? LangUtil.infer(fromText: text) : normalizedSrc
-            valid.append(ParsedCueItem(rawStart: rawStart, rawEnd: rawEnd, text: text, effectiveSrc: effectiveSrc))
+            let sample = cleaned.speechText.isEmpty ? cleaned.displayText : cleaned.speechText
+            let effectiveSrc = normalizedSrc.isEmpty ? LangUtil.infer(fromText: sample) : normalizedSrc
+            valid.append(ParsedCueItem(
+                rawStart: rawStart,
+                rawEnd: rawEnd,
+                displayText: cleaned.displayText,
+                speechText: cleaned.speechText,
+                speakable: !cleaned.isTagOnly,
+                effectiveSrc: effectiveSrc
+            ))
         }
-        guard !valid.isEmpty, let firstItem = valid.first else { return }
+        guard !valid.isEmpty else { return }
 
-        if !prepared {
+        let speakableIndices = valid.indices.filter { valid[$0].speakable && !valid[$0].speechText.isEmpty }
+        if !prepared, let firstSpIdx = speakableIndices.first {
+            let firstItem = valid[firstSpIdx]
             status = "डब तैयार हो रहा है…"
             syncPanel()
             if LangUtil.same(firstItem.effectiveSrc, target.rawValue) {
                 canTranslate = false
             } else {
-                let srcLocale = LangUtil.appleLanguage(fromWhisper: firstItem.effectiveSrc, sampleText: firstItem.text)
+                let srcLocale = LangUtil.appleLanguage(fromWhisper: firstItem.effectiveSrc, sampleText: firstItem.speechText)
                 canTranslate = await translator.prepare(source: srcLocale, target: target.localeLanguage)
                 if !canTranslate {
                     warning = "इस भाषा का सीधा अनुवाद उपलब्ध नहीं है — मूल सबटाइटल पढ़ रहा हूँ।"
                 }
             }
+            guard active, gen == sessionGen, !Task.isCancelled else { return }
             prepared = true
             status = "सबटाइटल से \(target.hindiName) डब चल रहा है"
             syncPanel()
         }
 
-        guard active else { return }
+        guard active, gen == sessionGen, !Task.isCancelled else { return }
 
-        var texts = valid.map(\.text)
-        if canTranslate {
-            do {
-                let translated = try await translator.translate(texts)
-                if translated.count == texts.count {
-                    texts = zip(texts, translated).map { orig, tr in tr.isEmpty ? orig : tr }
+        var translatedMap: [Int: String] = [:]
+        if !speakableIndices.isEmpty {
+            var texts = speakableIndices.map { valid[$0].speechText }
+            if canTranslate {
+                do {
+                    let translated = try await translator.translate(texts)
+                    if translated.count == texts.count {
+                        texts = zip(texts, translated).map { orig, tr in tr.isEmpty ? orig : tr }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    warning = "अनुवाद में देरी (\(error.localizedDescription)) — मूल लाइन बोल रहा हूँ।"
                 }
-            } catch {
-                warning = "अनुवाद में देरी (\(error.localizedDescription)) — मूल लाइन बोल रहा हूँ।"
+            }
+            guard active, gen == sessionGen, !Task.isCancelled else { return }
+            for (pos, idx) in speakableIndices.enumerated() {
+                let item = valid[idx]
+                var out = pos < texts.count ? texts[pos] : item.speechText
+                if target == .hi && hinglish {
+                    out = Hinglish.shared.convert(out, english: LangUtil.same(item.effectiveSrc, "en") ? item.speechText : nil)
+                }
+                translatedMap[idx] = out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
 
         var built: [DubLine] = []
         let now = lastTickTime
         for (i, item) in valid.enumerated() {
-            var out = texts[i]
-            if target == .hi && hinglish {
-                out = Hinglish.shared.convert(out, english: LangUtil.same(item.effectiveSrc, "en") ? item.text : nil)
-            }
-            let trimmedOut = out.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedOut.isEmpty else { continue }
-
-            // Preserve future cue start times (up to 40s ahead) so DubEngine pre-synthesizes them in advance;
-            // only nudge cues that arrived slightly late so they can still speak immediately.
             let alignedStart = item.rawStart < now - 0.8 ? max(item.rawStart, now - 0.1) : item.rawStart
-            let minDuration = max(1.8, Double(trimmedOut.count) / max(8.0, target.charsPerSecond))
-            let alignedEnd = max(item.rawEnd, alignedStart + minDuration)
-
-            built.append(DubLine(id: nextID, start: alignedStart, end: alignedEnd, source: item.text, text: trimmedOut, pitch: nil))
-            nextID += 1
+            if item.speakable {
+                let trimmedOut = translatedMap[i] ?? item.speechText
+                guard !trimmedOut.isEmpty else { continue }
+                let minDuration = max(1.8, Double(trimmedOut.count) / max(8.0, target.charsPerSecond))
+                let alignedEnd = max(item.rawEnd, alignedStart + minDuration)
+                built.append(DubLine(id: nextID, start: alignedStart, end: alignedEnd, source: item.displayText, text: trimmedOut, pitch: nil, speakable: true))
+                nextID += 1
+            } else {
+                let alignedEnd = max(item.rawEnd, alignedStart + 2.0)
+                built.append(DubLine(id: nextID, start: alignedStart, end: alignedEnd, source: item.displayText, text: item.displayText, pitch: nil, speakable: false))
+                nextID += 1
+            }
         }
 
         guard !built.isEmpty else { return }
         engine.append(built)
-
-        // Tick with the TRUE video clock (never jump lastTickTime forward to a future cue's start!).
         if active {
             engine.tick(time: lastTickTime, playing: isVideoPlaying)
         }
@@ -673,15 +1147,20 @@ struct WebBrowserView: View {
                 WebViewHost { finder.makeWebView() }
                     .ignoresSafeArea(edges: isFullScreen ? .all : [])
 
-                // Small visible live dub status pill (+ optional debug lag overlay)
+                // Small visible live dub status pill + source badge (+ optional debug lag overlay)
                 if live.active && !isFullScreen {
                     VStack(alignment: .leading, spacing: 4) {
-                        DubStatusPill(
-                            engine: live.engine,
-                            dubEnabled: live.active,
-                            waitingForDub: live.active && !live.captions && live.engine.lines.isEmpty,
-                            targetLanguage: state.target
-                        )
+                        HStack(spacing: 6) {
+                            DubStatusPill(
+                                engine: live.engine,
+                                dubEnabled: live.active,
+                                waitingForDub: live.active && live.activeSource == .none && live.engine.lines.isEmpty,
+                                targetLanguage: state.target
+                            )
+                            if live.activeSource != .none {
+                                SourceBadgeView(activeSource: live.activeSource)
+                            }
+                        }
                         if state.showDubLag {
                             DubLagOverlay(engine: live.engine)
                         }
@@ -696,8 +1175,29 @@ struct WebBrowserView: View {
             }
 
             if !isFullScreen {
+                InlineSubtitleSourceBar(
+                    sourceChoice: live.sourceChoice,
+                    activeSource: live.activeSource,
+                    availableTracks: live.availableTracks,
+                    selectedTrackID: live.selectedTrackID,
+                    ocrLanguage: state.ocrLanguage,
+                    supportsWhisper: false,
+                    showScreenHint: live.showScreenHint,
+                    onSelectSource: { live.selectSource($0) },
+                    onSelectTrack: { live.selectTrack($0) },
+                    onSelectOCRLanguage: { live.selectOCRLanguage($0) },
+                    onSwitchToScreen: { live.selectSource(.screenOCR) },
+                    onDismissHint: { live.dismissScreenHint() }
+                )
+
                 if live.active {
-                    DubStrip(engine: live.engine, status: live.status, warning: live.warning ?? finder.pickWarning)
+                    DubStrip(
+                        engine: live.engine,
+                        status: live.status,
+                        warning: live.warning ?? finder.pickWarning,
+                        captionMode: state.captionMode,
+                        activeSource: live.activeSource
+                    )
                 } else if let warn = finder.pickWarning ?? live.warning {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill").foregroundStyle(Theme.gold)
@@ -733,10 +1233,16 @@ struct WebBrowserView: View {
             }
         }
         .keepScreenAwake()
+        .onChange(of: orbPanelOpen) { _, open in
+            if !open && isFullScreen { scheduleHideWebFS() }
+        }
         .onAppear { live.configure(state: state) }
         .onDisappear {
+            fsHideTask?.cancel()
+            fsHideTask = nil
             if !embeddedInTab {
                 live.close()
+                finder.close()
             } else {
                 live.stop()
             }
@@ -1021,9 +1527,9 @@ struct WebBrowserView: View {
 
     private var webFullScreenOverlay: some View {
         ZStack {
-            // Top-left exit fullscreen pill + debug lag overlay
+            // Top-left exit fullscreen pill + source badge + debug lag overlay + tappable screen hint
             if fsShowControls {
-                VStack {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Button {
                             orbPanelOpen = false
@@ -1039,15 +1545,30 @@ struct WebBrowserView: View {
                             .frame(minHeight: 44)
                             .background(.black.opacity(0.68), in: Capsule())
                         }
+                        if live.active && live.activeSource != .none {
+                            SourceBadgeView(activeSource: live.activeSource)
+                        }
                         if live.active && state.showDubLag {
                             DubLagOverlay(engine: live.engine)
                         }
                         Spacer()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
+                    if live.showScreenHint {
+                        ScreenSubtitlesHintPill(
+                            onSwitch: {
+                                live.selectSource(.screenOCR)
+                                scheduleHideWebFS()
+                            },
+                            onDismiss: {
+                                live.dismissScreenHint()
+                                scheduleHideWebFS()
+                            }
+                        )
+                    }
                     Spacer()
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
             }
 
             if !fsShowControls && !orbPanelOpen {
@@ -1063,25 +1584,26 @@ struct WebBrowserView: View {
                 }
             }
 
-            if live.active, live.captionsVisible, let line = live.engine.current {
-                VStack {
-                    Spacer()
-                    Text(line.text)
-                        .font(.system(size: 17.5, weight: .semibold))
-                        .lineSpacing(4)
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
-                        .padding(.bottom, 28)
-                }
-                .allowsHitTesting(false)
-            }
+            CaptionOverlayView(
+                line: live.engine.current,
+                mode: state.captionMode,
+                dubEnabled: live.active,
+                bottomPadding: 28
+            )
 
             FullscreenAssistantOrb(
                 controlsVisible: true,
                 panelOpen: $orbPanelOpen,
+                sourceChoice: live.sourceChoice,
+                activeSource: live.activeSource,
+                availableTracks: live.availableTracks,
+                selectedTrackID: live.selectedTrackID,
+                supportsWhisper: false,
+                showScreenHint: live.showScreenHint,
+                onSelectSource: { live.selectSource($0) },
+                onSelectTrack: { live.selectTrack($0) },
+                onDismissScreenHint: { live.dismissScreenHint() },
+                onSelectOCRLanguage: { live.selectOCRLanguage($0) },
                 dubEnabled: live.active,
                 onToggleDub: { wantOn in
                     if wantOn != live.active { live.toggle() }
@@ -1090,11 +1612,26 @@ struct WebBrowserView: View {
                 onSelectLanguage: { newLang in
                     live.switchLanguage(newLang)
                 },
-                captionsEnabled: live.captionsVisible,
-                onToggleCaptions: { live.setCaptionsVisible($0) },
+                onSelectVoice: { live.selectVoice($0) },
+                captionMode: state.captionMode,
+                onSelectCaptionMode: { mode in
+                    state.captionMode = mode
+                    live.setCaptionsVisible(mode != .off)
+                },
+                origVolume: state.origVolume,
+                onChangeOrigVolume: { live.setOriginalVolume($0) },
+                dubOffset: state.dubOffset,
+                onChangeDubOffset: { live.setDubOffset($0) },
                 playbackSpeed: live.userSpeed,
                 onSelectSpeed: { live.setUserSpeed($0) },
                 statusText: !live.status.isEmpty ? live.status : (live.active ? "सुन रहा हूँ…" : "डब बंद"),
+                onCloseFullScreen: {
+                    orbPanelOpen = false
+                    isFullScreen = false
+                },
+                onQuickDownload: {
+                    triggerDownloadChosenVideo()
+                },
                 onInteract: {
                     fsShowControls = true
                     scheduleHideWebFS()
@@ -1152,6 +1689,7 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
     private static var referers: [String: URL] = [:]
 
     static func setReferer(_ referer: URL?, for target: URL) {
+        if referers.count > 80 { referers.removeAll() }
         if let referer { referers[target.absoluteString] = referer }
     }
 
@@ -1257,6 +1795,8 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
 
         if httpStatus < 200 || httpStatus >= 400 {
             MainActor.assumeIsolated {
+                self.session?.finishTasksAndInvalidate()
+                self.session = nil
                 self.error = "डाउनलोड फेल हुआ (HTTP \(httpStatus))। लिंक या अनुमति जांचें।"
             }
             return
@@ -1314,6 +1854,8 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
             result = .failure(error)
         }
         MainActor.assumeIsolated {
+            self.session?.finishTasksAndInvalidate()
+            self.session = nil
             switch result {
             case .success(let u): done = u
             case .failure(let e): error = e.localizedDescription
@@ -1324,6 +1866,8 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
     nonisolated func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError e: Error?) {
         guard let e else { return }
         MainActor.assumeIsolated {
+            self.session?.finishTasksAndInvalidate()
+            self.session = nil
             if (e as NSError).code != NSURLErrorCancelled && self.done == nil && self.error == nil {
                 self.error = e.localizedDescription
             }

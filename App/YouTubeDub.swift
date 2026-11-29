@@ -32,20 +32,57 @@ final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 }
 
 /// Dubbing a YouTube video playing on m.youtube.com inside the app.
+/// Priority in Auto mode: always prefers YouTube's own CC (Source 1); if burned-in screen subtitles
+/// also exist, shows the "स्क्रीन पर भी सबटाइटल मिले — बदलें?" hint; if no YouTube CC exists,
+/// falls back to on-screen Apple Vision OCR (`WKWebView.takeSnapshot(configuration:)` ~3 fps).
 @MainActor
 final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScriptMessageHandler, WKNavigationDelegate {
     let engine = DubEngine()
     let translator = TranslatorBridge()
+
     @Published var status = "YouTube खुल रहा है…"
     @Published var warning: String?
     @Published var noCaptions = false
+    @Published var dubEnabled = true
+    @Published var userSpeed: Float = 1.0
+
+    // Subtitle source selection, track picker & screen-subtitles hint
+    @Published var sourceChoice: SubtitleSourceChoice = .auto
+    @Published var activeSource: ActiveSubtitleSource = .none
+    @Published var availableTracks: [SubtitleTrackOption] = []
+    @Published var selectedTrackID: String? = nil
+    @Published var screenSubtitlesAlsoFound = false
+    @Published var screenHintDismissed = false
+
+    var showScreenHint: Bool {
+        screenSubtitlesAlsoFound && !screenHintDismissed && activeSource == .youtubeCC
+    }
+
     weak var webView: WKWebView?
 
+    private weak var appState: AppState?
     private var target: DubLanguage = .hi
+    private var ocrLanguage: OCRLanguageOption = .auto
     private var hinglish = true
     private var muteWhileSpeaking = true
     private var videoId: String
     private var started = false
+
+    private var sessionGen = 0
+    private var cuesTask: Task<Void, Never>?
+    private var ocrTask: Task<Void, Never>?
+    private var screenProbeTask: Task<Void, Never>?
+    private let liveOCR = LiveOCREmitter()
+    private var ocrNextID = 100_000
+    private var ocrPrepared = false
+    private var ocrCanTranslate = false
+    private var ocrDetectedLang: String? = nil
+
+    private var lastTickTime: Double = 0
+    private var isVideoPlaying = false
+    private var isAdPlaying = false
+    private var videoRect: CGRect = .zero
+    private var engineRate: Float = 1.0
 
     init(videoId: String) {
         self.videoId = videoId
@@ -54,15 +91,19 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
     }
 
     func configure(state: AppState) {
+        appState = state
         target = state.target
+        ocrLanguage = state.ocrLanguage
         if state.target == .hi { VoiceLibrary.warmUp(state.voiceIDs["hi"]) }
         hinglish = state.hinglish
         muteWhileSpeaking = state.ytMuteWhileSpeaking
         engine.language = state.target
         engine.voiceMode = .narrator // no audio access inside the web player, so no pitch
-        engine.originalLevel = 0
+        engine.originalLevel = Float(state.origVolume)
         engine.autoSlow = state.autoSlow
         engine.preferredVoiceID = state.voiceIDs[state.target.rawValue].flatMap { $0.isEmpty ? nil : $0 }
+        engine.userSpeed = userSpeed
+        engine.timingOffset = state.dubOffset
         try? AVAudioSessionHelper.activate()
     }
 
@@ -84,33 +125,143 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
     }
 
     func close() {
+        sessionGen += 1
+        cuesTask?.cancel(); cuesTask = nil
+        ocrTask?.cancel(); ocrTask = nil
+        screenProbeTask?.cancel(); screenProbeTask = nil
+        engine.playback = nil
         engine.shutdown()
         translator.stop()
         webView?.evaluateJavaScript("window.__vd && __vd.stop()")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "vd")
+        webView?.navigationDelegate = nil
         webView?.stopLoading()
     }
 
+    private func cancelActivePipelines() {
+        sessionGen += 1
+        cuesTask?.cancel(); cuesTask = nil
+        ocrTask?.cancel(); ocrTask = nil
+        screenProbeTask?.cancel(); screenProbeTask = nil
+        ocrPrepared = false
+        ocrCanTranslate = false
+        ocrDetectedLang = (ocrLanguage == .auto) ? nil : ocrLanguage.rawValue
+        let emitter = liveOCR
+        Task { await emitter.reset() }
+    }
+
     func restart() {
+        cancelActivePipelines()
         engine.stop()
         engine.setLines([])
         noCaptions = false
         warning = nil
-        webView?.evaluateJavaScript("window.__vd && __vd.start('\(target.ytCode)')")
+        activeSource = .none
+
+        guard dubEnabled else {
+            status = "डब बंद है"
+            webView?.evaluateJavaScript("window.__vd && __vd.setMuted(false)")
+            return
+        }
+
+        let gen = sessionGen
+        switch sourceChoice {
+        case .screenOCR:
+            startYouTubeOCRLoop(gen: gen, explicitChoice: true)
+        case .whisper:
+            status = ""
+            warning = "YouTube वीडियो में 'आवाज़ से (Whisper)' सीधे उपलब्ध नहीं है — कृपया 'YouTube सबटाइटल' या 'स्क्रीन पर लिखे सबटाइटल' चुनें।"
+        case .auto, .textSubtitles:
+            let wantedTrack = (sourceChoice == .textSubtitles ? (selectedTrackID ?? "auto") : "auto")
+            let escapedTrack = wantedTrack.replacingOccurrences(of: "'", with: "\\'")
+            webView?.evaluateJavaScript("window.__vd && __vd.start('\(target.ytCode)', '\(escapedTrack)')")
+        }
+    }
+
+    func setDubEnabled(_ on: Bool) {
+        dubEnabled = on
+        if !on {
+            cancelActivePipelines()
+            engine.stop()
+            webView?.evaluateJavaScript("window.__vd && __vd.setMuted(false)")
+            status = "डब बंद है"
+        } else {
+            restart()
+        }
+    }
+
+    func selectSource(_ choice: SubtitleSourceChoice, state: AppState) {
+        configure(state: state)
+        sourceChoice = choice
+        if choice == .screenOCR { screenHintDismissed = true }
+        restart()
+    }
+
+    func selectTrack(_ trackID: String, state: AppState) {
+        configure(state: state)
+        selectedTrackID = trackID
+        sourceChoice = .textSubtitles
+        restart()
+    }
+
+    func selectOCRLanguage(_ lang: OCRLanguageOption, state: AppState) {
+        state.ocrLanguage = lang
+        ocrLanguage = lang
+        if activeSource == .screenOCR || sourceChoice == .screenOCR {
+            restart()
+        }
+    }
+
+    func selectVoice(_ voiceID: String, state: AppState) {
+        state.voiceIDs[state.target.rawValue] = voiceID
+        if state.target == .hi { VoiceLibrary.warmUp(voiceID) }
+        engine.preferredVoiceID = voiceID.isEmpty ? nil : voiceID
+    }
+
+    func setOriginalVolume(_ vol: Double, state: AppState) {
+        state.origVolume = vol
+        engine.originalLevel = Float(vol)
+        muteWhileSpeaking = vol < 0.95
+        state.ytMuteWhileSpeaking = muteWhileSpeaking
+        if !muteWhileSpeaking {
+            webView?.evaluateJavaScript("window.__vd && __vd.setMuted(false)")
+        }
+    }
+
+    func setDubOffset(_ offset: Double, state: AppState) {
+        state.dubOffset = offset
+        engine.timingOffset = offset
+    }
+
+    func setUserSpeed(_ speed: Float) {
+        userSpeed = speed
+        engine.userSpeed = speed
+        applyCombinedRate()
+    }
+
+    func dismissScreenHint() {
+        screenHintDismissed = true
+    }
+
+    private func applyCombinedRate() {
+        let combined = max(0.25, min(3.0, userSpeed * engineRate))
+        webView?.evaluateJavaScript("window.__vd && __vd.setRate(\(combined))")
     }
 
     // MARK: DubPlayback
 
     func setOriginalLevel(_ level: Float) {
-        guard muteWhileSpeaking else { return }
+        guard muteWhileSpeaking, dubEnabled else { return }
         // iOS web video has no volume control from script — only mute
         webView?.evaluateJavaScript("window.__vd && __vd.setMuted(\(level < 0.99 ? "true" : "false"))")
     }
 
     func setRate(_ rate: Float) {
-        webView?.evaluateJavaScript("window.__vd && __vd.setRate(\(rate))")
+        engineRate = rate
+        applyCombinedRate()
     }
 
-    // MARK: messages from the page
+    // MARK: Messages from YouTube Page
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let m = message.body as? [String: Any], let type = m["type"] as? String else { return }
@@ -118,66 +269,155 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         case "ready":
             if !started { started = true; restart() }
         case "status":
-            status = m["text"] as? String ?? ""
+            if sourceChoice != .screenOCR && dubEnabled {
+                status = m["text"] as? String ?? ""
+            }
         case "video":
             if let id = m["videoId"] as? String, !id.isEmpty, id != videoId {
                 videoId = id
+                availableTracks = []
+                selectedTrackID = nil
+                screenSubtitlesAlsoFound = false
+                screenHintDismissed = false
                 restart()
             }
         case "tick":
             let t = (m["t"] as? NSNumber)?.doubleValue ?? 0
             let playing = (m["playing"] as? Bool) ?? false
             let ad = (m["ad"] as? Bool) ?? false
-            engine.tick(time: t, playing: playing && !ad)
+            if let vr = m["videoRect"] as? [String: Any],
+               let x = (vr["x"] as? NSNumber)?.doubleValue,
+               let y = (vr["y"] as? NSNumber)?.doubleValue,
+               let w = (vr["w"] as? NSNumber)?.doubleValue,
+               let h = (vr["h"] as? NSNumber)?.doubleValue,
+               w > 40, h > 40 {
+                videoRect = CGRect(x: x, y: y, width: w, height: h)
+            }
+            if lastTickTime > 0 && abs(t - lastTickTime) > 2.2 {
+                let emitter = liveOCR
+                Task { await emitter.reset() }
+            }
+            lastTickTime = t
+            isVideoPlaying = playing
+            isAdPlaying = ad
+            if dubEnabled {
+                engine.tick(time: t, playing: playing && !ad)
+            }
         case "audio":
-            // YouTube has its own audio in the target language and switched to it — no dub needed.
-            if (m["ok"] as? Bool) == true {
+            if (m["ok"] as? Bool) == true && sourceChoice == .auto {
+                cancelActivePipelines()
                 engine.stop()
                 engine.setLines([])
                 noCaptions = false
                 warning = nil
+                activeSource = .youtubeCC
                 status = "YouTube की अपनी \(target.hindiName) आवाज़ चल रही है — अलग डब की ज़रूरत नहीं।"
             }
         case "cues":
-            Task { await handleCues(m) }
+            let gen = sessionGen
+            cuesTask?.cancel()
+            cuesTask = Task { @MainActor [weak self] in
+                await self?.handleCues(m, gen: gen)
+            }
         default:
             break
         }
     }
 
-    private struct Chunk { var start: Double; var end: Double; var text: String }
+    private struct Chunk {
+        var start: Double
+        var end: Double
+        var text: String
+        var tagOnly: Bool
+    }
 
     private func chunks(_ any: Any?) -> [Chunk] {
         guard let arr = any as? [[String: Any]] else { return [] }
         return arr.compactMap { d in
-            guard let s = (d["start"] as? NSNumber)?.doubleValue, let e = (d["end"] as? NSNumber)?.doubleValue,
+            guard let s = (d["start"] as? NSNumber)?.doubleValue,
+                  let e = (d["end"] as? NSNumber)?.doubleValue,
                   let t = d["text"] as? String else { return nil }
-            return Chunk(start: s, end: e, text: t)
+            let tag = (d["tagOnly"] as? Bool) ?? false
+            return Chunk(start: s, end: e, text: t, tagOnly: tag)
         }
     }
 
-    private func handleCues(_ m: [String: Any]) async {
+    private func parseTrackOptions(_ any: Any?) -> [SubtitleTrackOption] {
+        guard let arr = any as? [[String: Any]] else { return [] }
+        return arr.compactMap { d in
+            guard let id = d["id"] as? String, !id.isEmpty else { return nil }
+            let title = (d["title"] as? String) ?? id
+            let lang = d["lang"] as? String
+            return SubtitleTrackOption(id: id, title: title, language: lang, isImageTrack: false)
+        }
+    }
+
+    private func handleCues(_ m: [String: Any], gen: Int) async {
+        guard gen == sessionGen, !Task.isCancelled, dubEnabled else { return }
+        if sourceChoice == .screenOCR { return }
+
+        let parsedTracks = parseTrackOptions(m["tracks"])
+        if !parsedTracks.isEmpty { availableTracks = parsedTracks }
+        if let tid = m["trackId"] as? String, !tid.isEmpty { selectedTrackID = tid }
+
         if (m["none"] as? Bool) == true {
+            if sourceChoice == .auto {
+                // Auto fallback: no YouTube CC -> switch automatically to on-screen Vision OCR!
+                startYouTubeOCRLoop(gen: gen, explicitChoice: false)
+                return
+            }
             noCaptions = true
+            activeSource = .none
             status = ""
             return
         }
+
         let srcLang = m["srcLang"] as? String ?? ""
         let translated = (m["translated"] as? Bool) ?? false
-        var lines = chunks(m["chunks"])
+        let rawLines = chunks(m["chunks"])
         let src = chunks(m["srcChunks"])
-        var texts = lines.map(\.text)
 
-        if !translated && !LangUtil.same(srcLang, target.rawValue) {
-            // YouTube did not translate: do it on the phone
+        // Run unified SDH cleanup across every YouTube chunk (speaker labels, [MUSIC], (laughs), ♪ lyrics)
+        struct CleanedYTItem {
+            let start: Double
+            let end: Double
+            let sourceDisplay: String
+            let speech: String
+            let speakable: Bool
+        }
+        var items: [CleanedYTItem] = []
+        for (i, c) in rawLines.enumerated() {
+            let origText = i < src.count ? src[i].text : c.text
+            if c.tagOnly {
+                items.append(CleanedYTItem(start: c.start, end: c.end, sourceDisplay: origText, speech: "", speakable: false))
+                continue
+            }
+            if let cleaned = SubtitleTextCleaner.cleanSDH(c.text) {
+                items.append(CleanedYTItem(
+                    start: c.start,
+                    end: c.end,
+                    sourceDisplay: origText,
+                    speech: cleaned.speechText,
+                    speakable: !cleaned.isTagOnly
+                ))
+            }
+        }
+
+        let speakableIndices = items.indices.filter { items[$0].speakable && !items[$0].speech.isEmpty }
+        var texts = speakableIndices.map { items[$0].speech }
+
+        if !translated && !LangUtil.same(srcLang, target.rawValue) && !texts.isEmpty {
             status = "फोन पर अनुवाद कर रहा हूँ…"
             if await translator.prepare(source: LangUtil.appleLanguage(fromWhisper: srcLang), target: target.localeLanguage) {
                 do {
                     var out: [String] = []
                     for batch in stride(from: 0, to: texts.count, by: 40) {
+                        guard gen == sessionGen, !Task.isCancelled else { return }
                         out += try await translator.translate(Array(texts[batch..<min(texts.count, batch + 40)]))
                     }
                     texts = out
+                } catch is CancellationError {
+                    return
                 } catch {
                     warning = "अनुवाद नहीं हो पाया — मूल भाषा में बोल रहा हूँ।"
                 }
@@ -185,27 +425,227 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
                 warning = "इस भाषा का अनुवाद उपलब्ध नहीं — मूल भाषा में बोल रहा हूँ।"
             }
         }
-        if target == .hi && hinglish {
-            let english = LangUtil.same(srcLang, "en")
-            texts = texts.enumerated().map { i, t in
-                guard english else { return Hinglish.shared.convert(t, english: nil) }
-                // the English lines that overlap this Hindi line in time
-                let l = lines[i]
-                let en = src.filter { $0.end > l.start + 0.05 && $0.start < l.end - 0.05 }.map(\.text).joined(separator: " ")
-                return Hinglish.shared.convert(t, english: en)
+
+        guard gen == sessionGen, !Task.isCancelled else { return }
+
+        var translatedMap: [Int: String] = [:]
+        let srcIsEnglish = LangUtil.same(srcLang, "en")
+        for (pos, itemIdx) in speakableIndices.enumerated() {
+            var t = pos < texts.count ? texts[pos] : items[itemIdx].speech
+            if target == .hi && hinglish {
+                if srcIsEnglish {
+                    let l = items[itemIdx]
+                    let en = src.filter { $0.end > l.start + 0.05 && $0.start < l.end - 0.05 }.map(\.text).joined(separator: " ")
+                    t = Hinglish.shared.convert(t, english: en)
+                } else {
+                    t = Hinglish.shared.convert(t, english: nil)
+                }
+            }
+            translatedMap[itemIdx] = t
+        }
+
+        let dubLines: [DubLine] = items.enumerated().compactMap { i, item in
+            if item.speakable {
+                let finalT = (translatedMap[i] ?? item.speech).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !finalT.isEmpty else { return nil }
+                return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: finalT, pitch: nil, speakable: true)
+            } else {
+                guard !item.sourceDisplay.isEmpty else { return nil }
+                return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: item.sourceDisplay, pitch: nil, speakable: false)
             }
         }
-        for i in lines.indices { lines[i].text = texts[i] }
-        engine.setLines(lines.enumerated().map { i, c in
-            DubLine(id: i, start: c.start, end: c.end, source: i < src.count ? src[i].text : "", text: c.text, pitch: nil)
-        })
+
+        activeSource = .youtubeCC
+        noCaptions = false
+        engine.setLines(dubLines)
         status = ""
+
+        // Background probe: if burned-in subtitles ALSO exist on this YouTube video, show the hint pill!
+        startBackgroundScreenProbe(gen: gen)
     }
 
-    // MARK: navigation
+    // MARK: - YouTube On-Screen Vision OCR (`WKWebView.takeSnapshot(configuration:)` ~3 fps)
+
+    private func effectiveVideoRect(in webView: WKWebView) -> CGRect {
+        if videoRect.width >= 80 && videoRect.height >= 60 {
+            return videoRect
+        }
+        let b = webView.bounds
+        return CGRect(x: 0, y: 0, width: b.width, height: min(b.height, b.width * 9.0 / 16.0))
+    }
+
+    private func startBackgroundScreenProbe(gen: Int) {
+        screenProbeTask?.cancel()
+        screenSubtitlesAlsoFound = false
+        let ocrLang = ocrLanguage
+        screenProbeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var hits = 0
+            for _ in 0..<8 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, gen == self.sessionGen, self.activeSource == .youtubeCC else { return }
+                guard self.isVideoPlaying, !self.isAdPlaying, let wv = self.webView else { continue }
+                let vr = self.effectiveVideoRect(in: wv)
+                guard let snap = await WebViewOCRSampler.captureBand(
+                    webView: wv, videoRect: vr, topFraction: 0.70, heightFraction: 0.30
+                ) else { continue }
+
+                let found = await Task.detached(priority: .utility) { () -> Bool in
+                    guard let extracted = VisionOCR.extractRGBA(from: snap.cgImage) else { return false }
+                    let rgba = extracted.bytes
+                    let bw = extracted.width
+                    let bh = extracted.height
+                    var mask = OCRCore.buildTextMask(rgba: rgba, width: bw, height: bh, frameHeight: snap.fullVideoHeightPixels, mode: .outlined)
+                    OCRCore.cleanMaskRows(&mask, minRowPixels: max(6, bw / 130), minLineH: max(6, bh / 35))
+                    guard mask.count >= max(32, (bw * bh) / 4200),
+                          let ocrImg = OCRCore.maskToOcrCGImage(mask, rgba: rgba) else { return false }
+                    if let res = VisionOCR.recognize(cgImage: ocrImg, language: ocrLang, detectedLanguage: nil, quality: .accurate) {
+                        let words = res.text.split(whereSeparator: { $0.isWhitespace }).count
+                        return words >= 2 || OCRCore.containsCJK(res.text)
+                    }
+                    return false
+                }.value
+                guard !Task.isCancelled, gen == self.sessionGen else { return }
+                if found {
+                    hits += 1
+                    if hits >= 2 {
+                        self.screenSubtitlesAlsoFound = true
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func startYouTubeOCRLoop(gen: Int, explicitChoice: Bool) {
+        ocrTask?.cancel()
+        activeSource = .screenOCR
+        noCaptions = false
+        status = explicitChoice
+            ? "स्क्रीन पर लिखे सबटाइटल पढ़ रहा हूँ…"
+            : "YouTube CC नहीं मिला — स्क्रीन पर लिखे सबटाइटल खोज रहा हूँ…"
+        webView?.evaluateJavaScript("window.__vd && __vd.hideCaptions && __vd.hideCaptions()")
+
+        let ocrLang = ocrLanguage
+        ocrTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.liveOCR.reset()
+            var frameCount = 0
+            while !Task.isCancelled && gen == self.sessionGen && self.dubEnabled {
+                if self.isVideoPlaying && !self.isAdPlaying, let wv = self.webView {
+                    let vr = self.effectiveVideoRect(in: wv)
+                    let tNow = self.lastTickTime
+                    if let snap = await WebViewOCRSampler.captureBand(
+                        webView: wv, videoRect: vr, topFraction: 0.70, heightFraction: 0.30
+                    ) {
+                        let detected = self.ocrDetectedLang
+                        let res = await self.liveOCR.processBandImage(
+                            snap.cgImage,
+                            fullFrameHeight: snap.fullVideoHeightPixels,
+                            at: tNow,
+                            isTop: false,
+                            ocrLanguage: ocrLang,
+                            detectedLanguage: detected,
+                            quality: .fast,
+                            excludedRects: []
+                        )
+                        guard !Task.isCancelled, gen == self.sessionGen else { break }
+                        if let cue = res.cue {
+                            await self.ingestOCRCue(cue, inferredLang: res.detectedLanguage, gen: gen)
+                        } else if frameCount % 2 == 0,
+                                  let topSnap = await WebViewOCRSampler.captureBand(
+                                    webView: wv, videoRect: vr, topFraction: 0.0, heightFraction: 0.20
+                                  ) {
+                            let topRes = await self.liveOCR.processBandImage(
+                                topSnap.cgImage,
+                                fullFrameHeight: topSnap.fullVideoHeightPixels,
+                                at: tNow,
+                                isTop: true,
+                                ocrLanguage: ocrLang,
+                                detectedLanguage: self.ocrDetectedLang,
+                                quality: .fast,
+                                excludedRects: []
+                            )
+                            guard !Task.isCancelled, gen == self.sessionGen else { break }
+                            if let topCue = topRes.cue {
+                                await self.ingestOCRCue(topCue, inferredLang: topRes.detectedLanguage, gen: gen)
+                            }
+                        }
+                    }
+                    frameCount += 1
+                }
+                try? await Task.sleep(nanoseconds: 330_000_000) // ~3 fps
+            }
+        }
+    }
+
+    private func ingestOCRCue(_ cue: OCRCue, inferredLang: String?, gen: Int) async {
+        guard gen == sessionGen, !Task.isCancelled, dubEnabled else { return }
+        guard let cleaned = SubtitleTextCleaner.cleanSDH(cue.text), !cleaned.isEmpty else { return }
+
+        let now = lastTickTime
+        if cleaned.isTagOnly {
+            engine.append([DubLine(
+                id: ocrNextID,
+                start: now,
+                end: now + 2.2,
+                source: cleaned.displayText,
+                text: cleaned.displayText,
+                pitch: nil,
+                speakable: false
+            )])
+            ocrNextID += 1
+            return
+        }
+
+        let speech = cleaned.speechText
+        if ocrDetectedLang == nil {
+            ocrDetectedLang = inferredLang ?? LangUtil.infer(fromText: speech)
+        }
+        let src = ocrDetectedLang ?? "en"
+        if !ocrPrepared {
+            ocrPrepared = true
+            if LangUtil.same(src, target.rawValue) {
+                ocrCanTranslate = false
+            } else {
+                ocrCanTranslate = await translator.prepare(
+                    source: LangUtil.appleLanguage(fromWhisper: src, sampleText: speech),
+                    target: target.localeLanguage
+                )
+            }
+        }
+        guard gen == sessionGen, !Task.isCancelled else { return }
+
+        var out = speech
+        if ocrCanTranslate {
+            out = (try? await translator.translate([speech]))?.first ?? speech
+        }
+        guard gen == sessionGen, !Task.isCancelled else { return }
+        if target == .hi && hinglish {
+            out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? speech : nil)
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let dur = max(1.8, Double(trimmed.count) / max(8.0, target.charsPerSecond))
+        let startT = max(0, lastTickTime)
+        engine.append([DubLine(
+            id: ocrNextID,
+            start: startT,
+            end: startT + dur,
+            source: cleaned.displayText,
+            text: trimmed,
+            pitch: nil,
+            speakable: true
+        )])
+        ocrNextID += 1
+        status = ""
+        engine.tick(time: lastTickTime, playing: isVideoPlaying && !isAdPlaying)
+    }
+
+    // MARK: Navigation
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
-        // keep YouTube's "open in app" links inside the page
         if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(),
            !["http", "https", "about", "blob", "data"].contains(scheme) {
             return .cancel
@@ -231,6 +671,10 @@ struct WebViewHost: UIViewRepresentable {
 struct YouTubeDubView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var session: YouTubeDubSession
+    @State private var isFullScreen = false
+    @State private var fsShowControls = true
+    @State private var orbPanelOpen = false
+    @State private var fsHideTask: Task<Void, Never>?
 
     init(videoId: String) {
         _session = StateObject(wrappedValue: YouTubeDubSession(videoId: videoId))
@@ -240,34 +684,213 @@ struct YouTubeDubView: View {
         VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 WebViewHost { session.makeWebView() }
-                VStack(alignment: .leading, spacing: 4) {
-                    DubStatusPill(
-                        engine: session.engine,
-                        dubEnabled: !session.noCaptions,
-                        waitingForDub: !session.status.isEmpty && session.engine.lines.isEmpty,
-                        targetLanguage: state.target
-                    )
-                    if state.showDubLag {
-                        DubLagOverlay(engine: session.engine)
+                    .ignoresSafeArea(edges: isFullScreen ? .all : [])
+
+                if !isFullScreen {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            DubStatusPill(
+                                engine: session.engine,
+                                dubEnabled: session.dubEnabled && !session.noCaptions,
+                                waitingForDub: session.dubEnabled && !session.status.isEmpty && session.engine.lines.isEmpty,
+                                targetLanguage: state.target
+                            )
+                            if session.dubEnabled && session.activeSource != .none {
+                                SourceBadgeView(activeSource: session.activeSource)
+                            }
+                        }
+                        .allowsHitTesting(false)
+                        if state.showDubLag && session.dubEnabled {
+                            DubLagOverlay(engine: session.engine)
+                        }
                     }
+                    .padding(10)
                 }
-                .padding(10)
-                .allowsHitTesting(false)
+
+                if isFullScreen {
+                    youtubeFullScreenOverlay
+                }
             }
-            DubStrip(engine: session.engine, status: session.status, warning: session.warning,
-                     note: session.noCaptions ? "इस वीडियो में सबटाइटल नहीं हैं, इसलिए YouTube पर डब नहीं हो सकता। वीडियो डाउनलोड करके “फाइल से चलाएँ” से खोलें — तब फोन खुद सुनकर अनुवाद करेगा।" : nil)
+
+            if !isFullScreen {
+                InlineSubtitleSourceBar(
+                    sourceChoice: session.sourceChoice,
+                    activeSource: session.activeSource,
+                    availableTracks: session.availableTracks,
+                    selectedTrackID: session.selectedTrackID,
+                    ocrLanguage: state.ocrLanguage,
+                    supportsWhisper: false,
+                    showScreenHint: session.showScreenHint,
+                    onSelectSource: { session.selectSource($0, state: state) },
+                    onSelectTrack: { session.selectTrack($0, state: state) },
+                    onSelectOCRLanguage: { session.selectOCRLanguage($0, state: state) },
+                    onSwitchToScreen: { session.selectSource(.screenOCR, state: state) },
+                    onDismissHint: { session.dismissScreenHint() }
+                )
+
+                DubStrip(
+                    engine: session.engine,
+                    status: session.status,
+                    warning: session.warning,
+                    note: session.noCaptions ? "इस वीडियो में YouTube सबटाइटल नहीं मिले — स्रोत में 'स्क्रीन पर लिखे सबटाइटल' आज़माएँ या वीडियो डाउनलोड करके चलाएँ।" : nil,
+                    captionMode: state.captionMode,
+                    activeSource: session.activeSource
+                )
+            }
         }
         .background(Theme.deep.ignoresSafeArea())
         .translationHost(session.translator)
         .navigationTitle("YouTube · \(state.target.hindiName)")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(isFullScreen ? .hidden : .visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 LanguageMenu { session.configure(state: state); session.restart() }
+                Button {
+                    enterFullScreen()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(minWidth: 36, minHeight: 44)
+                }
+                .accessibilityLabel("Fullscreen")
             }
         }
         .keepScreenAwake()
+        .onChange(of: orbPanelOpen) { _, open in
+            if !open && isFullScreen { scheduleHideFS() }
+        }
         .onAppear { session.configure(state: state) }
-        .onDisappear { session.close() }
+        .onDisappear {
+            fsHideTask?.cancel()
+            fsHideTask = nil
+            session.close()
+        }
+    }
+
+    private var youtubeFullScreenOverlay: some View {
+        ZStack {
+            if fsShowControls {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button {
+                            orbPanelOpen = false
+                            withAnimation(.easeOut(duration: 0.18)) { isFullScreen = false }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                Text("वापस")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(.black.opacity(0.68), in: Capsule())
+                        }
+                        if session.dubEnabled && session.activeSource != .none {
+                            SourceBadgeView(activeSource: session.activeSource)
+                        }
+                        if session.dubEnabled && state.showDubLag {
+                            DubLagOverlay(engine: session.engine)
+                        }
+                        Spacer()
+                    }
+                    if session.showScreenHint {
+                        ScreenSubtitlesHintPill(
+                            onSwitch: {
+                                session.selectSource(.screenOCR, state: state)
+                                scheduleHideFS()
+                            },
+                            onDismiss: {
+                                session.dismissScreenHint()
+                                scheduleHideFS()
+                            }
+                        )
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
+
+            if !fsShowControls && !orbPanelOpen {
+                VStack {
+                    Color.clear
+                        .frame(height: 36)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.18)) { fsShowControls = true }
+                            scheduleHideFS()
+                        }
+                    Spacer()
+                }
+            }
+
+            CaptionOverlayView(
+                line: session.engine.current,
+                mode: state.captionMode,
+                dubEnabled: session.dubEnabled,
+                bottomPadding: 28
+            )
+
+            FullscreenAssistantOrb(
+                controlsVisible: true,
+                panelOpen: $orbPanelOpen,
+                sourceChoice: session.sourceChoice,
+                activeSource: session.activeSource,
+                availableTracks: session.availableTracks,
+                selectedTrackID: session.selectedTrackID,
+                supportsWhisper: false,
+                showScreenHint: session.showScreenHint,
+                onSelectSource: { session.selectSource($0, state: state) },
+                onSelectTrack: { session.selectTrack($0, state: state) },
+                onDismissScreenHint: { session.dismissScreenHint() },
+                onSelectOCRLanguage: { session.selectOCRLanguage($0, state: state) },
+                dubEnabled: session.dubEnabled,
+                onToggleDub: { session.setDubEnabled($0) },
+                dubLanguage: state.target,
+                onSelectLanguage: { newLang in
+                    state.target = newLang
+                    session.configure(state: state)
+                    session.restart()
+                },
+                onSelectVoice: { session.selectVoice($0, state: state) },
+                captionMode: state.captionMode,
+                onSelectCaptionMode: { state.captionMode = $0 },
+                origVolume: state.origVolume,
+                onChangeOrigVolume: { session.setOriginalVolume($0, state: state) },
+                dubOffset: state.dubOffset,
+                onChangeDubOffset: { session.setDubOffset($0, state: state) },
+                playbackSpeed: session.userSpeed,
+                onSelectSpeed: { session.setUserSpeed($0) },
+                statusText: !session.status.isEmpty
+                    ? session.status
+                    : (session.dubEnabled ? "YouTube डब चालू · \(state.target.hindiName)" : "डब बंद"),
+                onCloseFullScreen: {
+                    orbPanelOpen = false
+                    isFullScreen = false
+                },
+                onInteract: {
+                    fsShowControls = true
+                    scheduleHideFS()
+                }
+            )
+        }
+    }
+
+    private func enterFullScreen() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            isFullScreen = true
+            fsShowControls = true
+        }
+        scheduleHideFS()
+    }
+
+    private func scheduleHideFS() {
+        fsHideTask?.cancel()
+        fsHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, !orbPanelOpen else { return }
+            withAnimation(.easeOut(duration: 0.2)) { fsShowControls = false }
+        }
     }
 }

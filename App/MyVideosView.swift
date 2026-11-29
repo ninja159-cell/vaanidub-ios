@@ -152,6 +152,18 @@ struct MyVideosView: View {
         .onAppear {
             reload()
             refreshCameraRollIfAuthorized()
+            if state.pendingDownloadPrompt {
+                state.pendingDownloadPrompt = false
+                showLinkSheet = true
+                downloadFocused = true
+            }
+        }
+        .onChange(of: state.pendingDownloadPrompt) { _, want in
+            if want {
+                state.pendingDownloadPrompt = false
+                withAnimation(.easeOut(duration: 0.18)) { showLinkSheet = true }
+                downloadFocused = true
+            }
         }
         .onChange(of: state.libraryVersion) { _, _ in
             reload()
@@ -991,6 +1003,7 @@ private struct CameraAssetRow: View {
     let asset: PHAsset
     let onTap: () -> Void
     @State private var thumb: UIImage?
+    @State private var imageRequestID: PHImageRequestID = PHInvalidImageRequestID
 
     var body: some View {
         Button(action: onTap) {
@@ -1032,6 +1045,12 @@ private struct CameraAssetRow: View {
         .task(id: asset.localIdentifier) {
             loadThumb()
         }
+        .onDisappear {
+            if imageRequestID != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(imageRequestID)
+                imageRequestID = PHInvalidImageRequestID
+            }
+        }
     }
 
     private var assetTitle: String {
@@ -1046,10 +1065,14 @@ private struct CameraAssetRow: View {
     }
 
     private func loadThumb() {
+        if imageRequestID != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(imageRequestID)
+            imageRequestID = PHInvalidImageRequestID
+        }
         let opts = PHImageRequestOptions()
         opts.deliveryMode = .opportunistic
         opts.isNetworkAccessAllowed = true
-        PHImageManager.default().requestImage(
+        imageRequestID = PHImageManager.default().requestImage(
             for: asset,
             targetSize: CGSize(width: 240, height: 140),
             contentMode: .aspectFill,
@@ -1074,6 +1097,13 @@ struct VideoItemMeta: @unchecked Sendable {
 actor VideoMetadataCache {
     static let shared = VideoMetadataCache()
     private var cache: [String: VideoItemMeta] = [:]
+
+    func invalidate(for url: URL) {
+        let prefix = url.path + "#"
+        for k in Array(cache.keys) where k.hasPrefix(prefix) {
+            cache.removeValue(forKey: k)
+        }
+    }
 
     nonisolated static func quickSizeText(_ url: URL) -> String {
         let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
@@ -1110,6 +1140,9 @@ actor VideoMetadataCache {
 
         let durText = durSeconds.flatMap { $0 > 0 ? LocalDubSession.clock($0) : nil }
         let meta = VideoItemMeta(sizeText: sizeStr, durationSeconds: durSeconds, durationText: durText, thumbnail: thumbImage)
+        if cache.count > 120 {
+            cache.removeAll(keepingCapacity: true)
+        }
         cache[key] = meta
         return meta
     }

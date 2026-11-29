@@ -385,6 +385,18 @@ struct PlayerInteractiveOverlay: View {
     var targetLanguage: DubLanguage
     var showDubLag: Bool
 
+    // Subtitle source, track picker, OCR language & screen-subtitles hint pill
+    var sourceChoice: SubtitleSourceChoice = .auto
+    var activeSource: ActiveSubtitleSource = .none
+    var availableTracks: [SubtitleTrackOption] = []
+    var selectedTrackID: String? = nil
+    var ocrLanguage: OCRLanguageOption = .auto
+    var showScreenHint: Bool = false
+    var onSelectSource: ((SubtitleSourceChoice) -> Void)? = nil
+    var onSelectTrack: ((String) -> Void)? = nil
+    var onSelectOCRLanguage: ((OCRLanguageOption) -> Void)? = nil
+    var onDismissScreenHint: (() -> Void)? = nil
+
     // Optional PiP (AVPlayer)
     var showPiPButton: Bool = false
     var isPiPActive: Bool = false
@@ -443,27 +455,44 @@ struct PlayerInteractiveOverlay: View {
                 .allowsHitTesting(false)
             }
 
-            // 3. Always-visible small dub status pill (+ optional debug lag overlay)
+            // 3. Always-visible small dub status pill + source badge (+ optional debug lag & tappable screen hint)
             VStack(alignment: .leading, spacing: 5) {
-                HStack {
+                HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 4) {
-                        DubStatusPill(
-                            engine: engine,
-                            dubEnabled: dubEnabled,
-                            waitingForDub: waitingForDub,
-                            targetLanguage: targetLanguage
-                        )
+                        HStack(spacing: 6) {
+                            DubStatusPill(
+                                engine: engine,
+                                dubEnabled: dubEnabled,
+                                waitingForDub: waitingForDub,
+                                targetLanguage: targetLanguage
+                            )
+                            if dubEnabled && activeSource != .none {
+                                SourceBadgeView(activeSource: activeSource)
+                            }
+                        }
                         if showDubLag && dubEnabled {
                             DubLagOverlay(engine: engine)
                         }
                     }
+                    .allowsHitTesting(false)
                     Spacer()
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, (showControls && !isLocked && fullScreen) ? 58 : 10)
+                if showScreenHint && !isLocked, let onSelectSource {
+                    ScreenSubtitlesHintPill(
+                        onSwitch: {
+                            onSelectSource(.screenOCR)
+                            onActivity()
+                        },
+                        onDismiss: {
+                            onDismissScreenHint?()
+                            onActivity()
+                        }
+                    )
+                }
                 Spacer()
             }
-            .allowsHitTesting(false)
+            .padding(.horizontal, 12)
+            .padding(.top, (showControls && !isLocked) ? (fullScreen ? 58 : 46) : 10)
             .animation(.easeOut(duration: 0.18), value: showControls)
 
             // 4. Buffering / First-Line Dub Gate Spinner when controls are hidden
@@ -512,6 +541,11 @@ struct PlayerInteractiveOverlay: View {
             if showControls && !isLocked {
                 unlockedControls
             }
+        }
+        .onDisappear {
+            hudTask?.cancel()
+            hudTask = nil
+            dragFraction = nil
         }
     }
 
@@ -589,6 +623,72 @@ struct PlayerInteractiveOverlay: View {
                     }
 
                     Spacer(minLength: 4)
+
+                    // Subtitle Source + Track + OCR Language Menu in the Player Bar
+                    if let onSelectSource {
+                        Menu {
+                            Section("सबटाइटल स्रोत") {
+                                ForEach(SubtitleSourceChoice.allCases) { opt in
+                                    Button {
+                                        onSelectSource(opt)
+                                        onActivity()
+                                    } label: {
+                                        HStack {
+                                            Text(opt.title)
+                                            if sourceChoice == opt {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if availableTracks.count > 1, let onSelectTrack {
+                                Section("सबटाइटल ट्रैक") {
+                                    ForEach(availableTracks) { tr in
+                                        Button {
+                                            onSelectTrack(tr.id)
+                                            onActivity()
+                                        } label: {
+                                            HStack {
+                                                Text(tr.title)
+                                                if selectedTrackID == tr.id {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let onSelectOCRLanguage {
+                                Menu("OCR भाषा (\(ocrLanguage.shortTitle))") {
+                                    ForEach(OCRLanguageOption.allCases) { lang in
+                                        Button {
+                                            onSelectOCRLanguage(lang)
+                                            onActivity()
+                                        } label: {
+                                            HStack {
+                                                Text(lang.title)
+                                                if ocrLanguage == lang {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: activeSource == .screenOCR ? "text.viewfinder" : "captions.bubble")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(sourceChoice.shortTitle)
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                    }
 
                     // Speed Menu
                     Menu {

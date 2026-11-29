@@ -41,6 +41,26 @@ struct SettingsView: View {
                             .listRowBackground(Theme.card)
                     }
 
+                    Picker("कैप्शन मोड", selection: $state.captionMode) {
+                        ForEach(CaptionDisplayMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    .listRowBackground(Theme.card)
+
+                    Picker("OCR भाषा", selection: $state.ocrLanguage) {
+                        ForEach(OCRLanguageOption.allCases) { Text($0.title).tag($0) }
+                    }
+                    .listRowBackground(Theme.card)
+
+                    HStack {
+                        Text("डब समय अंतर")
+                        Slider(value: $state.dubOffset, in: -1.0...1.0, step: 0.1)
+                            .tint(Theme.accent)
+                        Text(String(format: "%+.1fs", state.dubOffset))
+                            .monospacedDigit()
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                    .listRowBackground(Theme.card)
+
                     Toggle("डब पीछे रहे तो वीडियो थोड़ा धीमा करें", isOn: $state.autoSlow)
                         .listRowBackground(Theme.card)
 
@@ -130,9 +150,9 @@ struct SettingsView: View {
                 }
 
                 Section("बारे में") {
-                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.6")
+                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.0")
                         .listRowBackground(Theme.card)
-                    Text("सबटाइटल वाले वीडियो तुरंत सबटाइटल से डब होते हैं। बाकी वीडियो फोन पर Whisper से सुनकर, Apple Translation से अनुवाद करके, ऑन-डिवाइस न्यूरल या iPhone आवाज़ों में बोले जाते हैं।")
+                    Text("टेक्स्ट सबटाइटल वाले वीडियो तुरंत सबटाइटल से डब होते हैं। स्क्रीन पर लिखे (hardsub / PGS / VobSub) सबटाइटल फोन पर ही Apple Vision OCR से पढ़े जाते हैं। बाकी वीडियो Whisper से सुनकर, Apple Translation से अनुवाद करके, ऑन-डिवाइस न्यूरल या iPhone आवाज़ों में बोले जाते हैं।")
                         .font(.footnote)
                         .lineSpacing(3)
                         .foregroundStyle(.secondary)

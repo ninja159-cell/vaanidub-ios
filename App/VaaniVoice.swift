@@ -247,6 +247,8 @@ final class PCMPlayer {
         do { if !engine.isRunning { try engine.start() } } catch { done(); return }
         generation += 1
         let gen = generation
+        // Ensure no stale buffer remains queued from before a seek or rapid source switch.
+        node.stop()
         isPlaying = true
         isPaused = false
         node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
