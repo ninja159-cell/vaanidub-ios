@@ -1,0 +1,62 @@
+name: Publish download links
+
+# Builds the public "download" release with stable links:
+#   https://github.com/<owner>/<repo>/releases/latest/download/VaaniDub-Windows-Setup.exe
+#   https://github.com/<owner>/<repo>/releases/latest/download/VaaniDub-Android.apk
+on:
+  workflow_dispatch:
+    inputs:
+      android_tag:
+        description: "Android release tag to copy the APK from (empty = newest android-*)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Windows installer from dist-windows branch
+        uses: actions/checkout@v4
+        with:
+          ref: dist-windows
+          path: distwin
+
+      - name: Assemble files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_TAG: ${{ inputs.android_tag }}
+        run: |
+          set -e
+          mkdir -p out
+          cat distwin/windows/VaaniDub-Windows-Setup.exe.part* > out/VaaniDub-Windows-Setup.exe
+          (cd out && sha256sum -c ../distwin/windows/SHA256SUMS.txt)
+          if [ -z "$ANDROID_TAG" ]; then
+            ANDROID_TAG=$(gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '[.[] | select(.tagName|startswith("android-"))][0].tagName')
+          fi
+          echo "Android tag: $ANDROID_TAG"
+          gh release download "$ANDROID_TAG" -R "$GITHUB_REPOSITORY" -p VaaniDub.apk -D out
+          mv out/VaaniDub.apk out/VaaniDub-Android.apk
+          (cd out && sha256sum VaaniDub-Windows-Setup.exe VaaniDub-Android.apk > SHA256SUMS.txt)
+          ls -la out
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: download
+          name: VaaniDub downloads
+          prerelease: false
+          make_latest: "true"
+          body: |
+            VaaniDub: offline video dubbing (Hindi and other languages).
+
+            - **Windows (10/11, 64-bit):** VaaniDub-Windows-Setup.exe. If SmartScreen warns, click "More info", then "Run anyway".
+            - **Android (arm64):** VaaniDub-Android.apk. Allow "Install unknown apps" for the app you open it from.
+
+            Voices are downloaded inside the app from the official sherpa-onnx release; each voice keeps its own licence (Kokoro Apache-2.0, espeak-ng GPL-3.0).
+          files: |
+            out/VaaniDub-Windows-Setup.exe
+            out/VaaniDub-Android.apk
+            out/SHA256SUMS.txt
