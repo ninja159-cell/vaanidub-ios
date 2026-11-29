@@ -855,7 +855,7 @@ enum WebViewOCRSampler {
         config.snapshotWidth = NSNumber(value: targetWidth)
         config.afterScreenUpdates = false
 
-        guard let uiImage = try? await webView.takeSnapshot(with: config),
+        guard let uiImage = try? await webView.takeSnapshot(configuration: config),
               let cg = uiImage.cgImage else {
             return nil
         }
