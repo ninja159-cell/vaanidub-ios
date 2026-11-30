@@ -258,6 +258,24 @@ final class AppState: ObservableObject {
     @Published var banner: String?
     @Published var pendingOpenFilePicker = false
     @Published var pendingDownloadPrompt = false
+    @Published var pendingYouTubeChoiceID: String? = nil
+    @Published var activeYouTubeDownloadID: String? = nil
+
+    func presentYouTubeChoice(_ videoId: String) {
+        activeYouTubeDownloadID = nil
+        pendingYouTubeChoiceID = videoId
+    }
+
+    func presentYouTubeDownload(_ videoId: String) {
+        pendingYouTubeChoiceID = nil
+        activeYouTubeDownloadID = videoId
+    }
+
+    func openYouTubePlayer(_ videoId: String) {
+        pendingYouTubeChoiceID = nil
+        activeYouTubeDownloadID = nil
+        path.append(.youtube(videoId))
+    }
 
     private static let d = UserDefaults.standard
     private var lastHandledIncoming: (path: String, date: Date)?
@@ -378,6 +396,8 @@ final class AppState: ObservableObject {
             } catch {
                 banner = "फाइल नहीं खुल पाई: \(error.localizedDescription)"
             }
+        } else if let yt = LinkRouter.youtubeID(url) {
+            presentYouTubeChoice(yt)
         } else if let r = LinkRouter.route(for: url) {
             path = [r]
         }
@@ -386,6 +406,10 @@ final class AppState: ObservableObject {
     func open(link text: String) {
         guard let url = LinkRouter.normalize(text) else {
             banner = "यह लिंक समझ नहीं आया। पूरा लिंक डालें (https://…)"
+            return
+        }
+        if let yt = LinkRouter.youtubeID(url) {
+            presentYouTubeChoice(yt)
             return
         }
         if let r = LinkRouter.route(for: url) { path.append(r) }

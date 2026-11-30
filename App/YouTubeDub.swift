@@ -741,7 +741,6 @@ struct YouTubeDubView: View {
     @State private var fsShowControls = true
     @State private var orbPanelOpen = false
     @State private var fsHideTask: Task<Void, Never>?
-    @State private var downloadVideoID: String?
 
     init(videoId: String) {
         _session = StateObject(wrappedValue: YouTubeDubSession(videoId: videoId))
@@ -815,7 +814,7 @@ struct YouTubeDubView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    downloadVideoID = session.videoId
+                    state.presentYouTubeDownload(session.videoId)
                 } label: {
                     Image(systemName: "arrow.down.circle")
                         .frame(minWidth: 36, minHeight: 44)
@@ -830,15 +829,6 @@ struct YouTubeDubView: View {
                         .frame(minWidth: 36, minHeight: 44)
                 }
                 .accessibilityLabel("Fullscreen")
-            }
-        }
-        .sheet(isPresented: Binding(
-            get: { downloadVideoID != nil },
-            set: { if !$0 { downloadVideoID = nil } }
-        )) {
-            if let vid = downloadVideoID {
-                YouTubeDownloadSheet(videoId: vid)
-                    .environmentObject(state)
             }
         }
         .keepScreenAwake()
@@ -983,7 +973,7 @@ struct YouTubeDubView: View {
                     exitFullScreen()
                 },
                 onQuickDownload: {
-                    downloadVideoID = session.videoId
+                    state.presentYouTubeDownload(session.videoId)
                 },
                 onInteract: {
                     fsShowControls = true

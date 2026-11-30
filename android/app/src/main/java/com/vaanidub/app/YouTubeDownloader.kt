@@ -5,9 +5,11 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat as AndroidMediaFormat
 import android.media.MediaMuxer
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -27,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -559,7 +562,111 @@ private suspend fun runYouTubeDownload(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * In-window two-choice overlay shown when a YouTube URL is entered, pasted, or shared in:
+ * "देखें और डब करें" or "डाउनलोड". Renders inside the Activity root Box (not a separate Dialog
+ * window) so it always stays above any WebView/YouTube view and never pauses a playing video.
+ */
+@Composable
+fun YouTubeChoiceOverlay(
+    videoId: String,
+    onWatchAndDub: () -> Unit,
+    onDownload: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(1000f)
+            .background(Color.Black.copy(alpha = 0.50f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = VdColors.CardBg,
+            border = BorderStroke(1.dp, VdColors.Accent.copy(alpha = 0.4f)),
+            shadowElevation = 18.dp,
+            modifier = Modifier
+                .padding(horizontal = 14.dp, vertical = 16.dp)
+                .navigationBarsPadding()
+                .widthIn(max = 480.dp)
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Filled.SmartDisplay, null, tint = VdColors.Accent, modifier = Modifier.size(26.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("YouTube लिंक", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("आप क्या करना चाहते हैं?", color = VdColors.TextSecondary, fontSize = 12.sp)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, "बंद करें", tint = Color.White.copy(alpha = 0.8f))
+                    }
+                }
+
+                Button(
+                    onClick = onWatchAndDub,
+                    colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("देखें और डब करें", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = VdColors.Elevated,
+                    border = BorderStroke(1.2.dp, VdColors.Accent.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clickable(onClick = onDownload),
+                ) {
+                    Column(
+                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Filled.Download, null, tint = VdColors.Accent, modifier = Modifier.size(20.dp))
+                            Text("डाउनलोड", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        }
+                        Text(
+                            "वीडियो+ऑडियो · सिर्फ़ वीडियो · सिर्फ़ ऑडियो · अलग-अलग",
+                            color = VdColors.TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * In-window non-modal bottom sheet overlay for the 4-mode YouTube downloader.
+ * Renders directly inside MainActivity's root Box (above any WebView / YouTube / customFullscreenView)
+ * without opening a Dialog window, so it NEVER steals focus or pauses the playing video.
+ */
 @Composable
 fun YouTubeDownloadSheet(
     prefs: Prefs,
@@ -569,19 +676,72 @@ fun YouTubeDownloadSheet(
     onOpenYouTubePlayer: (videoId: String) -> Unit,
     onOpenMyVideos: () -> Unit,
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = VdColors.Deep,
-        contentColor = Color.White,
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(1001f)
+            .background(Color.Black.copy(alpha = 0.52f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.BottomCenter,
     ) {
-        YouTubeDownloadContent(
-            prefs = prefs,
-            videoId = videoId,
-            onDismiss = onDismiss,
-            onOpenLocal = onOpenLocal,
-            onOpenYouTubePlayer = onOpenYouTubePlayer,
-            onOpenMyVideos = onOpenMyVideos,
-        )
+        Surface(
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            color = VdColors.Deep,
+            border = BorderStroke(1.dp, VdColors.Accent.copy(alpha = 0.35f)),
+            shadowElevation = 20.dp,
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f)
+                .navigationBarsPadding()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                // Sticky header bar
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(VdColors.CardBg)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Filled.Download, null, tint = VdColors.Accent, modifier = Modifier.size(20.dp))
+                    Text(
+                        "YouTube डाउनलोड",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onDismiss) {
+                        Text("बंद करें", color = VdColors.Accent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                HorizontalDivider(color = VdColors.Border)
+
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    YouTubeDownloadContent(
+                        prefs = prefs,
+                        videoId = videoId,
+                        onDismiss = onDismiss,
+                        onOpenLocal = onOpenLocal,
+                        onOpenYouTubePlayer = onOpenYouTubePlayer,
+                        onOpenMyVideos = onOpenMyVideos,
+                    )
+                }
+            }
+        }
     }
 }
 

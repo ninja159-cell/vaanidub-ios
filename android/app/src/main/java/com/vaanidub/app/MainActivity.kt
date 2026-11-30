@@ -29,6 +29,8 @@ class MainActivity : ComponentActivity() {
     private val route = mutableStateOf<Route>(Route.Home)
     private val selectedTab = mutableStateOf(AppTab.HOME)
     private val banner = mutableStateOf<String?>(null)
+    private val ytChoiceId = mutableStateOf<String?>(null)
+    private val ytDownloadId = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (BuildConfig.DEBUG) {
@@ -143,7 +145,15 @@ class MainActivity : ComponentActivity() {
                     openDocumentOrImport(uri, preferCopy = true)
                 } else {
                     intent.getStringExtra(Intent.EXTRA_TEXT)?.let { t ->
-                        LinkRouter.firstUrl(t)?.let { route.value = LinkRouter.route(it) }
+                        LinkRouter.firstUrl(t)?.let { url ->
+                            val ytId = LinkRouter.youtubeId(url)
+                            if (ytId != null) {
+                                ytDownloadId.value = null
+                                ytChoiceId.value = ytId
+                            } else {
+                                route.value = LinkRouter.route(url)
+                            }
+                        }
                     }
                 }
             }
@@ -151,7 +161,14 @@ class MainActivity : ComponentActivity() {
                 intent.data?.let { uri ->
                     val s = uri.scheme?.lowercase()
                     if (s == "http" || s == "https") {
-                        route.value = LinkRouter.route(uri.toString())
+                        val urlStr = uri.toString()
+                        val ytId = LinkRouter.youtubeId(urlStr)
+                        if (ytId != null) {
+                            ytDownloadId.value = null
+                            ytChoiceId.value = ytId
+                        } else {
+                            route.value = LinkRouter.route(urlStr)
+                        }
                     } else {
                         openDocumentOrImport(uri, preferCopy = true)
                     }
@@ -194,153 +211,185 @@ class MainActivity : ComponentActivity() {
     private fun AppRoot() {
         val currentRoute by route
         val tab by selectedTab
-        val ytDownloadId = remember { mutableStateOf<String?>(null) }
+        val choiceVid by ytChoiceId
+        val downloadVid by ytDownloadId
 
         val quickFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             uri?.let { openDocumentOrImport(it, preferCopy = false) }
         }
 
-        BackHandler(enabled = currentRoute != Route.Home) {
+        val showYouTubeChoice: (String) -> Unit = { id ->
+            ytDownloadId.value = null
+            ytChoiceId.value = id
+        }
+        val showYouTubeDownload: (String) -> Unit = { id ->
+            ytChoiceId.value = null
+            ytDownloadId.value = id
+        }
+
+        BackHandler(enabled = currentRoute != Route.Home && choiceVid == null && downloadVid == null) {
             route.value = Route.Home
         }
 
-        when (val r = currentRoute) {
-            Route.Home -> {
-                Scaffold(
-                    containerColor = VdColors.Deep,
-                    bottomBar = {
-                        NavigationBar(containerColor = VdColors.CardBg) {
-                            NavigationBarItem(
-                                selected = tab == AppTab.HOME,
-                                onClick = { selectedTab.value = AppTab.HOME },
-                                icon = { Icon(Icons.Filled.Home, null) },
-                                label = { Text("होम") },
-                            )
-                            NavigationBarItem(
-                                selected = tab == AppTab.VIDEOS,
-                                onClick = { selectedTab.value = AppTab.VIDEOS },
-                                icon = { Icon(Icons.Filled.VideoLibrary, null) },
-                                label = { Text("मेरी वीडियो") },
-                            )
-                            NavigationBarItem(
-                                selected = tab == AppTab.WEB,
-                                onClick = { selectedTab.value = AppTab.WEB },
-                                icon = { Icon(Icons.Filled.Language, null) },
-                                label = { Text("वेब") },
-                            )
-                            NavigationBarItem(
-                                selected = tab == AppTab.SETTINGS,
-                                onClick = { selectedTab.value = AppTab.SETTINGS },
-                                icon = { Icon(Icons.Filled.Settings, null) },
-                                label = { Text("सेटिंग") },
-                            )
-                        }
-                    },
-                ) { innerPadding ->
-                    Box(Modifier.fillMaxSize().padding(innerPadding)) {
-                        when (tab) {
-                            AppTab.HOME -> HomeScreen(
-                                prefs = prefs,
-                                onGoRoute = { route.value = it },
-                                onSwitchTab = { selectedTab.value = it },
-                                onOpenFile = { openDocumentOrImport(it, preferCopy = false) },
-                                onDownloadYouTube = { ytDownloadId.value = it },
-                            )
-                            AppTab.VIDEOS -> MyVideosScreen(
-                                prefs = prefs,
-                                onOpenVideo = { src, title -> route.value = Route.Local(src, title) },
-                                onOpenFile = { openDocumentOrImport(it, preferCopy = false) },
-                                onNotify = { banner.value = it },
-                                onDownloadYouTube = { ytDownloadId.value = it },
-                                onDownloadUrl = { route.value = Route.Download(it) },
-                            )
-                            AppTab.WEB -> WebBrowserScreen(
-                                prefs = prefs,
-                                startUrl = "https://www.google.com",
-                                showBackButton = false,
-                                onBack = { selectedTab.value = AppTab.HOME },
-                                onGoRoute = { route.value = it },
-                                onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
-                                onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS },
-                                onQuickHome = { selectedTab.value = AppTab.HOME },
-                            )
-                            AppTab.SETTINGS -> SettingsScreen(prefs)
+        Box(Modifier.fillMaxSize()) {
+            when (val r = currentRoute) {
+                Route.Home -> {
+                    Scaffold(
+                        containerColor = VdColors.Deep,
+                        bottomBar = {
+                            NavigationBar(containerColor = VdColors.CardBg) {
+                                NavigationBarItem(
+                                    selected = tab == AppTab.HOME,
+                                    onClick = { selectedTab.value = AppTab.HOME },
+                                    icon = { Icon(Icons.Filled.Home, null) },
+                                    label = { Text("होम") },
+                                )
+                                NavigationBarItem(
+                                    selected = tab == AppTab.VIDEOS,
+                                    onClick = { selectedTab.value = AppTab.VIDEOS },
+                                    icon = { Icon(Icons.Filled.VideoLibrary, null) },
+                                    label = { Text("मेरी वीडियो") },
+                                )
+                                NavigationBarItem(
+                                    selected = tab == AppTab.WEB,
+                                    onClick = { selectedTab.value = AppTab.WEB },
+                                    icon = { Icon(Icons.Filled.Language, null) },
+                                    label = { Text("वेब") },
+                                )
+                                NavigationBarItem(
+                                    selected = tab == AppTab.SETTINGS,
+                                    onClick = { selectedTab.value = AppTab.SETTINGS },
+                                    icon = { Icon(Icons.Filled.Settings, null) },
+                                    label = { Text("सेटिंग") },
+                                )
+                            }
+                        },
+                    ) { innerPadding ->
+                        Box(Modifier.fillMaxSize().padding(innerPadding)) {
+                            when (tab) {
+                                AppTab.HOME -> HomeScreen(
+                                    prefs = prefs,
+                                    onGoRoute = { route.value = it },
+                                    onSwitchTab = { selectedTab.value = it },
+                                    onOpenFile = { openDocumentOrImport(it, preferCopy = false) },
+                                    onChooseYouTube = showYouTubeChoice,
+                                    onDownloadYouTube = showYouTubeDownload,
+                                )
+                                AppTab.VIDEOS -> MyVideosScreen(
+                                    prefs = prefs,
+                                    onOpenVideo = { src, title -> route.value = Route.Local(src, title) },
+                                    onOpenFile = { openDocumentOrImport(it, preferCopy = false) },
+                                    onNotify = { banner.value = it },
+                                    onChooseYouTube = showYouTubeChoice,
+                                    onOpenYouTube = { id -> route.value = Route.YouTube(id) },
+                                    onDownloadYouTube = showYouTubeDownload,
+                                    onDownloadUrl = { route.value = Route.Download(it) },
+                                )
+                                AppTab.WEB -> WebBrowserScreen(
+                                    prefs = prefs,
+                                    startUrl = "https://www.google.com",
+                                    showBackButton = false,
+                                    onBack = { selectedTab.value = AppTab.HOME },
+                                    onGoRoute = { route.value = it },
+                                    onChooseYouTube = showYouTubeChoice,
+                                    onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
+                                    onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS },
+                                    onQuickHome = { selectedTab.value = AppTab.HOME },
+                                )
+                                AppTab.SETTINGS -> SettingsScreen(prefs)
+                            }
                         }
                     }
                 }
+
+                is Route.Local -> key(r.source) {
+                    LocalPlayerScreen(
+                        prefs = prefs,
+                        source = r.source,
+                        title = r.title,
+                        onBack = { route.value = Route.Home },
+                        onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
+                        onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
+                        onQuickWeb = { selectedTab.value = AppTab.WEB; route.value = Route.Home },
+                        onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
+                    )
+                }
+
+                is Route.YouTube -> key(r.id) {
+                    YouTubeScreen(
+                        prefs = prefs,
+                        videoId = r.id,
+                        onBack = { route.value = Route.Home },
+                        onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
+                        onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
+                        onQuickWeb = { selectedTab.value = AppTab.WEB; route.value = Route.Home },
+                        onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
+                        onDownloadYouTube = showYouTubeDownload,
+                    )
+                }
+
+                is Route.Web -> key(r.url) {
+                    WebBrowserScreen(
+                        prefs = prefs,
+                        startUrl = r.url,
+                        showBackButton = true,
+                        onBack = { route.value = Route.Home },
+                        onGoRoute = { route.value = it },
+                        onChooseYouTube = showYouTubeChoice,
+                        onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
+                        onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
+                        onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
+                    )
+                }
+
+                is Route.Download -> key(r.url) {
+                    DownloadScreen(
+                        prefs = prefs,
+                        url = r.url,
+                        suggestedName = r.suggestedName,
+                        onDoneOpen = { path, title -> route.value = Route.Local(path, title) },
+                        onOpenYouTubePlayer = { id -> route.value = Route.YouTube(id) },
+                        onOpenMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
+                        onBack = { route.value = Route.Home },
+                    )
+                }
             }
 
-            is Route.Local -> key(r.source) {
-                LocalPlayerScreen(
-                    prefs = prefs,
-                    source = r.source,
-                    title = r.title,
-                    onBack = { route.value = Route.Home },
-                    onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
-                    onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
-                    onQuickWeb = { selectedTab.value = AppTab.WEB; route.value = Route.Home },
-                    onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
+            // Always rendered above any WebView / YouTube view (inline or fullscreen) without pausing video
+            choiceVid?.let { vid ->
+                YouTubeChoiceOverlay(
+                    videoId = vid,
+                    onWatchAndDub = {
+                        ytChoiceId.value = null
+                        route.value = Route.YouTube(vid)
+                    },
+                    onDownload = {
+                        showYouTubeDownload(vid)
+                    },
+                    onDismiss = { ytChoiceId.value = null },
                 )
             }
 
-            is Route.YouTube -> key(r.id) {
-                YouTubeScreen(
+            downloadVid?.let { vid ->
+                YouTubeDownloadSheet(
                     prefs = prefs,
-                    videoId = r.id,
-                    onBack = { route.value = Route.Home },
-                    onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
-                    onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
-                    onQuickWeb = { selectedTab.value = AppTab.WEB; route.value = Route.Home },
-                    onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
-                    onDownloadYouTube = { ytDownloadId.value = it },
+                    videoId = vid,
+                    onDismiss = { ytDownloadId.value = null },
+                    onOpenLocal = { path, title ->
+                        ytDownloadId.value = null
+                        route.value = Route.Local(path, title)
+                    },
+                    onOpenYouTubePlayer = { id ->
+                        ytDownloadId.value = null
+                        route.value = Route.YouTube(id)
+                    },
+                    onOpenMyVideos = {
+                        ytDownloadId.value = null
+                        selectedTab.value = AppTab.VIDEOS
+                        route.value = Route.Home
+                    },
                 )
             }
-
-            is Route.Web -> key(r.url) {
-                WebBrowserScreen(
-                    prefs = prefs,
-                    startUrl = r.url,
-                    showBackButton = true,
-                    onBack = { route.value = Route.Home },
-                    onGoRoute = { route.value = it },
-                    onQuickOpenFile = { quickFilePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) },
-                    onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
-                    onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
-                )
-            }
-
-            is Route.Download -> key(r.url) {
-                DownloadScreen(
-                    prefs = prefs,
-                    url = r.url,
-                    suggestedName = r.suggestedName,
-                    onDoneOpen = { path, title -> route.value = Route.Local(path, title) },
-                    onOpenYouTubePlayer = { id -> route.value = Route.YouTube(id) },
-                    onOpenMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
-                    onBack = { route.value = Route.Home },
-                )
-            }
-        }
-
-        ytDownloadId.value?.let { vid ->
-            YouTubeDownloadSheet(
-                prefs = prefs,
-                videoId = vid,
-                onDismiss = { ytDownloadId.value = null },
-                onOpenLocal = { path, title ->
-                    ytDownloadId.value = null
-                    route.value = Route.Local(path, title)
-                },
-                onOpenYouTubePlayer = { id ->
-                    ytDownloadId.value = null
-                    route.value = Route.YouTube(id)
-                },
-                onOpenMyVideos = {
-                    ytDownloadId.value = null
-                    selectedTab.value = AppTab.VIDEOS
-                    route.value = Route.Home
-                },
-            )
         }
 
         banner.value?.let { msg ->

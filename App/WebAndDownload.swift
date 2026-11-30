@@ -1156,7 +1156,10 @@ struct WebBrowserView: View {
     @State private var fsShowControls = true
     @State private var orbPanelOpen = false
     @State private var fsHideTask: Task<Void, Never>?
-    @State private var ytDownloadID: String?
+
+    private var detectedManualYouTubeID: String? {
+        LinkRouter.normalize(manualDownloadLink).flatMap(LinkRouter.youtubeID)
+    }
 
     private static let quickSites: [(title: String, url: String, isYouTube: Bool)] = [
         ("YouTube", "https://m.youtube.com", false),
@@ -1258,15 +1261,6 @@ struct WebBrowserView: View {
         .toolbar(isFullScreen ? .hidden : .visible, for: .navigationBar)
         .toolbar(isFullScreen ? .hidden : .visible, for: .tabBar)
         .statusBarHidden(isFullScreen)
-        .sheet(isPresented: Binding(
-            get: { ytDownloadID != nil },
-            set: { if !$0 { ytDownloadID = nil } }
-        )) {
-            if let vid = ytDownloadID {
-                YouTubeDownloadSheet(videoId: vid)
-                    .environmentObject(state)
-            }
-        }
         .toolbar {
             if !embeddedInTab {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -1456,7 +1450,7 @@ struct WebBrowserView: View {
         guard !raw.isEmpty else { return }
         if let direct = LinkRouter.normalize(raw) {
             if let yt = LinkRouter.youtubeID(direct) {
-                state.path.append(.youtube(yt))
+                state.presentYouTubeChoice(yt)
                 return
             }
             if MediaFormat.allPlayableExtensions.contains(direct.pathExtension.lowercased()) || Downloader.looksLikeHLS(direct) {
@@ -1573,30 +1567,62 @@ struct WebBrowserView: View {
 
             // 3. Expandable paste-a-link direct download box
             DisclosureGroup(isExpanded: $showLinkField) {
-                HStack(spacing: 8) {
-                    TextField("सीधा वीडियो लिंक (MP4, MKV, M3U8 या पेज URL)", text: $manualDownloadLink)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .font(.footnote)
-                        .padding(10)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
-                    Button {
-                        if let clip = UIPasteboard.general.string { manualDownloadLink = clip }
-                    } label: {
-                        Image(systemName: "doc.on.clipboard")
-                            .frame(width: 44, height: 44)
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("YouTube, MP4, MKV, M3U8 या पेज URL", text: $manualDownloadLink)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .submitLabel(.go)
+                            .onSubmit(submitManualLink)
+                            .font(.footnote)
+                            .padding(10)
                             .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                        Button {
+                            if let clip = UIPasteboard.general.string { manualDownloadLink = clip }
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                                .frame(width: 44, height: 44)
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        if detectedManualYouTubeID == nil {
+                            Button("डाउनलोड") {
+                                startManualLinkDownload()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                            .foregroundStyle(Theme.onAccent)
+                            .font(.footnote.weight(.bold))
+                            .frame(minHeight: 44)
+                            .disabled(manualDownloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
                     }
-                    Button("Download") {
-                        startManualLinkDownload()
+                    if let yt = detectedManualYouTubeID {
+                        HStack(spacing: 8) {
+                            Button {
+                                manualDownloadLink = ""
+                                state.openYouTubePlayer(yt)
+                            } label: {
+                                Label("देखें और डब करें", systemImage: "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity, minHeight: 42)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                            .foregroundStyle(Theme.onAccent)
+
+                            Button {
+                                manualDownloadLink = ""
+                                state.presentYouTubeDownload(yt)
+                            } label: {
+                                Label("डाउनलोड", systemImage: "arrow.down.circle.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity, minHeight: 42)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.accent)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-                    .foregroundStyle(Theme.onAccent)
-                    .font(.footnote.weight(.bold))
-                    .frame(minHeight: 44)
-                    .disabled(manualDownloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.top, 6)
             } label: {
@@ -1722,6 +1748,7 @@ struct WebBrowserView: View {
                     exitWebFullScreen()
                 },
                 onQuickDownload: {
+                    exitWebFullScreen()
                     triggerDownloadChosenVideo()
                 },
                 onInteract: {
@@ -1759,6 +1786,20 @@ struct WebBrowserView: View {
         }
     }
 
+    private func submitManualLink() {
+        guard let url = LinkRouter.normalize(manualDownloadLink) else {
+            finder.pickWarning = "कृपया सही लिंक डालें (https://…)"
+            return
+        }
+        manualDownloadLink = ""
+        if let yt = LinkRouter.youtubeID(url) {
+            state.presentYouTubeChoice(yt)
+            return
+        }
+        Downloader.setReferer(finder.currentPageURL, for: url)
+        state.path.append(.download(url))
+    }
+
     private func startManualLinkDownload() {
         guard let url = LinkRouter.normalize(manualDownloadLink) else {
             finder.pickWarning = "कृपया सही लिंक डालें (https://…)"
@@ -1766,7 +1807,7 @@ struct WebBrowserView: View {
         }
         manualDownloadLink = ""
         if let yt = LinkRouter.youtubeID(url) {
-            ytDownloadID = yt
+            state.presentYouTubeDownload(yt)
             return
         }
         Downloader.setReferer(finder.currentPageURL, for: url)
@@ -2313,6 +2354,8 @@ struct DownloadView: View {
         if let yt = LinkRouter.youtubeID(dl.url) {
             YouTubeDownloadSheet(videoId: yt, embedded: true)
                 .environmentObject(state)
+                .navigationTitle("YouTube डाउनलोड")
+                .navigationBarTitleDisplayMode(.inline)
         } else {
             standardDownloadBody
         }

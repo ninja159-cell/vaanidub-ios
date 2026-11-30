@@ -14,6 +14,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -26,8 +28,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,10 +44,13 @@ fun HomeScreen(
     onGoRoute: (Route) -> Unit,
     onSwitchTab: (AppTab) -> Unit,
     onOpenFile: (Uri) -> Unit,
+    onChooseYouTube: (String) -> Unit = {},
     onDownloadYouTube: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var link by remember { mutableStateOf("") }
+    val detectedYtId = remember(link) { LinkRouter.normalize(link)?.let { LinkRouter.youtubeId(it) } }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(onOpenFile)
     }
@@ -220,7 +227,12 @@ fun HomeScreen(
         }
 
         // Paste link card (Play/Dub OR Download directly)
-        Surface(shape = RoundedCornerShape(16.dp), color = VdColors.CardBg, modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = VdColors.CardBg,
+            border = if (detectedYtId != null) BorderStroke(1.dp, VdColors.Accent.copy(alpha = 0.55f)) else null,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("लिंक पेस्ट करें (YouTube / वेब / वीडियो लिंक)", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 OutlinedTextField(
@@ -229,15 +241,51 @@ fun HomeScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = { Text("https://youtube.com/... या वीडियो लिंक") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = {
+                        LinkRouter.normalize(link)?.let { normalized ->
+                            val ytId = LinkRouter.youtubeId(normalized)
+                            if (ytId != null) onChooseYouTube(ytId) else onGoRoute(LinkRouter.route(normalized))
+                        }
+                    }),
+                    trailingIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (link.isNotEmpty()) {
+                                IconButton(onClick = { link = "" }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Filled.Close, "साफ़ करें", tint = VdColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { link = it }
+                                },
+                                modifier = Modifier.size(38.dp),
+                            ) {
+                                Icon(Icons.Filled.ContentPaste, "पेस्ट करें", tint = VdColors.Accent, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    },
                 )
+                if (detectedYtId != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Filled.SmartDisplay, null, tint = VdColors.Accent, modifier = Modifier.size(16.dp))
+                        Text("YouTube लिंक — विकल्प चुनें:", color = VdColors.Accent, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
-                        onClick = { LinkRouter.normalize(link)?.let { onGoRoute(LinkRouter.route(it)) } },
+                        onClick = {
+                            LinkRouter.normalize(link)?.let { normalized ->
+                                onGoRoute(LinkRouter.route(normalized))
+                            }
+                        },
                         enabled = link.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                     ) {
-                        Text("चलाओ और डब करो", fontWeight = FontWeight.Bold)
+                        Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("देखें और डब करें", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -251,10 +299,12 @@ fun HomeScreen(
                             }
                         },
                         enabled = link.isNotBlank(),
+                        border = BorderStroke(1.dp, if (detectedYtId != null) VdColors.Accent else VdColors.Border),
+                        modifier = if (detectedYtId != null) Modifier.weight(1f).heightIn(min = 46.dp) else Modifier.heightIn(min = 46.dp),
                     ) {
-                        Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.Download, null, tint = VdColors.Accent, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("डाउनलोड")
+                        Text("डाउनलोड", fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
                     }
                 }
             }
@@ -367,14 +417,18 @@ fun MyVideosScreen(
     onOpenVideo: (source: String, title: String) -> Unit,
     onOpenFile: (Uri) -> Unit,
     onNotify: (String) -> Unit,
+    onChooseYouTube: (String) -> Unit = {},
+    onOpenYouTube: (String) -> Unit = {},
     onDownloadYouTube: (String) -> Unit = {},
     onDownloadUrl: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var items by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var showLinkBar by remember { mutableStateOf(false) }
     var linkInput by remember { mutableStateOf("") }
+    val detectedBarYtId = remember(linkInput) { LinkRouter.normalize(linkInput)?.let { LinkRouter.youtubeId(it) } }
     val downloads by VideoDownloadManager.downloads.collectAsState()
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -425,34 +479,88 @@ fun MyVideosScreen(
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = VdColors.CardBg,
-                border = BorderStroke(1.dp, VdColors.Border),
+                border = BorderStroke(1.dp, if (detectedBarYtId != null) VdColors.Accent.copy(alpha = 0.6f) else VdColors.Border),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             ) {
-                Row(
-                    Modifier.padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = linkInput,
-                        onValueChange = { linkInput = it },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        placeholder = { Text("YouTube या वीडियो लिंक पेस्ट करें", fontSize = 12.5.sp) },
-                        textStyle = LocalTextStyle.current.copy(fontSize = 13.sp, color = Color.White),
-                    )
-                    Button(
-                        onClick = {
-                            val normalized = LinkRouter.normalize(linkInput) ?: return@Button
-                            val ytId = LinkRouter.youtubeId(normalized)
-                            linkInput = ""
-                            showLinkBar = false
-                            if (ytId != null) onDownloadYouTube(ytId) else onDownloadUrl(normalized)
-                        },
-                        enabled = linkInput.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("डाउनलोड", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        OutlinedTextField(
+                            value = linkInput,
+                            onValueChange = { linkInput = it },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("YouTube या वीडियो लिंक पेस्ट करें", fontSize = 12.5.sp) },
+                            textStyle = LocalTextStyle.current.copy(fontSize = 13.sp, color = Color.White),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(onGo = {
+                                val normalized = LinkRouter.normalize(linkInput) ?: return@KeyboardActions
+                                val ytId = LinkRouter.youtubeId(normalized)
+                                linkInput = ""
+                                showLinkBar = false
+                                if (ytId != null) onChooseYouTube(ytId) else onDownloadUrl(normalized)
+                            }),
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { linkInput = it }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(Icons.Filled.ContentPaste, "पेस्ट", tint = VdColors.Accent, modifier = Modifier.size(18.dp))
+                                }
+                            },
+                        )
+                        if (detectedBarYtId == null) {
+                            Button(
+                                onClick = {
+                                    val normalized = LinkRouter.normalize(linkInput) ?: return@Button
+                                    val ytId = LinkRouter.youtubeId(normalized)
+                                    linkInput = ""
+                                    showLinkBar = false
+                                    if (ytId != null) onDownloadYouTube(ytId) else onDownloadUrl(normalized)
+                                },
+                                enabled = linkInput.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                            ) {
+                                Text("डाउनलोड", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+
+                    if (detectedBarYtId != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = {
+                                    val id = detectedBarYtId
+                                    linkInput = ""
+                                    showLinkBar = false
+                                    onOpenYouTube(id)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("देखें और डब करें", fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val id = detectedBarYtId
+                                    linkInput = ""
+                                    showLinkBar = false
+                                    onDownloadYouTube(id)
+                                },
+                                border = BorderStroke(1.dp, VdColors.Accent),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.Download, null, tint = VdColors.Accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("डाउनलोड", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.5.sp, maxLines = 1)
+                            }
+                        }
                     }
                 }
             }

@@ -150,7 +150,7 @@ struct SettingsView: View {
                 }
 
                 Section("बारे में") {
-                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.1")
+                    LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.2")
                         .listRowBackground(Theme.card)
                     Text("टेक्स्ट सबटाइटल वाले वीडियो तुरंत सबटाइटल से डब होते हैं। स्क्रीन पर लिखे (hardsub / PGS / VobSub) सबटाइटल फोन पर ही Apple Vision OCR से पढ़े जाते हैं। बाकी वीडियो Whisper से सुनकर, Apple Translation से अनुवाद करके, ऑन-डिवाइस न्यूरल या iPhone आवाज़ों में बोले जाते हैं।")
                         .font(.footnote)

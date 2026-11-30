@@ -712,6 +712,7 @@ fun WebBrowserScreen(
     showBackButton: Boolean,
     onBack: () -> Unit,
     onGoRoute: (Route) -> Unit,
+    onChooseYouTube: (String) -> Unit = {},
     onQuickOpenFile: () -> Unit,
     onQuickMyVideos: () -> Unit,
     onQuickHome: () -> Unit,
@@ -819,7 +820,14 @@ fun WebBrowserScreen(
                         placeholder = { Text("वेबसाइट या लिंक लिखें", fontSize = 13.sp) },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = {
-                            LinkRouter.normalize(addressText)?.let { session.loadUrl(it) }
+                            LinkRouter.normalize(addressText)?.let { normalized ->
+                                val ytId = LinkRouter.youtubeId(normalized)
+                                if (ytId != null) {
+                                    onChooseYouTube(ytId)
+                                } else {
+                                    session.loadUrl(normalized)
+                                }
+                            }
                         }),
                     )
                     IconButton(onClick = { session.reload() }, modifier = Modifier.size(36.dp)) {

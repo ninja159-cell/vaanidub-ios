@@ -684,18 +684,27 @@ struct YouTubeDownloadSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var ctrl: YouTubeDownloadController
     var embedded: Bool = false
+    var onDismissOverlay: (() -> Void)? = nil
 
-    init(videoId: String, embedded: Bool = false) {
+    init(videoId: String, embedded: Bool = false, onDismissOverlay: (() -> Void)? = nil) {
         _ctrl = StateObject(wrappedValue: YouTubeDownloadController(videoId: videoId))
         self.embedded = embedded
+        self.onDismissOverlay = onDismissOverlay
+    }
+
+    private func closeSheet() {
+        ctrl.cancel()
+        if let onDismissOverlay {
+            onDismissOverlay()
+        } else if !embedded {
+            dismiss()
+        }
     }
 
     var body: some View {
         Group {
             if embedded {
                 contentBody
-                    .navigationTitle("YouTube डाउनलोड")
-                    .navigationBarTitleDisplayMode(.inline)
             } else {
                 NavigationStack {
                     contentBody
@@ -704,8 +713,7 @@ struct YouTubeDownloadSheet: View {
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button("बंद करें") {
-                                    ctrl.cancel()
-                                    dismiss()
+                                    closeSheet()
                                 }
                             }
                         }
@@ -884,7 +892,7 @@ struct YouTubeDownloadSheet: View {
                                 HStack(spacing: 10) {
                                     if let first = ctrl.savedFiles.first {
                                         Button {
-                                            if !embedded { dismiss() }
+                                            if let onDismissOverlay { onDismissOverlay() } else if !embedded { dismiss() }
                                             state.selectedTab = .videos
                                             state.path.append(.local(first))
                                         } label: {
@@ -897,7 +905,8 @@ struct YouTubeDownloadSheet: View {
                                         .foregroundStyle(Theme.onAccent)
                                     }
                                     Button("मेरी वीडियो") {
-                                        if !embedded { dismiss() }
+                                        if let onDismissOverlay { onDismissOverlay() } else if !embedded { dismiss() }
+                                        state.path.removeAll()
                                         state.selectedTab = .videos
                                     }
                                     .buttonStyle(.bordered)
@@ -948,7 +957,7 @@ struct YouTubeDownloadSheet: View {
                 .tint(Theme.accent)
 
                 Button("YouTube प्लेयर में खोलें") {
-                    if !embedded { dismiss() }
+                    if let onDismissOverlay { onDismissOverlay() } else if !embedded { dismiss() }
                     state.path.append(.youtube(ctrl.videoId))
                 }
                 .buttonStyle(.borderedProminent)
@@ -959,5 +968,178 @@ struct YouTubeDownloadSheet: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+// MARK: - Non-Modal Top-Level Overlays (Always Above WebView / YouTube, Never Pauses Video)
+
+/// Two-choice overlay shown when a YouTube link is entered, pasted, or shared in:
+/// "देखें और डब करें" or "डाउनलोड".
+struct YouTubeChoiceOverlay: View {
+    let videoId: String
+    let onWatchAndDub: () -> Void
+    let onDownload: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.48)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    VDHaptics.tap()
+                    onDismiss()
+                }
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("YouTube लिंक")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text("आप क्या करना चाहते हैं?")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                    Spacer()
+                    Button {
+                        VDHaptics.tap()
+                        onDismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+
+                Button {
+                    VDHaptics.tap()
+                    onWatchAndDub()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "play.fill")
+                            .font(.headline)
+                        Text("देखें और डब करें")
+                            .font(.headline)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .foregroundStyle(Theme.onAccent)
+
+                Button {
+                    VDHaptics.tap()
+                    onDownload()
+                } label: {
+                    VStack(spacing: 2) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.headline)
+                            Text("डाउनलोड")
+                                .font(.headline)
+                        }
+                        Text("वीडियो+ऑडियो · सिर्फ़ वीडियो · सिर्फ़ ऑडियो · अलग-अलग")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .padding(.vertical, 4)
+                    .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.2)
+                    )
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(18)
+            .frame(maxWidth: 460)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Theme.card)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.65), radius: 20, y: 6)
+            )
+            .padding(.horizontal, 14)
+            .padding(.bottom, 16)
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// Non-modal in-window bottom sheet overlay for the 4-mode YouTube downloader.
+/// Renders directly inside RootView's top ZStack so it ALWAYS floats above any WKWebView/YouTube
+/// player (inline or fullscreen) and NEVER triggers UIKit modal presentation that pauses video playback.
+struct YouTubeDownloadOverlay: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let videoId: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let maxH = min(max(320, geo.size.height - geo.safeAreaInsets.top - 24), 700)
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.5)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        VDHaptics.tap()
+                        onDismiss()
+                    }
+
+                VStack(spacing: 0) {
+                    // Sticky header
+                    HStack(spacing: 10) {
+                        Label("YouTube डाउनलोड", systemImage: "arrow.down.circle.fill")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button("बंद करें") {
+                            VDHaptics.tap()
+                            onDismiss()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                        .frame(minHeight: 44)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .background(Theme.card)
+
+                    Divider().background(Theme.border)
+
+                    YouTubeDownloadSheet(videoId: videoId, embedded: true, onDismissOverlay: onDismiss)
+                        .id(videoId)
+                        .environmentObject(state)
+                }
+                .frame(maxWidth: 540)
+                .frame(maxHeight: maxH)
+                .background(Theme.deep)
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.65), radius: 22, y: 6)
+                .padding(.horizontal, 8)
+                .padding(.bottom, max(8, geo.safeAreaInsets.bottom))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .preferredColorScheme(.dark)
     }
 }

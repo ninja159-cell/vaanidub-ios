@@ -51,7 +51,10 @@ struct MyVideosView: View {
     @State private var showPhotoPicker = false
     @State private var importing = false
     @State private var shareItem: ShareableURL?
-    @State private var ytDownloadID: String?
+
+    private var detectedLinkYouTubeID: String? {
+        LinkRouter.normalize(downloadLink).flatMap(LinkRouter.youtubeID)
+    }
 
     // Optional live camera-roll recordings section when Photo Library access is granted
     @State private var photoAuth: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -149,15 +152,6 @@ struct MyVideosView: View {
         }
         .sheet(item: $shareItem) { item in
             ActivityShareSheet(items: [item.url])
-        }
-        .sheet(isPresented: Binding(
-            get: { ytDownloadID != nil },
-            set: { if !$0 { ytDownloadID = nil } }
-        )) {
-            if let vid = ytDownloadID {
-                YouTubeDownloadSheet(videoId: vid)
-                    .environmentObject(state)
-            }
         }
         .onAppear {
             reload()
@@ -305,43 +299,78 @@ struct MyVideosView: View {
     }
 
     private var linkDownloadBar: some View {
-        HStack(spacing: 8) {
-            TextField("YouTube, MP4, MKV या M3U8 लिंक…", text: $downloadLink)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .submitLabel(.go)
-                .focused($downloadFocused)
-                .onSubmit(startLinkDownload)
-                .font(.footnote)
-                .foregroundStyle(.white)
-            Button {
-                if let s = UIPasteboard.general.string { downloadLink = s }
-            } label: {
-                Image(systemName: "doc.on.clipboard")
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 40, height: 40)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("YouTube, MP4, MKV या M3U8 लिंक…", text: $downloadLink)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .focused($downloadFocused)
+                    .onSubmit(submitLinkFromBar)
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                Button {
+                    if let s = UIPasteboard.general.string { downloadLink = s }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 40, height: 40)
+                }
+                if detectedLinkYouTubeID == nil {
+                    Button(action: startLinkDownload) {
+                        Text("डाउनलोड")
+                            .font(.footnote.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            .background(
+                                downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? Theme.elevated : Theme.accent,
+                                in: RoundedRectangle(cornerRadius: 9)
+                            )
+                            .foregroundStyle(
+                                downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? .white.opacity(0.5) : Theme.onAccent
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
-            Button(action: startLinkDownload) {
-                Text("डाउनलोड")
-                    .font(.footnote.weight(.bold))
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 38)
-                    .background(
-                        downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? Theme.elevated : Theme.accent,
-                        in: RoundedRectangle(cornerRadius: 9)
-                    )
-                    .foregroundStyle(
-                        downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? .white.opacity(0.5) : Theme.onAccent
-                    )
+
+            if let yt = detectedLinkYouTubeID {
+                HStack(spacing: 8) {
+                    Button {
+                        downloadFocused = false
+                        downloadLink = ""
+                        showLinkSheet = false
+                        state.openYouTubePlayer(yt)
+                    } label: {
+                        Label("देखें और डब करें", systemImage: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    .foregroundStyle(Theme.onAccent)
+
+                    Button {
+                        downloadFocused = false
+                        downloadLink = ""
+                        showLinkSheet = false
+                        state.presentYouTubeDownload(yt)
+                    } label: {
+                        Label("डाउनलोड", systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(downloadLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
     }
 
@@ -611,6 +640,23 @@ struct MyVideosView: View {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
 
+    private func submitLinkFromBar() {
+        downloadFocused = false
+        let raw = downloadLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        guard let url = LinkRouter.normalize(raw) else {
+            state.banner = "यह लिंक समझ नहीं आया। पूरा लिंक डालें (https://…)"
+            return
+        }
+        downloadLink = ""
+        showLinkSheet = false
+        if let yt = LinkRouter.youtubeID(url) {
+            state.presentYouTubeChoice(yt)
+            return
+        }
+        state.path.append(.download(url))
+    }
+
     private func startLinkDownload() {
         downloadFocused = false
         let raw = downloadLink.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -622,7 +668,7 @@ struct MyVideosView: View {
         downloadLink = ""
         showLinkSheet = false
         if let yt = LinkRouter.youtubeID(url) {
-            ytDownloadID = yt
+            state.presentYouTubeDownload(yt)
             return
         }
         state.path.append(.download(url))

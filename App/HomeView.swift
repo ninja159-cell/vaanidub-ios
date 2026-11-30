@@ -23,34 +23,65 @@ struct RootView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $state.path) {
-            TabView(selection: $state.selectedTab) {
-                HomeView()
-                    .tabItem { Label("होम", systemImage: "house.fill") }
-                    .tag(AppTab.home)
+        ZStack {
+            NavigationStack(path: $state.path) {
+                TabView(selection: $state.selectedTab) {
+                    HomeView()
+                        .tabItem { Label("होम", systemImage: "house.fill") }
+                        .tag(AppTab.home)
 
-                MyVideosView()
-                    .tabItem { Label("मेरी वीडियो", systemImage: "film.stack.fill") }
-                    .tag(AppTab.videos)
+                    MyVideosView()
+                        .tabItem { Label("मेरी वीडियो", systemImage: "film.stack.fill") }
+                        .tag(AppTab.videos)
 
-                WebTabView()
-                    .tabItem { Label("वेब", systemImage: "globe") }
-                    .tag(AppTab.web)
+                    WebTabView()
+                        .tabItem { Label("वेब", systemImage: "globe") }
+                        .tag(AppTab.web)
 
-                SettingsView()
-                    .tabItem { Label("सेटिंग", systemImage: "gearshape.fill") }
-                    .tag(AppTab.settings)
-            }
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .local(let url): UniversalPlayerView(url: url).id(url)
-                case .youtube(let id): YouTubeDubView(videoId: id).id(id)
-                case .web(let url): WebBrowserView(url: url).id(url)
-                case .download(let url): DownloadView(url: url).id(url)
+                    SettingsView()
+                        .tabItem { Label("सेटिंग", systemImage: "gearshape.fill") }
+                        .tag(AppTab.settings)
+                }
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: Route.self) { route in
+                    switch route {
+                    case .local(let url): UniversalPlayerView(url: url).id(url)
+                    case .youtube(let id): YouTubeDubView(videoId: id).id(id)
+                    case .web(let url): WebBrowserView(url: url).id(url)
+                    case .download(let url): DownloadView(url: url).id(url)
+                    }
                 }
             }
+
+            if let choiceVid = state.pendingYouTubeChoiceID {
+                YouTubeChoiceOverlay(
+                    videoId: choiceVid,
+                    onWatchAndDub: {
+                        state.openYouTubePlayer(choiceVid)
+                    },
+                    onDownload: {
+                        state.presentYouTubeDownload(choiceVid)
+                    },
+                    onDismiss: {
+                        state.pendingYouTubeChoiceID = nil
+                    }
+                )
+                .zIndex(1000)
+            }
+
+            if let dlVid = state.activeYouTubeDownloadID {
+                YouTubeDownloadOverlay(
+                    videoId: dlVid,
+                    onDismiss: {
+                        state.activeYouTubeDownloadID = nil
+                    }
+                )
+                .environmentObject(state)
+                .zIndex(1001)
+            }
         }
+        .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.85), value: state.pendingYouTubeChoiceID)
+        .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.85), value: state.activeYouTubeDownloadID)
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
         .task {
@@ -75,8 +106,11 @@ struct HomeView: View {
     @State private var pickingPhotos = false
     @State private var importingPhotos = false
     @State private var recent: [URL] = []
-    @State private var ytDownloadID: String?
     @FocusState private var linkFocused: Bool
+
+    private var detectedYouTubeID: String? {
+        LinkRouter.normalize(link).flatMap(LinkRouter.youtubeID)
+    }
 
     private struct ContinueWatchingItem: Identifiable {
         var id: URL { url }
@@ -127,15 +161,6 @@ struct HomeView: View {
                 }
             } onStartImport: {
                 importingPhotos = true
-            }
-        }
-        .sheet(isPresented: Binding(
-            get: { ytDownloadID != nil },
-            set: { if !$0 { ytDownloadID = nil } }
-        )) {
-            if let vid = ytDownloadID {
-                YouTubeDownloadSheet(videoId: vid)
-                    .environmentObject(state)
             }
         }
         .onAppear {
@@ -331,7 +356,7 @@ struct HomeView: View {
                     .submitLabel(.go)
                     .focused($linkFocused)
                     .foregroundStyle(.white)
-                    .onSubmit(go)
+                    .onSubmit(submitLink)
 
                 if !link.isEmpty {
                     Button { link = "" } label: {
@@ -355,14 +380,27 @@ struct HomeView: View {
             .padding(.trailing, 6)
             .frame(minHeight: 48)
             .background(Theme.deep, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.border, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(detectedYouTubeID != nil ? Theme.accent.opacity(0.6) : Theme.border, lineWidth: 1))
+
+            if detectedYouTubeID != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Theme.accent)
+                    Text("YouTube लिंक — विकल्प चुनें:")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
 
             HStack(spacing: 10) {
-                Button(action: go) {
+                Button(action: goWatchAndDub) {
                     HStack(spacing: 6) {
                         Image(systemName: "play.fill")
-                        Text("चलाओ और डब करो")
+                        Text("देखें और डब करें")
                             .fontWeight(.bold)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .frame(maxWidth: .infinity, minHeight: 46)
                 }
@@ -373,12 +411,13 @@ struct HomeView: View {
 
                 Button(action: downloadDirect) {
                     HStack(spacing: 5) {
-                        Image(systemName: "arrow.down.circle")
+                        Image(systemName: "arrow.down.circle.fill")
                         Text("डाउनलोड")
-                            .fontWeight(.semibold)
+                            .fontWeight(.bold)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 46)
+                    .padding(.horizontal, detectedYouTubeID != nil ? 6 : 12)
+                    .frame(maxWidth: detectedYouTubeID != nil ? .infinity : nil, minHeight: 46)
                 }
                 .buttonStyle(.bordered)
                 .tint(Theme.accent)
@@ -476,9 +515,30 @@ struct HomeView: View {
         .background(Theme.card.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func go() {
+    private func submitLink() {
         linkFocused = false
-        state.open(link: link)
+        guard let url = LinkRouter.normalize(link) else {
+            state.banner = "यह लिंक समझ नहीं आया। पूरा लिंक डालें (https://…)"
+            return
+        }
+        if let yt = LinkRouter.youtubeID(url) {
+            state.presentYouTubeChoice(yt)
+            return
+        }
+        if let r = LinkRouter.route(for: url) { state.path.append(r) }
+    }
+
+    private func goWatchAndDub() {
+        linkFocused = false
+        guard let url = LinkRouter.normalize(link) else {
+            state.banner = "यह लिंक समझ नहीं आया। पूरा लिंक डालें (https://…)"
+            return
+        }
+        if let yt = LinkRouter.youtubeID(url) {
+            state.openYouTubePlayer(yt)
+            return
+        }
+        if let r = LinkRouter.route(for: url) { state.path.append(r) }
     }
 
     private func downloadDirect() {
@@ -488,7 +548,7 @@ struct HomeView: View {
             return
         }
         if let yt = LinkRouter.youtubeID(url) {
-            ytDownloadID = yt
+            state.presentYouTubeDownload(yt)
             return
         }
         state.path.append(.download(url))

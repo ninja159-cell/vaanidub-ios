@@ -1089,7 +1089,6 @@ struct FullscreenAssistantOrb: View {
                 quickActionChip(title: "डाउनलोड", icon: "arrow.down.circle") {
                     if let onQuickDownload {
                         panelOpen = false
-                        onCloseFullScreen()
                         onQuickDownload()
                     } else {
                         runQuickNavigation {
