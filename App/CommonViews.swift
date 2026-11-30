@@ -125,6 +125,23 @@ struct ScreenSubtitlesHintPill: View {
     }
 }
 
+/// Isolated live caption observer so caption updates never invalidate the parent player or orb tree.
+struct LiveCaptionOverlay: View {
+    @ObservedObject var engine: DubEngine
+    let mode: CaptionDisplayMode
+    let dubEnabled: Bool
+    var bottomPadding: CGFloat = 26
+
+    var body: some View {
+        CaptionOverlayView(
+            line: engine.current,
+            mode: mode,
+            dubEnabled: dubEnabled,
+            bottomPadding: bottomPadding
+        )
+    }
+}
+
 /// Fullscreen & overlay caption banner supporting अनुवाद / मूल / दोनों / बंद and SDH tag-only lines.
 struct CaptionOverlayView: View {
     let line: DubLine?
@@ -503,11 +520,24 @@ struct LanguageMenu: View {
     }
 }
 
+/// Haptic feedback helper for orb controls & toggles.
+@MainActor
+enum VDHaptics {
+    private static let light = UIImpactFeedbackGenerator(style: .light)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let selection = UISelectionFeedbackGenerator()
+
+    static func tap() { light.impactOccurred() }
+    static func snap() { medium.impactOccurred() }
+    static func select() { selection.selectionChanged() }
+}
+
 /// Draggable, semi-transparent floating assistant orb + full-featured scrollable control panel for
 /// fullscreen playback across Local, Universal (VLC), Web, and YouTube players.
 /// Fits cleanly within any portrait or landscape screen height with a sticky header and its own ScrollView.
 struct FullscreenAssistantOrb: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var controlsVisible: Bool
     @Binding var panelOpen: Bool
@@ -556,10 +586,25 @@ struct FullscreenAssistantOrb: View {
     @State private var dockedLeading = false
     @State private var verticalFraction: CGFloat = 0.44
     @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var cachedVoices: [AVSpeechSynthesisVoice] = []
+    @State private var cachedVoicesLang: DubLanguage?
 
     private static let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     private var isShown: Bool { controlsVisible || panelOpen }
+
+    private var panelSpring: Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.14)
+            : .interactiveSpring(response: 0.35, dampingFraction: 0.85, blendDuration: 0.12)
+    }
+
+    private var snapSpring: Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.14)
+            : .interactiveSpring(response: 0.35, dampingFraction: 0.85)
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -569,21 +614,23 @@ struct FullscreenAssistantOrb: View {
             let safeBottom = geo.safeAreaInsets.bottom
             let safeLeading = geo.safeAreaInsets.leading
             let safeTrailing = geo.safeAreaInsets.trailing
-            let minY = max(52, safeTop + 44)
-            let maxY = max(minY, h - max(64, safeBottom + 56))
+            let minY = max(56, safeTop + 48)
+            let maxY = max(minY, h - max(68, safeBottom + 60))
             let clampedY = min(max(h * verticalFraction + dragOffset.height, minY), maxY)
 
-            let availW = max(240, w - safeLeading - safeTrailing - 24)
+            let availW = max(248, w - safeLeading - safeTrailing - 24)
             let availH = max(200, h - safeTop - safeBottom - 20)
-            let panelWidth = min(336, availW)
+            let panelWidth = min(344, availW)
             let panelMaxHeight = min(620, availH)
 
             ZStack {
                 if panelOpen {
-                    Color.black.opacity(0.36)
+                    Color.black.opacity(0.38)
                         .ignoresSafeArea()
+                        .transition(.opacity)
                         .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.18)) {
+                            VDHaptics.tap()
+                            withAnimation(panelSpring) {
                                 panelOpen = false
                             }
                             onInteract()
@@ -592,7 +639,13 @@ struct FullscreenAssistantOrb: View {
                     HStack(spacing: 0) {
                         if !dockedLeading { Spacer(minLength: 0) }
                         fullPanel(width: panelWidth, maxHeight: panelMaxHeight)
-                            .transition(.move(edge: dockedLeading ? .leading : .trailing).combined(with: .opacity))
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .move(edge: dockedLeading ? .leading : .trailing)
+                                        .combined(with: .opacity)
+                                        .combined(with: .scale(scale: 0.96, anchor: dockedLeading ? .leading : .trailing))
+                            )
                         if dockedLeading { Spacer(minLength: 0) }
                     }
                     .padding(.leading, max(12, safeLeading + 8))
@@ -602,63 +655,97 @@ struct FullscreenAssistantOrb: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 } else {
                     ZStack(alignment: dockedLeading ? .topLeading : .topTrailing) {
-                        orbButton(containerWidth: w, containerHeight: h)
+                        orbButton(containerWidth: w, containerHeight: h, minY: minY, maxY: maxY)
                             .padding(.leading, dockedLeading ? max(14, safeLeading + 10) : 0)
                             .padding(.trailing, dockedLeading ? 0 : max(14, safeTrailing + 10))
-                            .offset(x: dragOffset.width, y: clampedY - 23)
+                            .offset(x: dragOffset.width, y: clampedY - 26)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dockedLeading ? .topLeading : .topTrailing)
+                    .transition(.opacity)
                 }
             }
+            .animation(panelSpring, value: panelOpen)
             .onChange(of: geo.size) { _, _ in
                 // Clear any in-flight drag offset so the orb is never stuck off-screen after rotation.
                 dragOffset = .zero
+                isDragging = false
                 verticalFraction = min(max(verticalFraction, 0.16), 0.82)
             }
         }
         .opacity(isShown ? 1 : 0)
         .allowsHitTesting(isShown)
-        .animation(.easeOut(duration: 0.18), value: isShown)
+        .animation(reduceMotion ? .linear(duration: 0.1) : .easeOut(duration: 0.18), value: isShown)
+        .onAppear { refreshVoiceCacheIfNeeded() }
+        .onChange(of: dubLanguage) { _, _ in refreshVoiceCacheIfNeeded() }
     }
 
-    private func orbButton(containerWidth: CGFloat, containerHeight: CGFloat) -> some View {
+    private func refreshVoiceCacheIfNeeded() {
+        guard cachedVoicesLang != dubLanguage else { return }
+        cachedVoicesLang = dubLanguage
+        let lang = dubLanguage
+        Task { @MainActor in
+            let list = await Task.detached(priority: .utility) {
+                VoiceCatalog.voices(for: lang)
+            }.value
+            if cachedVoicesLang == lang {
+                cachedVoices = list
+            }
+        }
+    }
+
+    private func orbButton(containerWidth: CGFloat, containerHeight: CGFloat, minY: CGFloat, maxY: CGFloat) -> some View {
         Button {
+            guard !isDragging else { return }
+            VDHaptics.tap()
             onInteract()
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(panelSpring) {
                 panelOpen = true
             }
         } label: {
             ZStack {
                 Circle()
-                    .fill(Theme.deep.opacity(0.84))
+                    .fill(Theme.deep.opacity(0.88))
                     .overlay(
                         Circle()
-                            .strokeBorder(dubEnabled ? Theme.accent : Color.white.opacity(0.45), lineWidth: 1.8)
+                            .strokeBorder(dubEnabled ? Theme.accent : Color.white.opacity(0.45), lineWidth: 2.0)
                     )
-                    .shadow(color: .black.opacity(0.5), radius: 8)
+                    .shadow(color: dubEnabled ? Theme.accent.opacity(0.32) : .black.opacity(0.5), radius: isDragging ? 12 : 8)
 
                 Image(systemName: dubEnabled ? "waveform" : "waveform.slash")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(dubEnabled ? Theme.accent : .white.opacity(0.85))
             }
-            .frame(width: 46, height: 46)
+            .frame(width: 52, height: 52)
+            .scaleEffect(isDragging && !reduceMotion ? 1.08 : 1.0)
+            .animation(reduceMotion ? nil : .interactiveSpring(response: 0.25, dampingFraction: 0.8), value: isDragging)
+            .contentShape(Circle().inset(by: -6))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("VaaniDub नियंत्रण पैनल")
         .simultaneousGesture(
             DragGesture(minimumDistance: 8)
                 .onChanged { val in
                     guard !panelOpen else { return }
+                    if !isDragging { isDragging = true }
                     onInteract()
                     dragOffset = val.translation
                 }
                 .onEnded { val in
                     guard !panelOpen else { return }
-                    let newY = (containerHeight * verticalFraction + val.translation.height) / max(containerHeight, 1)
-                    let endX = dockedLeading ? (36 + val.translation.width) : (containerWidth - 36 + val.translation.width)
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        verticalFraction = min(max(newY, 0.16), 0.82)
-                        dockedLeading = endX < containerWidth * 0.5
+                    // Velocity-aware edge snapping using predictedEndTranslation
+                    let pred = val.predictedEndTranslation
+                    let curStartX: CGFloat = dockedLeading ? 40 : (containerWidth - 40)
+                    let predictedX = curStartX + pred.width
+                    let predictedY = min(max(containerHeight * verticalFraction + pred.height * 0.65, minY), maxY)
+                    let nextFrac = predictedY / max(containerHeight, 1)
+                    let nextLeading = predictedX < containerWidth * 0.5
+
+                    VDHaptics.snap()
+                    withAnimation(snapSpring) {
+                        verticalFraction = min(max(nextFrac, 0.16), 0.82)
+                        dockedLeading = nextLeading
                         dragOffset = .zero
+                        isDragging = false
                     }
                     onInteract()
                 }
@@ -667,7 +754,7 @@ struct FullscreenAssistantOrb: View {
 
     private func fullPanel(width: CGFloat, maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
-            // Sticky Header (always visible while body scrolls)
+            // Sticky Header (always visible while body scrolls smoothly at 60 fps)
             HStack(spacing: 8) {
                 Label("VaaniDub", systemImage: "sparkles")
                     .font(.subheadline.weight(.bold))
@@ -680,27 +767,28 @@ struct FullscreenAssistantOrb: View {
                 Spacer(minLength: 4)
 
                 Button {
+                    VDHaptics.tap()
                     onInteract()
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    withAnimation(panelSpring) {
                         panelOpen = false
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(width: 40, height: 40)
+                        .foregroundStyle(.white.opacity(0.82))
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close panel")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Theme.deep.opacity(0.96))
+            .padding(.vertical, 6)
+            .background(Theme.deep.opacity(0.98))
 
             Divider().background(Theme.border)
 
-            // Scrollable Body containing ALL app controls (split into focused section builders)
+            // Smooth 60 fps Scrollable Body containing ALL app controls
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 14) {
                     statusAndHintSection
@@ -717,19 +805,20 @@ struct FullscreenAssistantOrb: View {
                 }
                 .padding(14)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .frame(width: width)
         .frame(maxHeight: maxHeight)
         .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Theme.card.opacity(0.96))
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Theme.card.opacity(0.97))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1)
                 )
                 .shadow(color: .black.opacity(0.6), radius: 16, y: 4)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     @ViewBuilder
@@ -851,7 +940,7 @@ struct FullscreenAssistantOrb: View {
     private var voiceSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader("आवाज़ (Voice)")
-            let voices = VoiceCatalog.voices(for: dubLanguage)
+            let voices = cachedVoices
             let packs = dubLanguage == .hi ? VoiceLibrary.usablePacks : []
             let currentVoiceID = state.voiceIDs[dubLanguage.rawValue] ?? ""
 
@@ -1082,24 +1171,25 @@ struct FullscreenAssistantOrb: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(.white.opacity(0.55))
         }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 40)
-        .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 9))
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func panelChip(title: String, active: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button {
             guard !disabled else { return }
+            VDHaptics.select()
             onInteract()
             action()
         } label: {
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .padding(.horizontal, 7)
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .background(active ? Theme.accent : Theme.elevated, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(active ? Theme.accent : Theme.elevated, in: RoundedRectangle(cornerRadius: 9))
                 .foregroundStyle(disabled ? .white.opacity(0.32) : (active ? Theme.onAccent : .white))
         }
         .buttonStyle(.plain)
@@ -1107,20 +1197,23 @@ struct FullscreenAssistantOrb: View {
     }
 
     private func quickActionChip(title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            VDHaptics.tap()
+            action()
+        } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.accent)
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 40)
-            .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 9))
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
     }

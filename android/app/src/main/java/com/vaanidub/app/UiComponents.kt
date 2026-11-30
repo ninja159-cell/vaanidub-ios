@@ -1,7 +1,18 @@
 package com.vaanidub.app
 
 import android.app.Activity
+import android.provider.Settings
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,11 +33,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -37,6 +52,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -387,38 +405,97 @@ fun FullscreenAssistantOrb(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val animScope = rememberCoroutineScope()
+
+    val reduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+
+    // Load voice options off the main thread so opening the orb panel never triggers StrictMode disk reads
+    val targetLang = prefs.target
+    var voiceOptions by remember { mutableStateOf<List<Pair<String, String>>>(listOf("" to "अपने आप (सबसे अच्छी)")) }
+    LaunchedEffect(targetLang, prefs.voiceVersion) {
+        voiceOptions = withContext(Dispatchers.IO) {
+            val packs = VoiceLibrary.usablePacks(context, targetLang)
+            val sysVoices = SystemTts.voices(targetLang)
+            buildList {
+                add("" to "अपने आप (सबसे अच्छी)")
+                packs.forEach { p -> p.speakersFor(targetLang).forEach { sp -> add(sp.id to sp.title) } }
+                sysVoices.forEach { v -> add("sys:${v.name}" to SystemTts.label(v)) }
+            }
+        }
+    }
+
     var dockedLeft by remember { mutableStateOf(false) }
     var verticalFrac by remember { mutableFloatStateOf(0.42f) }
-    var dragX by remember { mutableFloatStateOf(0f) }
-    var dragY by remember { mutableFloatStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+    val orbXAnim = remember { Animatable(0f) }
+    val orbYAnim = remember { Animatable(0f) }
+    var orbInitialized by remember { mutableStateOf(false) }
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val wPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
         val hPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
-        val orbPx = with(density) { 48.dp.toPx() }
+        val orbPx = with(density) { 52.dp.toPx() }
         val marginPx = with(density) { 14.dp.toPx() }
+        val minY = marginPx * 2.5f
+        val maxY = (hPx - orbPx - marginPx * 2.5f).coerceAtLeast(minY)
+        val targetX = if (dockedLeft) marginPx else (wPx - orbPx - marginPx).coerceAtLeast(marginPx)
+        val targetY = (hPx * verticalFrac - orbPx / 2f).coerceIn(minY, maxY)
 
-        // Keep orb on screen after orientation/size changes
+        // Snap smoothly when screen size/orientation changes
         LaunchedEffect(wPx, hPx) {
-            dragX = 0f
-            dragY = 0f
             verticalFrac = verticalFrac.coerceIn(0.14f, 0.82f)
+            val clampedX = if (dockedLeft) marginPx else (wPx - orbPx - marginPx).coerceAtLeast(marginPx)
+            val clampedY = (hPx * verticalFrac - orbPx / 2f).coerceIn(minY, maxY)
+            orbXAnim.snapTo(clampedX)
+            orbYAnim.snapTo(clampedY)
+            orbInitialized = true
         }
 
-        if (panelOpen) {
+        // Scrim behind open panel
+        AnimatedVisibility(
+            visible = panelOpen,
+            enter = fadeIn(animationSpec = tween(if (reduceMotion) 80 else 180)),
+            exit = fadeOut(animationSpec = tween(if (reduceMotion) 80 else 160)),
+        ) {
             Box(
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.42f))
-                    .clickable { onPanelOpenChange(false) }
+                    .clickable {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onPanelOpenChange(false)
+                    }
             )
-            val panelWidth = minOf(336.dp, maxWidth - 20.dp)
-            val panelMaxH = minOf(620.dp, maxHeight - 20.dp)
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .padding(10.dp),
-                contentAlignment = if (dockedLeft) Alignment.CenterStart else Alignment.CenterEnd,
+        }
+
+        // Slide-out Panel with spring animation (response ~0.35s, damping 0.85)
+        val panelWidth = minOf(344.dp, maxWidth - 20.dp)
+        val panelMaxH = minOf(620.dp, maxHeight - 20.dp)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(10.dp),
+            contentAlignment = if (dockedLeft) Alignment.CenterStart else Alignment.CenterEnd,
+        ) {
+            AnimatedVisibility(
+                visible = panelOpen,
+                enter = if (reduceMotion) fadeIn(tween(100)) else {
+                    slideInHorizontally(
+                        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                        initialOffsetX = { full -> if (dockedLeft) -full else full },
+                    ) + fadeIn(tween(180))
+                },
+                exit = if (reduceMotion) fadeOut(tween(100)) else {
+                    slideOutHorizontally(
+                        animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMedium),
+                        targetOffsetX = { full -> if (dockedLeft) -full else full },
+                    ) + fadeOut(tween(150))
+                },
             ) {
                 Surface(
                     modifier = Modifier.width(panelWidth).heightIn(max = panelMaxH),
@@ -433,7 +510,7 @@ fun FullscreenAssistantOrb(
                             Modifier
                                 .fillMaxWidth()
                                 .background(VdColors.Deep)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -441,8 +518,14 @@ fun FullscreenAssistantOrb(
                             Text("VaaniDub", color = VdColors.Accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             SourceBadge(activeSource)
                             Spacer(Modifier.weight(1f))
-                            IconButton(onClick = { onPanelOpenChange(false) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Filled.Close, "बंद करें", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
+                            IconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onPanelOpenChange(false)
+                                },
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(Icons.Filled.Close, "बंद करें", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(20.dp))
                             }
                         }
                         HorizontalDivider(color = VdColors.Border)
@@ -540,22 +623,14 @@ fun FullscreenAssistantOrb(
                                 }
                             }
 
-                            // 5. Voice picker
+                            // 5. Voice picker (preloaded off-main)
                             OrbSection("आवाज़ (Voice)") {
-                                val lang = prefs.target
-                                val packs = remember(lang, prefs.voiceVersion) { VoiceLibrary.usablePacks(context, lang) }
-                                val sysVoices = remember(lang) { SystemTts.voices(lang) }
-                                val curVoice = prefs.voiceId(lang)
-                                val options = buildList {
-                                    add("" to "अपने आप (सबसे अच्छी)")
-                                    packs.forEach { p -> p.speakersFor(lang).forEach { sp -> add(sp.id to sp.title) } }
-                                    sysVoices.forEach { v -> add("sys:${v.name}" to SystemTts.label(v)) }
-                                }
-                                val curLabel = options.firstOrNull { it.first == curVoice }?.second ?: "अपने आप (सबसे अच्छी)"
+                                val curVoice = prefs.voiceId(targetLang)
+                                val curLabel = voiceOptions.firstOrNull { it.first == curVoice }?.second ?: "अपने आप (सबसे अच्छी)"
                                 OrbDropdownRow(
                                     label = "आवाज़",
                                     value = curLabel,
-                                    options = options,
+                                    options = voiceOptions,
                                     selectedId = curVoice,
                                     onSelect = onSelectVoice,
                                 )
@@ -633,45 +708,89 @@ fun FullscreenAssistantOrb(
                     }
                 }
             }
-        } else {
-            // Draggable Orb circle
-            val baseX = if (dockedLeft) marginPx else (wPx - orbPx - marginPx)
-            val baseY = (hPx * verticalFrac - orbPx / 2f).coerceIn(marginPx * 3, (hPx - orbPx - marginPx * 3).coerceAtLeast(marginPx * 3))
-            val curX = (baseX + dragX).coerceIn(marginPx, (wPx - orbPx - marginPx).coerceAtLeast(marginPx))
-            val curY = (baseY + dragY).coerceIn(marginPx, (hPx - orbPx - marginPx).coerceAtLeast(marginPx))
+        }
 
+        // Draggable Velocity-Aware Orb Circle (hidden while panel is open)
+        if (!panelOpen && orbInitialized) {
+            val dragScale by animateFloatAsState(
+                targetValue = if (isDragging && !reduceMotion) 1.09f else 1f,
+                animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
+                label = "orbScale",
+            )
             Box(
                 Modifier
-                    .offset { IntOffset(curX.roundToInt(), curY.roundToInt()) }
-                    .size(48.dp)
+                    .offset { IntOffset(orbXAnim.value.roundToInt(), orbYAnim.value.roundToInt()) }
+                    .scale(dragScale)
+                    .size(52.dp)
                     .clip(CircleShape)
-                    .background(VdColors.Deep.copy(alpha = 0.88f))
+                    .background(VdColors.Deep.copy(alpha = 0.90f))
                     .border(2.dp, if (dubEnabled) VdColors.Accent else Color.White.copy(alpha = 0.5f), CircleShape)
                     .pointerInput(wPx, hPx) {
+                        val tracker = VelocityTracker()
                         detectDragGestures(
-                            onDragEnd = {
-                                val finalCenterX = (if (dockedLeft) marginPx else wPx - orbPx - marginPx) + dragX + orbPx / 2f
-                                val finalCenterY = baseY + dragY + orbPx / 2f
-                                dockedLeft = finalCenterX < wPx * 0.5f
-                                verticalFrac = (finalCenterY / hPx).coerceIn(0.14f, 0.82f)
-                                dragX = 0f
-                                dragY = 0f
+                            onDragStart = {
+                                isDragging = true
+                                tracker.resetTracking()
                             },
-                            onDragCancel = { dragX = 0f; dragY = 0f },
+                            onDragEnd = {
+                                isDragging = false
+                                val vel = tracker.calculateVelocity()
+                                val predictedCenterX = orbXAnim.value + orbPx / 2f + vel.x * 0.14f
+                                val predictedY = (orbYAnim.value + vel.y * 0.10f).coerceIn(minY, maxY)
+                                val nextLeft = predictedCenterX < wPx * 0.5f
+                                dockedLeft = nextLeft
+                                verticalFrac = ((predictedY + orbPx / 2f) / hPx).coerceIn(0.14f, 0.82f)
+                                val snapX = if (nextLeft) marginPx else (wPx - orbPx - marginPx).coerceAtLeast(marginPx)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                animScope.launch {
+                                    if (reduceMotion) {
+                                        orbXAnim.snapTo(snapX)
+                                        orbYAnim.snapTo(predictedY)
+                                    } else {
+                                        launch {
+                                            orbXAnim.animateTo(
+                                                snapX,
+                                                spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                                            )
+                                        }
+                                        launch {
+                                            orbYAnim.animateTo(
+                                                predictedY,
+                                                spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                                animScope.launch {
+                                    orbXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+                                    orbYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+                                }
+                            },
                         ) { change, dragAmount ->
                             change.consume()
-                            dragX += dragAmount.x
-                            dragY += dragAmount.y
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            val nx = (orbXAnim.value + dragAmount.x).coerceIn(marginPx, (wPx - orbPx - marginPx).coerceAtLeast(marginPx))
+                            val ny = (orbYAnim.value + dragAmount.y).coerceIn(minY, maxY)
+                            animScope.launch {
+                                orbXAnim.snapTo(nx)
+                                orbYAnim.snapTo(ny)
+                            }
                         }
                     }
-                    .clickable { onPanelOpenChange(true) },
+                    .clickable {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onPanelOpenChange(true)
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     if (dubEnabled) Icons.Filled.GraphicEq else Icons.AutoMirrored.Filled.VolumeOff,
                     contentDescription = "VaaniDub नियंत्रण",
                     tint = if (dubEnabled) VdColors.Accent else Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(22.dp),
+                    modifier = Modifier.size(24.dp),
                 )
             }
         }
@@ -704,32 +823,42 @@ private fun OrbChip(
         active -> VdColors.OnAccent
         else -> Color.White.copy(alpha = 0.92f)
     }
+    val haptics = LocalHapticFeedback.current
     Box(
         modifier
-            .clip(RoundedCornerShape(9.dp))
+            .heightIn(min = 42.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(bg)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 8.dp),
+            .clickable(enabled = enabled) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(title, color = fg, fontSize = 11.5.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(title, color = fg, fontSize = 12.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
 private fun OrbQuickButton(title: String, icon: ImageVector, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val haptics = LocalHapticFeedback.current
     Row(
         modifier
-            .clip(RoundedCornerShape(9.dp))
+            .heightIn(min = 42.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(VdColors.Elevated)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .clickable {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
+            .padding(horizontal = 9.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, null, tint = VdColors.Accent, modifier = Modifier.size(14.dp))
+        Icon(icon, null, tint = VdColors.Accent, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(5.dp))
-        Text(title, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -746,10 +875,11 @@ private fun OrbDropdownRow(
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(9.dp))
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .background(VdColors.Elevated)
                 .clickable { expanded = true }
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .padding(horizontal = 11.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(label, color = VdColors.TextSecondary, fontSize = 11.5.sp)

@@ -22,7 +22,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -53,9 +55,35 @@ fun SettingsScreen(prefs: Prefs) {
     }
 
     val lang = prefs.target
-    val installedPacks = remember(lang, prefs.voiceVersion) { VoiceLibrary.usablePacks(context, lang) }
-    val sysVoices = remember(lang) { SystemTts.voices(lang) }
+    var installedPacks by remember(lang) { mutableStateOf<List<VoicePack>>(emptyList()) }
+    var customPacks by remember { mutableStateOf<List<VoicePack>>(emptyList()) }
+    var officialInstalled by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var downloadedWhisper by remember { mutableStateOf<Set<WhisperModel>>(emptySet()) }
+    var sysVoices by remember(lang) { mutableStateOf<List<android.speech.tts.Voice>>(emptyList()) }
     var selectedVoice by remember(lang, prefs.voiceVersion) { mutableStateOf(prefs.voiceId(lang)) }
+
+    LaunchedEffect(lang, prefs.voiceVersion, voiceDownloads.size, prefs.model) {
+        val snapshot = withContext(Dispatchers.IO) {
+            val usable = VoiceLibrary.usablePacks(context, lang)
+            val allPacks = VoiceLibrary.packs(context)
+            val custom = allPacks.filter { OfficialVoiceCatalog.byId(it.name) == null }
+            val installedMap = buildMap {
+                OfficialVoiceCatalog.entries.forEach { entry ->
+                    if (VoiceLibrary.isInstalled(context, entry.id)) {
+                        put(entry.id, VoiceLibrary.installedSizeBytes(context, entry.id))
+                    }
+                }
+            }
+            val whisperSet = WhisperModel.entries.filter { Asr.isDownloaded(context, it) }.toSet()
+            val sys = SystemTts.voices(lang)
+            SettingsDiskSnapshot(usable, custom, installedMap, whisperSet, sys)
+        }
+        installedPacks = snapshot.usable
+        customPacks = snapshot.custom
+        officialInstalled = snapshot.installedMap
+        downloadedWhisper = snapshot.whisperSet
+        sysVoices = snapshot.sysVoices
+    }
 
     Column(
         Modifier
@@ -171,19 +199,21 @@ fun SettingsScreen(prefs: Prefs) {
                     DubLanguage.JA -> "みなさん、こんにちは。今日は新しい物語を始めます。"
                     DubLanguage.ZH -> "朋友们好，今天我们开始一个新的故事。"
                 }
-                val pv = VoiceLibrary.resolve(context, selectedVoice)?.takeIf { it.first.supports(lang) }
-                    ?: if (selectedVoice.isEmpty()) VoiceLibrary.defaultNarrator(context, lang) else null
                 preview.stop()
                 SystemTts.stop()
-                if (pv != null) {
-                    scope.launch {
+                scope.launch {
+                    val pv = withContext(Dispatchers.IO) {
+                        VoiceLibrary.resolve(context, selectedVoice)?.takeIf { it.first.supports(lang) }
+                            ?: if (selectedVoice.isEmpty()) VoiceLibrary.defaultNarrator(context, lang) else null
+                    }
+                    if (pv != null) {
                         pv.first.synthesize(sample, pv.second, 1f, lang.code)?.let {
                             preview.play(it.first, it.second) {}
                         }
+                    } else {
+                        val v = sysVoices.firstOrNull { "sys:${it.name}" == selectedVoice } ?: sysVoices.firstOrNull()
+                        SystemTts.speak(sample, v, lang, 1f, 1f, {}, {})
                     }
-                } else {
-                    val v = sysVoices.firstOrNull { "sys:${it.name}" == selectedVoice } ?: sysVoices.firstOrNull()
-                    SystemTts.speak(sample, v, lang, 1f, 1f, {}, {})
                 }
             }) {
                 Icon(Icons.AutoMirrored.Filled.VolumeUp, null, modifier = Modifier.size(16.dp))
@@ -218,11 +248,9 @@ fun SettingsScreen(prefs: Prefs) {
             }
 
             OfficialVoiceCatalog.entries.forEach { entry ->
-                val installed = remember(prefs.voiceVersion, voiceDownloads.size) { VoiceLibrary.isInstalled(context, entry.id) }
+                val diskBytes = officialInstalled[entry.id]
+                val installed = diskBytes != null
                 val dlState = voiceDownloads[entry.id]
-                val diskBytes = remember(installed, prefs.voiceVersion) {
-                    if (installed) VoiceLibrary.installedSizeBytes(context, entry.id) else 0L
-                }
 
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -247,7 +275,7 @@ fun SettingsScreen(prefs: Prefs) {
                                 }
                                 Text(
                                     "${entry.subtitle} · ~${entry.approxMb} MB" +
-                                        if (installed && diskBytes > 0) " · इंस्टॉल्ड (${SystemInfo.formatBytes(diskBytes)})" else "",
+                                        if (installed && (diskBytes ?: 0L) > 0) " · इंस्टॉल्ड (${SystemInfo.formatBytes(diskBytes ?: 0L)})" else "",
                                     color = VdColors.TextSecondary,
                                     fontSize = 11.5.sp,
                                 )
@@ -257,8 +285,10 @@ fun SettingsScreen(prefs: Prefs) {
                                     Text("रद्द", color = VdColors.Gold, fontSize = 12.sp)
                                 }
                                 installed -> IconButton(onClick = {
-                                    VoiceLibrary.deletePack(context, entry.id)
-                                    prefs.bumpVoiceVersion()
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { VoiceLibrary.deletePack(context, entry.id) }
+                                        prefs.bumpVoiceVersion()
+                                    }
                                 }) {
                                     Icon(Icons.Filled.Delete, "हटाएँ", tint = VdColors.Gold, modifier = Modifier.size(18.dp))
                                 }
@@ -283,14 +313,16 @@ fun SettingsScreen(prefs: Prefs) {
 
             // Private .zip voice pack importer (e.g. owner's 5-speaker vaani pack)
             HorizontalDivider(color = VdColors.Border)
-            val customPacks = remember(prefs.voiceVersion) {
-                VoiceLibrary.packs(context).filter { OfficialVoiceCatalog.byId(it.name) == null }
-            }
             if (customPacks.isNotEmpty()) {
                 customPacks.forEach { cp ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("निजी पैक: ${cp.name} (${cp.speakers.size} आवाज़ें)", color = VdColors.Accent, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { VoiceLibrary.deletePack(context, cp.name); prefs.bumpVoiceVersion() }) {
+                        IconButton(onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { VoiceLibrary.deletePack(context, cp.name) }
+                                prefs.bumpVoiceVersion()
+                            }
+                        }) {
                             Icon(Icons.Filled.Delete, "हटाएँ", tint = VdColors.Gold, modifier = Modifier.size(18.dp))
                         }
                     }
@@ -307,7 +339,7 @@ fun SettingsScreen(prefs: Prefs) {
         // 4. Whisper Model
         SettingsCard("बोली पहचानना (Whisper · ऑफ़लाइन)") {
             WhisperModel.entries.forEach { m ->
-                val dl = remember(prefs.voiceVersion, prefs.model) { Asr.isDownloaded(context, m) }
+                val dl = m in downloadedWhisper
                 Row(
                     Modifier.fillMaxWidth().clickable { prefs.changeModel(m) },
                     verticalAlignment = Alignment.CenterVertically,
@@ -318,7 +350,12 @@ fun SettingsScreen(prefs: Prefs) {
                         if (dl) Text("फोन पर सेव है (ऑफ़लाइन तैयार)", color = VdColors.Accent, fontSize = 11.sp)
                     }
                     if (dl) {
-                        IconButton(onClick = { Asr.deleteModel(context, m); prefs.bumpVoiceVersion() }) {
+                        IconButton(onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { Asr.deleteModel(context, m) }
+                                prefs.bumpVoiceVersion()
+                            }
+                        }) {
                             Icon(Icons.Filled.Delete, "हटाएँ", tint = VdColors.Gold, modifier = Modifier.size(18.dp))
                         }
                     }
@@ -382,3 +419,11 @@ private fun SettingsSwitchRow(label: String, checked: Boolean, onChange: (Boolea
         Switch(checked = checked, onCheckedChange = onChange)
     }
 }
+
+private data class SettingsDiskSnapshot(
+    val usable: List<VoicePack>,
+    val custom: List<VoicePack>,
+    val installedMap: Map<String, Long>,
+    val whisperSet: Set<WhisperModel>,
+    val sysVoices: List<android.speech.tts.Voice>,
+)

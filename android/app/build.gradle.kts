@@ -14,8 +14,8 @@ android {
         applicationId = "com.vaanidub.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("VD_VERSION_CODE") ?: "1").toInt()
-        versionName = "1.0.0"
+        versionCode = (System.getenv("VD_VERSION_CODE") ?: "2").toInt()
+        versionName = "1.0.1"
         ndk { abiFilters += listOf("arm64-v8a") }
         resourceConfigurations += listOf("hi", "en")
     }

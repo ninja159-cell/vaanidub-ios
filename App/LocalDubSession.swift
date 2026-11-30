@@ -137,8 +137,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
         guard work == nil else { return }
         configureEngine(state: state)
 
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
-        try? AVAudioSession.sharedInstance().setActive(true)
+        try? AVAudioSessionHelper.activate()
 
         // Restore saved resume position if available
         if !initialResumeApplied {
@@ -739,11 +738,15 @@ final class LocalDubSession: ObservableObject, DubPlayback {
                     warning = "अनुवाद नहीं हो पाया — मूल सबटाइटल बोल रहा हूँ।"
                 }
             }
-            for (pos, sliceIdx) in speakableIndices.enumerated() {
-                var out = pos < texts.count ? texts[pos] : slice[sliceIdx].text
-                if target == .hi && hinglish {
-                    out = Hinglish.shared.convert(out, english: srcIsEnglish ? slice[sliceIdx].text : nil)
+            if target == .hi && hinglish {
+                let batch = speakableIndices.enumerated().map { pos, sliceIdx -> (hindi: String, english: String?) in
+                    let raw = pos < texts.count ? texts[pos] : slice[sliceIdx].text
+                    return (raw, srcIsEnglish ? slice[sliceIdx].text : nil)
                 }
+                texts = await Hinglish.shared.convertBatch(batch)
+            }
+            for (pos, sliceIdx) in speakableIndices.enumerated() {
+                let out = pos < texts.count ? texts[pos] : slice[sliceIdx].text
                 translatedByOffset[sliceIdx] = out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
@@ -852,7 +855,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
         }
         var out = speech
         if capTranslate { out = (try? await translator.translate([speech]))?.first ?? speech }
-        if target == .hi && capHinglish { out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? speech : nil) }
+        if target == .hi && capHinglish { out = await Hinglish.shared.convertAsync(out, english: LangUtil.same(src, "en") ? speech : nil) }
         let dur = max(2.2, Double(out.count) / max(8.0, target.charsPerSecond))
         engine.append([DubLine(id: nextCapID, start: t, end: t + dur, source: cleaned.displayText, text: out, pitch: nil, speakable: true)])
         nextCapID += 1
@@ -1163,7 +1166,8 @@ final class LocalDubSession: ObservableObject, DubPlayback {
             }
         }
         if target == .hi && hinglish {
-            texts = zip(texts, merged).map { Hinglish.shared.convert($0.0, english: sourceIsEnglish ? $0.1.text : nil) }
+            let batch = zip(texts, merged).map { ($0.0, sourceIsEnglish ? $0.1.text : nil) }
+            texts = await Hinglish.shared.convertBatch(batch)
         }
         let sr = Double(AudioExtractor.sampleRate)
         let lines = merged.enumerated().map { i, s in

@@ -249,27 +249,95 @@
   }
 
   var lastId = '';
+  var desiredMuted = false;
+  var desiredVolume = 1;
+  var desiredMode = 'none'; // 'muted' | 'volume' | 'none'
+  var lastRectKey = '';
+  var tickCount = 0;
+
+  function applyDuck(v) {
+    if (!v || isAd()) return;
+    try {
+      if (desiredMode === 'muted') {
+        if (v.muted !== desiredMuted) v.muted = desiredMuted;
+      } else if (desiredMode === 'volume') {
+        if (v.muted) v.muted = false;
+        if (Math.abs((v.volume || 0) - desiredVolume) > 0.02) {
+          v.volume = desiredVolume;
+        }
+      }
+    } catch (e) {}
+  }
+
+  document.addEventListener('volumechange', function (e) {
+    if (e && e.target && e.target.tagName === 'VIDEO' && desiredMode !== 'none') {
+      applyDuck(e.target);
+    }
+  }, true);
+
+  document.addEventListener('play', function (e) {
+    if (e && e.target && e.target.tagName === 'VIDEO' && desiredMode !== 'none') {
+      applyDuck(e.target);
+    }
+  }, true);
+
+  // Throttled to at most 4 messages/sec (250 ms) to keep main thread responsive
   setInterval(function () {
     var v = video();
     var id = currentId();
     if (id && id !== lastId) { lastId = id; post({ type: 'video', videoId: id }); }
     if (!v) return;
+    tickCount++;
+    if (desiredMode !== 'none') applyDuck(v);
     var vr = null;
-    try {
-      var r = v.getBoundingClientRect();
-      if (r && r.width > 40 && r.height > 40) {
-        vr = { x: r.left, y: r.top, w: r.width, h: r.height };
-      }
-    } catch (e) {}
-    post({ type: 'tick', t: v.currentTime || 0, playing: !v.paused && !v.ended && v.readyState > 2, ad: isAd(), videoId: id, videoRect: vr });
-  }, 150);
+    if (tickCount % 4 === 1) {
+      try {
+        var r = v.getBoundingClientRect();
+        if (r && r.width > 40 && r.height > 40) {
+          var rk = Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height);
+          if (rk !== lastRectKey) {
+            lastRectKey = rk;
+            vr = { x: r.left, y: r.top, w: r.width, h: r.height };
+          }
+        }
+      } catch (e) {}
+    }
+    var msg = { type: 'tick', t: v.currentTime || 0, playing: !v.paused && !v.ended && v.readyState > 2, ad: isAd(), videoId: id };
+    if (vr) msg.videoRect = vr;
+    post(msg);
+  }, 250);
 
   window.__vd = {
     start: function (target, wantedTrack) { start(target, wantedTrack); return true; },
-    stop: function () { token++; release(false); var v = video(); if (v) { v.muted = false; v.playbackRate = 1; } return true; },
-    setMuted: function (m) { var v = video(); if (v) v.muted = !!m; return true; },
+    stop: function () {
+      token++;
+      desiredMode = 'none';
+      desiredMuted = false;
+      desiredVolume = 1;
+      release(false);
+      var v = video();
+      if (v) { v.muted = false; v.volume = 1; v.playbackRate = 1; }
+      return true;
+    },
+    setMuted: function (m) {
+      desiredMode = 'muted';
+      desiredMuted = !!m;
+      var v = video();
+      if (v) v.muted = desiredMuted;
+      return true;
+    },
     // Android WebView honours volume (iOS ignores it, so iOS uses setMuted)
-    setVolume: function (x) { var v = video(); if (v) { v.muted = false; v.volume = Math.max(0, Math.min(1, x)); } return true; },
+    setVolume: function (x) {
+      desiredMode = 'volume';
+      desiredVolume = Math.max(0, Math.min(1, x));
+      var v = video();
+      if (v) { v.muted = false; v.volume = desiredVolume; }
+      return true;
+    },
+    reassertDuck: function () {
+      applyDuck(video());
+      return true;
+    },
     setRate: function (r) { var v = video(); if (v) v.playbackRate = r; return true; },
     hideCaptions: function () { hideCaptions(); return true; },
   };

@@ -252,8 +252,8 @@ struct VLCPlayerScreen: View {
                 videoPlayerArea(fullScreen: true)
                     .ignoresSafeArea()
 
-                CaptionOverlayView(
-                    line: session.engine.current,
+                LiveCaptionOverlay(
+                    engine: session.engine,
                     mode: state.captionMode,
                     dubEnabled: session.dubEnabled,
                     bottomPadding: (showControls && !isLocked) ? 78 : 26
@@ -261,7 +261,7 @@ struct VLCPlayerScreen: View {
 
                 if !isLocked {
                     FullscreenAssistantOrb(
-                        controlsVisible: showControls,
+                        controlsVisible: true,
                         panelOpen: $orbPanelOpen,
                         sourceChoice: session.sourceChoice,
                         activeSource: session.activeSource,
@@ -304,6 +304,10 @@ struct VLCPlayerScreen: View {
         }
         .onChange(of: orbPanelOpen) { _, open in
             if !open { scheduleHideControls() }
+        }
+        .onChange(of: isFullScreen) { _, fs in
+            OrientationHelper.setFullScreen(fs)
+            session.engine.handleAudioSessionOrEngineRecovered()
         }
         .onAppear {
             session.start(state: state)
@@ -1332,11 +1336,15 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
                     warning = "अनुवाद नहीं हो पाया — मूल सबटाइटल बोल रहा हूँ।"
                 }
             }
-            for (pos, sliceIdx) in speakableIndices.enumerated() {
-                var out = pos < texts.count ? texts[pos] : slice[sliceIdx].text
-                if target == .hi && hinglish {
-                    out = Hinglish.shared.convert(out, english: srcIsEnglish ? slice[sliceIdx].text : nil)
+            if target == .hi && hinglish {
+                let batch = speakableIndices.enumerated().map { pos, sliceIdx -> (hindi: String, english: String?) in
+                    let raw = pos < texts.count ? texts[pos] : slice[sliceIdx].text
+                    return (raw, srcIsEnglish ? slice[sliceIdx].text : nil)
                 }
+                texts = await Hinglish.shared.convertBatch(batch)
+            }
+            for (pos, sliceIdx) in speakableIndices.enumerated() {
+                let out = pos < texts.count ? texts[pos] : slice[sliceIdx].text
                 translatedByOffset[sliceIdx] = out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
@@ -2090,7 +2098,8 @@ final class VLCDubSession: NSObject, ObservableObject, DubPlayback, VLCMediaPlay
             }
         }
         if target == .hi && hinglish {
-            texts = zip(texts, merged).map { Hinglish.shared.convert($0.0, english: sourceIsEnglish ? $0.1.text : nil) }
+            let batch = zip(texts, merged).map { ($0.0, sourceIsEnglish ? $0.1.text : nil) }
+            texts = await Hinglish.shared.convertBatch(batch)
         }
         let sr = Double(AudioExtractor.sampleRate)
         let lines = merged.enumerated().map { i, s in

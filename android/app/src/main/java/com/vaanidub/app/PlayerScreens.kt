@@ -3,6 +3,8 @@ package com.vaanidub.app
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -93,6 +95,7 @@ fun LocalPlayerScreen(
         val act = context as? Activity ?: return@LaunchedEffect
         act.requestedOrientation = if (fullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        session.engine.handleAudioRecovery()
     }
 
     BackHandler(enabled = fullscreen || orbPanelOpen) {
@@ -461,7 +464,7 @@ private fun PlayerBarChip(
     }
 }
 
-/** YouTube dub screen with CC + on-screen OCR fallback + player bar + fullscreen orb. */
+/** YouTube dub screen with CC + on-screen OCR fallback + player bar + fullscreen orb + custom view routing. */
 @Composable
 fun YouTubeScreen(
     prefs: Prefs,
@@ -471,11 +474,14 @@ fun YouTubeScreen(
     onQuickMyVideos: () -> Unit,
     onQuickWeb: () -> Unit,
     onQuickHome: () -> Unit,
+    onDownloadYouTube: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val session = remember(videoId) { YouTubeDubSession(context, prefs, videoId) }
-    var fullscreen by remember { mutableStateOf(false) }
+    val fullscreen by session.fullscreenState.collectAsState()
+    val customFsView by session.customFullscreenView.collectAsState()
+    val curVideoId by session.currentVideoId.collectAsState()
     var orbOpen by remember { mutableStateOf(false) }
     var showSourceMenu by remember { mutableStateOf(false) }
     var showTrackMenu by remember { mutableStateOf(false) }
@@ -508,7 +514,7 @@ fun YouTubeScreen(
     BackHandler(enabled = orbOpen || fullscreen || session.canGoBack()) {
         when {
             orbOpen -> orbOpen = false
-            fullscreen -> fullscreen = false
+            fullscreen -> session.setFullScreenState(false)
             session.canGoBack() -> session.goBack()
         }
     }
@@ -529,11 +535,14 @@ fun YouTubeScreen(
         session.syncEngineFromPrefs()
     }
 
-    Box(Modifier.fillMaxSize().background(VdColors.Deep)) {
+    Box(Modifier.fillMaxSize().background(if (fullscreen) Color.Black else VdColors.Deep)) {
         Column(Modifier.fillMaxSize()) {
             if (!fullscreen) {
                 VdTopBar("YouTube · ${prefs.target.hindiName}", onBack) {
-                    IconButton(onClick = { fullscreen = true }) {
+                    IconButton(onClick = { onDownloadYouTube(curVideoId) }) {
+                        Icon(Icons.Filled.Download, "डाउनलोड", tint = VdColors.Accent)
+                    }
+                    IconButton(onClick = { session.setFullScreenState(true) }) {
                         Icon(Icons.Filled.Fullscreen, "फुलस्क्रीन", tint = VdColors.Accent)
                     }
                 }
@@ -541,6 +550,39 @@ fun YouTubeScreen(
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AndroidView(factory = { session.makeWebView() }, modifier = Modifier.fillMaxSize())
+
+                // If WebView invokes onShowCustomView, render it inside our fullscreen box UNDER captions & orb!
+                customFsView?.let { fsView ->
+                    AndroidView(
+                        factory = { ctx ->
+                            FrameLayout(ctx).apply {
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                (fsView.parent as? ViewGroup)?.removeView(fsView)
+                                addView(
+                                    fsView,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            }
+                        },
+                        update = { container ->
+                            if (fsView.parent !== container) {
+                                (fsView.parent as? ViewGroup)?.removeView(fsView)
+                                container.removeAllViews()
+                                container.addView(
+                                    fsView,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 if (showHint) {
                     ScreenSubtitlesHintPill(
@@ -560,10 +602,10 @@ fun YouTubeScreen(
 
                 if (fullscreen) {
                     IconButton(
-                        onClick = { fullscreen = false },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(34.dp).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(50)),
+                        onClick = { session.setFullScreenState(false) },
+                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(40.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(50)),
                     ) {
-                        Icon(Icons.Filled.FullscreenExit, "छोटा करें", tint = Color.White, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Filled.FullscreenExit, "छोटा करें", tint = Color.White, modifier = Modifier.size(22.dp))
                     }
                     FullscreenAssistantOrb(
                         prefs = prefs,
@@ -589,6 +631,10 @@ fun YouTubeScreen(
                         onDismissScreenHint = { session.dismissScreenHint() },
                         onQuickOpenFile = onQuickOpenFile,
                         onQuickMyVideos = onQuickMyVideos,
+                        onQuickDownload = {
+                            session.setFullScreenState(false)
+                            onDownloadYouTube(curVideoId)
+                        },
                         onQuickWeb = onQuickWeb,
                         onQuickHome = onQuickHome,
                         panelOpen = orbOpen,
@@ -681,7 +727,8 @@ fun WebBrowserScreen(
             onBlobSaved = { path, title -> onGoRoute(Route.Local(path, title)) },
         )
     }
-    var fullscreen by remember { mutableStateOf(false) }
+    val fullscreen by session.fullscreenState.collectAsState()
+    val customFsView by session.customFullscreenView.collectAsState()
     var orbOpen by remember { mutableStateOf(false) }
     var showSourceMenu by remember { mutableStateOf(false) }
     val currentUrl by session.currentUrl.collectAsState()
@@ -717,7 +764,7 @@ fun WebBrowserScreen(
     BackHandler(enabled = orbOpen || fullscreen || canGoBack || session.canGoBack()) {
         when {
             orbOpen -> orbOpen = false
-            fullscreen -> fullscreen = false
+            fullscreen -> session.setFullScreenState(false)
             session.canGoBack() -> session.goBack()
         }
     }
@@ -778,7 +825,7 @@ fun WebBrowserScreen(
                     IconButton(onClick = { session.reload() }, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Filled.Refresh, "रीलोड", tint = Color.White)
                     }
-                    IconButton(onClick = { fullscreen = true }, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = { session.setFullScreenState(true) }, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Filled.Fullscreen, "फुलस्क्रीन", tint = VdColors.Accent)
                     }
                 }
@@ -786,6 +833,38 @@ fun WebBrowserScreen(
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AndroidView(factory = { session.makeWebView() }, modifier = Modifier.fillMaxSize())
+
+                customFsView?.let { fsView ->
+                    AndroidView(
+                        factory = { ctx ->
+                            FrameLayout(ctx).apply {
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                (fsView.parent as? ViewGroup)?.removeView(fsView)
+                                addView(
+                                    fsView,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            }
+                        },
+                        update = { container ->
+                            if (fsView.parent !== container) {
+                                (fsView.parent as? ViewGroup)?.removeView(fsView)
+                                container.removeAllViews()
+                                container.addView(
+                                    fsView,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 if (showHint) {
                     ScreenSubtitlesHintPill(
@@ -807,10 +886,10 @@ fun WebBrowserScreen(
 
                 if (fullscreen) {
                     IconButton(
-                        onClick = { fullscreen = false },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(34.dp).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(50)),
+                        onClick = { session.setFullScreenState(false) },
+                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(40.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(50)),
                     ) {
-                        Icon(Icons.Filled.FullscreenExit, "छोटा करें", tint = Color.White, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Filled.FullscreenExit, "छोटा करें", tint = Color.White, modifier = Modifier.size(22.dp))
                     }
                     FullscreenAssistantOrb(
                         prefs = prefs,
@@ -837,7 +916,7 @@ fun WebBrowserScreen(
                         onQuickOpenFile = onQuickOpenFile,
                         onQuickMyVideos = onQuickMyVideos,
                         onQuickDownload = if (videos.isNotEmpty()) { { onGoRoute(Route.Download(videos.first())) } } else null,
-                        onQuickWeb = { fullscreen = false },
+                        onQuickWeb = { session.setFullScreenState(false) },
                         onQuickHome = onQuickHome,
                         panelOpen = orbOpen,
                         onPanelOpenChange = { orbOpen = it },

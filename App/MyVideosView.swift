@@ -51,6 +51,7 @@ struct MyVideosView: View {
     @State private var showPhotoPicker = false
     @State private var importing = false
     @State private var shareItem: ShareableURL?
+    @State private var ytDownloadID: String?
 
     // Optional live camera-roll recordings section when Photo Library access is granted
     @State private var photoAuth: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -148,6 +149,15 @@ struct MyVideosView: View {
         }
         .sheet(item: $shareItem) { item in
             ActivityShareSheet(items: [item.url])
+        }
+        .sheet(isPresented: Binding(
+            get: { ytDownloadID != nil },
+            set: { if !$0 { ytDownloadID = nil } }
+        )) {
+            if let vid = ytDownloadID {
+                YouTubeDownloadSheet(videoId: vid)
+                    .environmentObject(state)
+            }
         }
         .onAppear {
             reload()
@@ -296,7 +306,7 @@ struct MyVideosView: View {
 
     private var linkDownloadBar: some View {
         HStack(spacing: 8) {
-            TextField("सीधा वीडियो लिंक (MP4, MKV, M3U8…)", text: $downloadLink)
+            TextField("YouTube, MP4, MKV या M3U8 लिंक…", text: $downloadLink)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
@@ -612,7 +622,7 @@ struct MyVideosView: View {
         downloadLink = ""
         showLinkSheet = false
         if let yt = LinkRouter.youtubeID(url) {
-            state.path.append(.youtube(yt))
+            ytDownloadID = yt
             return
         }
         state.path.append(.download(url))

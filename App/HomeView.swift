@@ -75,6 +75,7 @@ struct HomeView: View {
     @State private var pickingPhotos = false
     @State private var importingPhotos = false
     @State private var recent: [URL] = []
+    @State private var ytDownloadID: String?
     @FocusState private var linkFocused: Bool
 
     private struct ContinueWatchingItem: Identifiable {
@@ -126,6 +127,15 @@ struct HomeView: View {
                 }
             } onStartImport: {
                 importingPhotos = true
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { ytDownloadID != nil },
+            set: { if !$0 { ytDownloadID = nil } }
+        )) {
+            if let vid = ytDownloadID {
+                YouTubeDownloadSheet(videoId: vid)
+                    .environmentObject(state)
             }
         }
         .onAppear {
@@ -478,7 +488,7 @@ struct HomeView: View {
             return
         }
         if let yt = LinkRouter.youtubeID(url) {
-            state.path.append(.youtube(yt))
+            ytDownloadID = yt
             return
         }
         state.path.append(.download(url))

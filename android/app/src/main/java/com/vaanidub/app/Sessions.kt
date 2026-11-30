@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -967,9 +968,13 @@ class LocalDubSession(
 class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: String) : DubSession(context, prefs) {
     val noCaptions = MutableStateFlow(false)
     val pageTitle = MutableStateFlow("YouTube")
+    val fullscreenState = MutableStateFlow(false)
+    val customFullscreenView = MutableStateFlow<View?>(null)
+    val currentVideoId = MutableStateFlow(videoId)
     var web: WebView? = null
         private set
 
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private val main = Handler(Looper.getMainLooper())
     private val translate = Translate()
     private val ocrEmitter = LiveOCREmitter()
@@ -992,7 +997,26 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
         w.settings.mediaPlaybackRequiresUserGesture = false
-        w.webChromeClient = WebChromeClient()
+        w.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = callback
+                customFullscreenView.value = view
+                setFullScreenState(true)
+            }
+
+            override fun onHideCustomView() {
+                val cb = customViewCallback
+                customViewCallback = null
+                customFullscreenView.value = null
+                runCatching { cb?.onCustomViewHidden() }
+                setFullScreenState(false)
+            }
+        }
         val script = Assets.youtubeScript(context)
         w.addJavascriptInterface(Bridge(), "VDAndroid")
         val earlyScript = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
@@ -1012,6 +1036,25 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         return w
     }
 
+    fun setFullScreenState(on: Boolean) {
+        if (!on && customFullscreenView.value != null) {
+            val cb = customViewCallback
+            customViewCallback = null
+            customFullscreenView.value = null
+            runCatching { cb?.onCustomViewHidden() }
+        }
+        fullscreenState.value = on
+        if (on && activeSource.value == ActiveSubtitleSource.YOUTUBE_CC) {
+            // Stop background screen-subtitle probe in fullscreen
+            stopOcrLoop()
+        }
+        if (customFullscreenView.value == null) {
+            js("window.__vdSetAppFullscreen && __vdSetAppFullscreen($on)")
+        }
+        engine.handleAudioRecovery()
+        js("window.__vd && __vd.reassertDuck && __vd.reassertDuck()")
+    }
+
     fun pauseForBackground() {
         engine.stop()
         js("var v=document.querySelector('video'); if(v && !v.paused) v.pause();")
@@ -1020,6 +1063,7 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
 
     fun resumeFromBackground() {
         web?.onResume()
+        engine.handleAudioRecovery()
     }
 
     fun canGoBack(): Boolean = web?.canGoBack() == true
@@ -1122,16 +1166,22 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
 
     private fun startOcrLoop(probeOnly: Boolean) {
         stopOcrLoop()
+        if (probeOnly && fullscreenState.value) return
         if (!MlKitOcr.checkAvailable(context)) return
         ocrLoopJob = scope.launch {
             var probeHits = 0
+            var probeChecks = 0
             while (isActive) {
-                delay(340) // ~3 fps
+                delay(if (probeOnly) 1800L else 340L) // probe checks every 1.8s (max 8); live OCR ~3 fps
                 val w = web ?: continue
                 val vr = lastVideoRect ?: continue
                 if (!lastPlaying || lastAd) continue
                 if (!probeOnly && !dubEnabled.value) continue
-                if (probeOnly && (screenHintDismissed || activeSource.value != ActiveSubtitleSource.YOUTUBE_CC)) break
+                if (probeOnly && (fullscreenState.value || screenHintDismissed || activeSource.value != ActiveSubtitleSource.YOUTUBE_CC)) break
+                if (probeOnly) {
+                    probeChecks++
+                    if (probeChecks > 8) break
+                }
 
                 val band = ocrEmitter.captureWebViewBand(w, vr, emptyList(), 0.70, 0.30) ?: continue
                 try {
@@ -1183,8 +1233,17 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
             "status" -> status.value = m.optString("text")
             "video" -> m.optString("videoId").takeIf { it.isNotBlank() && it != videoId }?.let {
                 videoId = it
+                currentVideoId.value = it
                 selectedTrackId.value = null
                 restart()
+            }
+            "fullscreen" -> {
+                val want = if (m.optBoolean("toggle", false)) !fullscreenState.value else m.optBoolean("enter", true)
+                setFullScreenState(want)
+            }
+            "nativeFullscreenEnded" -> {
+                engine.handleAudioRecovery()
+                js("window.__vd && __vd.reassertDuck && __vd.reassertDuck()")
             }
             "tick" -> {
                 lastT = m.optDouble("t", 0.0)
@@ -1245,13 +1304,18 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         val srcLang = m.optString("srcLang").ifBlank { "en" }
         sourceLanguage.value = srcLang
         val translated = m.optBoolean("translated")
-        val rawLines = chunks(m.optJSONArray("chunks"))
-        val src = chunks(m.optJSONArray("srcChunks"))
+        val rawChunksArr = m.optJSONArray("chunks")
+        val srcChunksArr = m.optJSONArray("srcChunks")
 
-        val cleanedPairs = rawLines.mapIndexedNotNull { i, c ->
-            val cl = SubtitleTextCleaner.cleanSRTorVTT(c.text) ?: return@mapIndexedNotNull null
-            val orig = src.getOrNull(i)?.text?.let { SubtitleTextCleaner.cleanSRTorVTT(it)?.displayText } ?: cl.displayText
-            Triple(c, cl, orig)
+        // Parse & clean YouTube chunks OFF the main thread to avoid UI jank/freezes
+        val cleanedPairs = withContext(Dispatchers.Default) {
+            val rawLines = chunks(rawChunksArr)
+            val src = chunks(srcChunksArr)
+            rawLines.mapIndexedNotNull { i, c ->
+                val cl = SubtitleTextCleaner.cleanSRTorVTT(c.text) ?: return@mapIndexedNotNull null
+                val orig = src.getOrNull(i)?.text?.let { SubtitleTextCleaner.cleanSRTorVTT(it)?.displayText } ?: cl.displayText
+                Triple(c, cl, orig)
+            }
         }
         var texts = cleanedPairs.map { it.second.speechText }
 
@@ -1275,8 +1339,8 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         })
         status.value = ""
 
-        // Background probe for burned-in screen subtitles so we show the hint pill if both exist
-        if (sourceChoice.value == SubtitleSourceChoice.AUTO && !screenHintDismissed) {
+        // Background probe for burned-in screen subtitles (skipped in fullscreen, capped at 8 checks)
+        if (sourceChoice.value == SubtitleSourceChoice.AUTO && !screenHintDismissed && !fullscreenState.value) {
             startOcrLoop(probeOnly = true)
         }
     }
@@ -1312,10 +1376,13 @@ class WebDubSession(
     val picked = MutableStateFlow(false)
     val videoCount = MutableStateFlow(0)
     val canGoBackState = MutableStateFlow(false)
+    val fullscreenState = MutableStateFlow(false)
+    val customFullscreenView = MutableStateFlow<View?>(null)
 
     var web: WebView? = null
         private set
 
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private val main = Handler(Looper.getMainLooper())
     private val translate = Translate()
     private val ocrEmitter = LiveOCREmitter()
@@ -1357,6 +1424,25 @@ class WebDubSession(
         w.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) pageTitle.value = title
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = callback
+                customFullscreenView.value = view
+                setFullScreenState(true)
+            }
+
+            override fun onHideCustomView() {
+                val cb = customViewCallback
+                customViewCallback = null
+                customFullscreenView.value = null
+                runCatching { cb?.onCustomViewHidden() }
+                setFullScreenState(false)
             }
         }
         w.addJavascriptInterface(object {
@@ -1403,6 +1489,25 @@ class WebDubSession(
 
     fun resumeFromBackground() {
         web?.onResume()
+        engine.handleAudioRecovery()
+    }
+
+    fun setFullScreenState(on: Boolean) {
+        if (!on && customFullscreenView.value != null) {
+            val cb = customViewCallback
+            customViewCallback = null
+            customFullscreenView.value = null
+            runCatching { cb?.onCustomViewHidden() }
+        }
+        fullscreenState.value = on
+        if (on && activeSource.value == ActiveSubtitleSource.TEXT_SUBTITLES) {
+            ocrLoopJob?.cancel()
+            ocrLoopJob = null
+        }
+        if (customFullscreenView.value == null) {
+            js("window.__vdSetAppFullscreen && __vdSetAppFullscreen($on)")
+        }
+        engine.handleAudioRecovery()
     }
 
     fun loadUrl(url: String) {
@@ -1521,6 +1626,7 @@ class WebDubSession(
 
     private fun startWebOcrLoop(probeOnly: Boolean) {
         ocrLoopJob?.cancel()
+        if (probeOnly && fullscreenState.value) return
         if (!MlKitOcr.checkAvailable(context)) return
         ocrEmitter.reset()
         if (!probeOnly) {
@@ -1529,12 +1635,17 @@ class WebDubSession(
         }
         ocrLoopJob = scope.launch {
             var probeHits = 0
+            var probeChecks = 0
             while (isActive && active.value) {
-                delay(340) // ~3 fps
+                delay(if (probeOnly) 1800L else 340L) // probe capped at 8 checks; live OCR ~3 fps
                 val w = web ?: continue
                 val vr = lastVideoRect ?: continue
                 if (!lastPlaying) continue
-                if (probeOnly && (screenHintDismissed || sourceChoice.value != SubtitleSourceChoice.AUTO)) break
+                if (probeOnly && (fullscreenState.value || screenHintDismissed || sourceChoice.value != SubtitleSourceChoice.AUTO)) break
+                if (probeOnly) {
+                    probeChecks++
+                    if (probeChecks > 8) break
+                }
                 if (!probeOnly && sourceChoice.value == SubtitleSourceChoice.AUTO && hasWebCaptions) {
                     // Page captions appeared -> switch to Source 1 and probe for hint instead
                     activeSource.value = ActiveSubtitleSource.TEXT_SUBTITLES
@@ -1659,6 +1770,13 @@ class WebDubSession(
                 }
             }
             "blobfail" -> warning.value = "यह वीडियो स्ट्रीमिंग फॉर्मैट में है, सीधा डाउनलोड संभव नहीं — लाइव डब इस्तेमाल करें।"
+            "fullscreen" -> {
+                val want = if (m.optBoolean("toggle", false)) !fullscreenState.value else m.optBoolean("enter", true)
+                setFullScreenState(want)
+            }
+            "nativeFullscreenEnded" -> {
+                engine.handleAudioRecovery()
+            }
             "panel" -> when (m.optString("action")) {
                 "toggle" -> if (active.value) stopLiveDub() else startLiveDub()
                 "pick" -> pickVideo()

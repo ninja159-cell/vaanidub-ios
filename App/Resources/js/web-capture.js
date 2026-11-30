@@ -402,6 +402,8 @@
     }
   }
 
+  var capTickCount = 0;
+  var lastWebRectKey = '';
   setInterval(function () {
     var v = (window.__vdMain && window.__vdMain());
     if (!v || v.paused || v.readyState <= 1) {
@@ -417,50 +419,64 @@
       current = v;
       // Always inspect captions even before dub starts so the app immediately knows captions exist!
       watchCaptions(v);
-      if (on) attachAudioIfNeeded(v);
+      if (on) {
+        attachAudioIfNeeded(v);
+        if (gainValue < 0.99) localSetGain(gainValue);
+      }
       applyEffectiveRate(v);
     }
     var c = current;
     if (c && (on || !c.paused)) {
+      capTickCount++;
       var curT = c.currentTime || 0;
       if (typeof c.__vdLastT === 'number' && Math.abs(curT - c.__vdLastT) > 2.0) {
         emittedCues = {};
       }
       c.__vdLastT = curT;
       var vr = null;
-      var ovRects = [];
-      try {
-        var isTop = (window === window.top);
-        var r = c.getBoundingClientRect();
-        if (isTop && r && r.width > 40 && r.height > 40) {
-          vr = { x: r.left, y: r.top, w: r.width, h: r.height };
-        }
-        if (isTop) {
-          [capBanner, panel].forEach(function (el) {
-            if (!el || el.style.display === 'none') return;
-            var er = el.getBoundingClientRect();
-            if (er && er.width > 4 && er.height > 4) {
-              ovRects.push({ x: er.left, y: er.top, w: er.width, h: er.height });
+      var ovRects = null;
+      if (capTickCount % 4 === 1) {
+        try {
+          var isTop = (window === window.top);
+          var r = c.getBoundingClientRect();
+          if (isTop && r && r.width > 40 && r.height > 40) {
+            var rk = Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height);
+            if (rk !== lastWebRectKey) {
+              lastWebRectKey = rk;
+              vr = { x: r.left, y: r.top, w: r.width, h: r.height };
             }
-          });
-        }
-      } catch (e) {}
-      post({
+          }
+          if (isTop) {
+            ovRects = [];
+            [capBanner, panel].forEach(function (el) {
+              if (!el || el.style.display === 'none') return;
+              var er = el.getBoundingClientRect();
+              if (er && er.width > 4 && er.height > 4) {
+                ovRects.push({ x: er.left, y: er.top, w: er.width, h: er.height });
+              }
+            });
+          }
+        } catch (e) {}
+      }
+      var tickMsg = {
         type: 'tick',
         t: curT,
         playing: !c.paused && !c.ended,
         hasCaptions: captionsActive,
-        src: c.currentSrc ? c.currentSrc.slice(0, 80) : '',
-        videoRect: vr,
-        overlayRects: ovRects
-      });
+        src: c.currentSrc ? c.currentSrc.slice(0, 80) : ''
+      };
+      if (vr) tickMsg.videoRect = vr;
+      if (ovRects) tickMsg.overlayRects = ovRects;
+      post(tickMsg);
     }
     // Clear stale emitted keys older than 90s (exceeding the 40s prefetch window)
-    var cutoff = Date.now() - 90000;
-    for (var k in emittedCues) {
-      if (emittedCues[k] < cutoff) delete emittedCues[k];
+    if (capTickCount % 12 === 0) {
+      var cutoff = Date.now() - 90000;
+      for (var k in emittedCues) {
+        if (emittedCues[k] < cutoff) delete emittedCues[k];
+      }
     }
-  }, 150);
+  }, 250);
 
   function localStart() {
     on = true;
@@ -760,6 +776,11 @@
 
   var boundFsEl = null;
   function onFs() {
+    if (window.__vdAppFullscreen) {
+      if (panel) panel.style.display = 'none';
+      if (capBanner) capBanner.style.display = 'none';
+      return;
+    }
     buildPanel();
     var fe = fsElement();
     if (fe) {

@@ -1,11 +1,17 @@
 package com.vaanidub.app
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -44,8 +50,21 @@ import kotlin.coroutines.resume
 
 /** Small helpers for the JS files shipped in assets/js (shared with the iOS app). */
 object Assets {
+    private val jsCache = ConcurrentHashMap<String, String>()
+
+    fun preloadAsync(context: Context) {
+        val appCtx = context.applicationContext
+        Executors.newSingleThreadExecutor().execute {
+            for (name in listOf("fs-hook", "yt-hook", "tracks", "captions", "yt-page", "web-find", "web-capture", "hinglish")) {
+                runCatching { js(appCtx, name) }
+            }
+        }
+    }
+
     fun js(context: Context, name: String): String =
-        context.assets.open("js/$name.js").bufferedReader().use { it.readText() }
+        jsCache.getOrPut(name) {
+            context.assets.open("js/$name.js").bufferedReader().use { it.readText() }
+        }
 
     /** window.webkit.messageHandlers shim -> Android JavascriptInterface "VDAndroid". */
     const val SHIM = """
@@ -57,6 +76,7 @@ object Assets {
 
     fun youtubeScript(context: Context): String {
         val sb = StringBuilder(SHIM)
+        sb.append(js(context, "fs-hook")).append("\n")
         sb.append(js(context, "yt-hook")).append("\n")
         sb.append("var __vdMods = window.__vdMods || {}; window.__vdMods = __vdMods;\n")
         for (m in listOf("tracks", "captions")) {
@@ -69,7 +89,7 @@ object Assets {
     }
 
     fun webScript(context: Context): String =
-        SHIM + js(context, "web-find") + "\n" + js(context, "web-capture")
+        SHIM + js(context, "fs-hook") + "\n" + js(context, "web-find") + "\n" + js(context, "web-capture")
 }
 
 /**
@@ -81,22 +101,26 @@ object Hinglish {
     private var web: WebView? = null
     @Volatile private var ready = false
     private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newSingleThreadExecutor()
 
     fun init(context: Context) {
         val appCtx = context.applicationContext
-        main.post {
-            if (web != null) return@post
-            runCatching {
-                val w = WebView(appCtx)
-                w.settings.javaScriptEnabled = true
-                w.loadDataWithBaseURL("about:blank", "<html></html>", "text/html", "utf-8", null)
-                val src = "var module = { exports: {} }; var exports = module.exports;\n" +
-                    Assets.js(appCtx, "hinglish") +
-                    "\n; window.__toHinglish = module.exports.toHinglish; 'ok';"
-                w.postDelayed({
-                    runCatching { w.evaluateJavascript(src) { ready = true } }
-                }, 250)
-                web = w
+        io.execute {
+            val jsText = runCatching { Assets.js(appCtx, "hinglish") }.getOrNull() ?: return@execute
+            val src = "var module = { exports: {} }; var exports = module.exports;\n" +
+                jsText +
+                "\n; window.__toHinglish = module.exports.toHinglish; 'ok';"
+            main.post {
+                if (web != null) return@post
+                runCatching {
+                    val w = WebView(appCtx)
+                    w.settings.javaScriptEnabled = true
+                    w.loadDataWithBaseURL("about:blank", "<html></html>", "text/html", "utf-8", null)
+                    w.postDelayed({
+                        runCatching { w.evaluateJavascript(src) { ready = true } }
+                    }, 250)
+                    web = w
+                }
             }
         }
     }
@@ -827,7 +851,7 @@ object VoiceDownloader {
         conn.instanceFollowRedirects = true
         conn.connectTimeout = 20_000
         conn.readTimeout = 60_000
-        conn.setRequestProperty("User-Agent", "VaaniDub-Android/1.0.0")
+        conn.setRequestProperty("User-Agent", "VaaniDub-Android/${BuildConfig.VERSION_NAME}")
         var hops = 0
         while (conn.responseCode in 300..399 && hops++ < 6) {
             val loc = conn.getHeaderField("Location") ?: break
@@ -837,7 +861,7 @@ object VoiceDownloader {
             conn.instanceFollowRedirects = true
             conn.connectTimeout = 20_000
             conn.readTimeout = 60_000
-            conn.setRequestProperty("User-Agent", "VaaniDub-Android/1.0.0")
+            conn.setRequestProperty("User-Agent", "VaaniDub-Android/${BuildConfig.VERSION_NAME}")
         }
         return conn
     }
@@ -867,21 +891,114 @@ object VoiceDownloader {
     }
 }
 
-/** Plays synthesized mono float PCM audio through AudioTrack with zero double-audio guarantee on stop/seek. */
+/** Manages Android AudioFocus (API 26+) and noisy-audio route disconnects for dub audio. */
+class DubAudioFocusHelper(
+    context: Context,
+    private val onLoss: (transient: Boolean) -> Unit,
+    private val onGain: () -> Unit,
+    private val onRouteChanged: () -> Unit,
+) {
+    private val appCtx = context.applicationContext
+    private val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val main = Handler(Looper.getMainLooper())
+    private var focusRequest: AudioFocusRequest? = null
+    private var hasFocus = false
+    private var receiverRegistered = false
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        main.post {
+            when (change) {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    hasFocus = false
+                    onLoss(false)
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    onLoss(true)
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    hasFocus = true
+                    onGain()
+                }
+            }
+        }
+    }
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                main.post { onRouteChanged() }
+            }
+        }
+    }
+
+    fun request(): Boolean {
+        val am = audioManager ?: return true
+        registerReceiverIfNeeded()
+        if (hasFocus) return true
+        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(focusListener, main)
+            .build()
+            .also { focusRequest = it }
+        val rc = runCatching { am.requestAudioFocus(req) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        hasFocus = (rc == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return hasFocus
+    }
+
+    fun abandon() {
+        hasFocus = false
+        focusRequest?.let { req ->
+            runCatching { audioManager?.abandonAudioFocusRequest(req) }
+        }
+        unregisterReceiver()
+    }
+
+    private fun registerReceiverIfNeeded() {
+        if (receiverRegistered) return
+        receiverRegistered = true
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appCtx.registerReceiver(noisyReceiver, filter)
+            }
+        }
+    }
+
+    private fun unregisterReceiver() {
+        if (!receiverRegistered) return
+        receiverRegistered = false
+        runCatching { appCtx.unregisterReceiver(noisyReceiver) }
+    }
+}
+
+/** Plays synthesized mono float PCM audio through AudioTrack with zero double-audio guarantee and stall watchdog. */
 class PcmPlayer {
     private var track: AudioTrack? = null
     @Volatile var playing = false
         private set
     @Volatile var paused = false
         private set
+    @Volatile var lastBufferScheduledAtMs = 0L
+        private set
     @Volatile private var generation = 0
     private val main = Handler(Looper.getMainLooper())
+    private var watchdogRunnable: Runnable? = null
 
-    fun play(samples: FloatArray, sampleRate: Int, onDone: () -> Unit) {
+    fun play(samples: FloatArray, sampleRate: Int, onDone: () -> Unit): Boolean {
         stop()
         if (samples.isEmpty() || sampleRate <= 0) {
             onDone()
-            return
+            return false
         }
         val gen = ++generation
         val t = runCatching {
@@ -904,19 +1021,20 @@ class PcmPlayer {
                 .build()
         }.getOrNull() ?: run {
             onDone()
-            return
+            return false
         }
 
         val written = t.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
         if (written <= 0) {
             runCatching { t.release() }
             onDone()
-            return
+            return false
         }
         t.notificationMarkerPosition = (written - 1).coerceAtLeast(1)
         t.setPlaybackPositionUpdateListener(object : AudioTrack.OnPlaybackPositionUpdateListener {
             override fun onMarkerReached(track: AudioTrack?) {
                 if (gen == generation) {
+                    clearWatchdog()
                     playing = false
                     paused = false
                     onDone()
@@ -928,10 +1046,31 @@ class PcmPlayer {
         track = t
         playing = true
         paused = false
-        runCatching { t.play() }.onFailure {
+        val startedOk = runCatching { t.play(); true }.getOrDefault(false)
+        if (!startedOk) {
             stop()
             onDone()
+            return false
         }
+        lastBufferScheduledAtMs = System.currentTimeMillis()
+
+        // Stall watchdog in case AudioTrack marker callback is dropped after route/focus change
+        val expectedMs = ((samples.size.toDouble() / sampleRate.toDouble()) * 1000.0).toLong().coerceAtLeast(500L)
+        val wd = Runnable {
+            if (gen == generation && playing && !paused) {
+                playing = false
+                stop()
+                onDone()
+            }
+        }
+        watchdogRunnable = wd
+        main.postDelayed(wd, expectedMs + 2500L)
+        return true
+    }
+
+    private fun clearWatchdog() {
+        watchdogRunnable?.let { main.removeCallbacks(it) }
+        watchdogRunnable = null
     }
 
     fun pause() {
@@ -954,6 +1093,7 @@ class PcmPlayer {
 
     fun stop() {
         generation++
+        clearWatchdog()
         playing = false
         paused = false
         track?.let {

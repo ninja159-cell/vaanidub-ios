@@ -225,6 +225,10 @@ struct LocalPlayerView: View {
         .onChange(of: orbPanelOpen) { _, open in
             if !open { scheduleHideControls() }
         }
+        .onChange(of: isFullScreen) { _, fs in
+            OrientationHelper.setFullScreen(fs)
+            session.engine.handleAudioSessionOrEngineRecovered()
+        }
         .onAppear {
             session.start(state: state)
             scheduleHideControls()
@@ -314,8 +318,8 @@ struct LocalPlayerView: View {
             playerViewport(fullScreen: true)
                 .ignoresSafeArea()
 
-            CaptionOverlayView(
-                line: session.engine.current,
+            LiveCaptionOverlay(
+                engine: session.engine,
                 mode: state.captionMode,
                 dubEnabled: session.dubEnabled,
                 bottomPadding: (showControls && !isLocked) ? 78 : 26
@@ -323,7 +327,7 @@ struct LocalPlayerView: View {
 
             if !isLocked {
                 FullscreenAssistantOrb(
-                    controlsVisible: showControls,
+                    controlsVisible: true,
                     panelOpen: $orbPanelOpen,
                     sourceChoice: session.sourceChoice,
                     activeSource: session.activeSource,

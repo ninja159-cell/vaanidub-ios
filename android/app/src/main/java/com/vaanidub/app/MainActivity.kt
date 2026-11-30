@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.StrictMode
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -30,8 +31,26 @@ class MainActivity : ComponentActivity() {
     private val banner = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (BuildConfig.DEBUG) {
+            StrictMode.setThreadPolicy(
+                StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads()
+                    .detectDiskWrites()
+                    .detectNetwork()
+                    .penaltyLog()
+                    .build()
+            )
+            StrictMode.setVmPolicy(
+                StrictMode.VmPolicy.Builder()
+                    .detectLeakedClosableObjects()
+                    .detectLeakedSqlLiteObjects()
+                    .penaltyLog()
+                    .build()
+            )
+        }
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        Assets.preloadAsync(this)
         SystemTts.init(this)
         Hinglish.init(this)
 
@@ -175,6 +194,7 @@ class MainActivity : ComponentActivity() {
     private fun AppRoot() {
         val currentRoute by route
         val tab by selectedTab
+        val ytDownloadId = remember { mutableStateOf<String?>(null) }
 
         val quickFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             uri?.let { openDocumentOrImport(it, preferCopy = false) }
@@ -224,12 +244,15 @@ class MainActivity : ComponentActivity() {
                                 onGoRoute = { route.value = it },
                                 onSwitchTab = { selectedTab.value = it },
                                 onOpenFile = { openDocumentOrImport(it, preferCopy = false) },
+                                onDownloadYouTube = { ytDownloadId.value = it },
                             )
                             AppTab.VIDEOS -> MyVideosScreen(
                                 prefs = prefs,
                                 onOpenVideo = { src, title -> route.value = Route.Local(src, title) },
                                 onOpenFile = { openDocumentOrImport(it, preferCopy = false) },
                                 onNotify = { banner.value = it },
+                                onDownloadYouTube = { ytDownloadId.value = it },
+                                onDownloadUrl = { route.value = Route.Download(it) },
                             )
                             AppTab.WEB -> WebBrowserScreen(
                                 prefs = prefs,
@@ -269,6 +292,7 @@ class MainActivity : ComponentActivity() {
                     onQuickMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
                     onQuickWeb = { selectedTab.value = AppTab.WEB; route.value = Route.Home },
                     onQuickHome = { selectedTab.value = AppTab.HOME; route.value = Route.Home },
+                    onDownloadYouTube = { ytDownloadId.value = it },
                 )
             }
 
@@ -291,9 +315,32 @@ class MainActivity : ComponentActivity() {
                     url = r.url,
                     suggestedName = r.suggestedName,
                     onDoneOpen = { path, title -> route.value = Route.Local(path, title) },
+                    onOpenYouTubePlayer = { id -> route.value = Route.YouTube(id) },
+                    onOpenMyVideos = { selectedTab.value = AppTab.VIDEOS; route.value = Route.Home },
                     onBack = { route.value = Route.Home },
                 )
             }
+        }
+
+        ytDownloadId.value?.let { vid ->
+            YouTubeDownloadSheet(
+                prefs = prefs,
+                videoId = vid,
+                onDismiss = { ytDownloadId.value = null },
+                onOpenLocal = { path, title ->
+                    ytDownloadId.value = null
+                    route.value = Route.Local(path, title)
+                },
+                onOpenYouTubePlayer = { id ->
+                    ytDownloadId.value = null
+                    route.value = Route.YouTube(id)
+                },
+                onOpenMyVideos = {
+                    ytDownloadId.value = null
+                    selectedTab.value = AppTab.VIDEOS
+                    route.value = Route.Home
+                },
+            )
         }
 
         banner.value?.let { msg ->

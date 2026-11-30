@@ -153,8 +153,15 @@ class DubEngine(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val pcm = PcmPlayer()
     private val main = Handler(Looper.getMainLooper())
+    private val audioFocus = DubAudioFocusHelper(
+        context = context,
+        onLoss = { transient -> handleAudioFocusLoss(transient) },
+        onGain = { handleAudioFocusGain() },
+        onRouteChanged = { handleAudioRecovery() },
+    )
 
     private val cache = HashMap<Int, SynthEntry>()
+    private val lineById = HashMap<Int, DubLine>()
     private val playedIds = HashSet<Int>()
     private var synthGen = 0
     private var prefetchJob: Job? = null
@@ -174,12 +181,95 @@ class DubEngine(private val context: Context) {
     private var lastTickWallMs = 0L
     private var lastPlayingState = false
     private var pausedByVideo = false
+    private var pausedByFocusLoss = false
     private var restoreRunnable: Runnable? = null
     private var slowedSince = 0.0
     private var lastRate = 1f
     private val lagSamples = ArrayDeque<Double>()
 
+    // Resilience: periodic duck re-assertion (~1 s), throttled cache eviction, and 3 s silent-audio self-check
+    private var lastEvictWallMs = 0L
+    private var lastDuckAssertWallMs = 0L
+    private var lastAudioScheduledWallMs = 0L
+    private var firstUnheardLineWallMs = 0L
+    private var lastSelfRecoveryWallMs = 0L
+
     private val speaking: Boolean get() = busy || pcm.playing
+
+    private fun handleAudioFocusLoss(transient: Boolean) {
+        if (!transient) {
+            pausedByFocusLoss = true
+            silence()
+            playback?.setOriginalLevel(1f)
+            return
+        }
+        pausedByFocusLoss = true
+        if (pcm.playing && !pcm.paused) {
+            pcm.pause()
+        } else if (busy && !pcm.playing) {
+            val cur = _current.value
+            silence()
+            if (cur != null && cur.speakable && cur.end > lastTime + 0.3) {
+                playedIds.remove(cur.id)
+                if (lastTime >= 0) resync(lastTime)
+            }
+        }
+    }
+
+    private fun handleAudioFocusGain() {
+        if (pausedByFocusLoss) {
+            pausedByFocusLoss = false
+            if (pcm.paused && lastPlayingState) {
+                pcm.resume()
+            }
+        }
+        handleAudioRecovery()
+    }
+
+    /** Recovers audio state after focus gain, route change, fullscreen switch, or rotation. */
+    fun handleAudioRecovery() {
+        if (!dubEnabled) return
+        if (pausedByFocusLoss) {
+            pausedByFocusLoss = false
+        }
+        val stuck = busy && !pcm.playing && speakJob == null
+        if (stuck) {
+            busy = false
+            _isSpeakingNow.value = false
+            _current.value = null
+        }
+        if (lastTime >= 0) {
+            resync(lastTime, keepSpeaking = speaking)
+            pumpPrefetch(lastTime)
+        }
+        reassertDuckNow()
+    }
+
+    fun reassertDuckNow() {
+        lastDuckAssertWallMs = System.currentTimeMillis()
+        if (dubEnabled && (speaking || _isSpeakingNow.value)) {
+            playback?.setOriginalLevel(originalLevel)
+        }
+    }
+
+    private fun triggerSelfRecovery() {
+        val now = System.currentTimeMillis()
+        if (now - lastSelfRecoveryWallMs < 4000L) return
+        lastSelfRecoveryWallMs = now
+        firstUnheardLineWallMs = 0L
+        val cur = _current.value
+        silence()
+        audioFocus.request()
+        if (lastTime >= 0) {
+            if (cur != null && cur.speakable && cur.end > lastTime + 0.3) {
+                playedIds.remove(cur.id)
+            }
+            _current.value = null
+            resync(lastTime, keepSpeaking = false)
+            pumpPrefetch(lastTime)
+        }
+        reassertDuckNow()
+    }
 
     private val currentSettingsKey: String
         get() = "${language.code}|${voiceMode.id}|$voiceId|${"%.2f".format(userSpeed)}"
@@ -198,11 +288,14 @@ class DubEngine(private val context: Context) {
         _isSpeakingNow.value = false
         val sorted = new.sortedBy { it.start }
         _lines.value = sorted
+        lineById.clear()
+        for (l in sorted) lineById[l.id] = l
         playedIds.clear()
         cache.clear()
         cancelPrefetch()
         gateWaitStartedAtMs = null
         gatingLineId = null
+        firstUnheardLineWallMs = 0L
         if (sorted.isEmpty()) resetLagStats()
         val anchor = max(lastTime, 0.0)
         if (anchor > 0.5) {
@@ -221,9 +314,10 @@ class DubEngine(private val context: Context) {
         if (more.isEmpty()) return
         val combined = (_lines.value + more).sortedBy { it.start }
         _lines.value = combined
+        for (l in more) lineById[l.id] = l
         val anchor = max(lastTime, 0.0)
         resync(anchor, keepSpeaking = true)
-        evictCache(anchor)
+        evictCache(anchor, force = true)
         if (dubEnabled) pumpPrefetch(anchor)
     }
 
@@ -280,7 +374,9 @@ class DubEngine(private val context: Context) {
 
     fun release() {
         stop()
+        audioFocus.abandon()
         cache.clear()
+        lineById.clear()
         playedIds.clear()
         updateReadyCount()
         scope.cancel()
@@ -452,6 +548,22 @@ class DubEngine(private val context: Context) {
         if (pausedByVideo) {
             pcm.resume()
             pausedByVideo = false
+            reassertDuckNow()
+        }
+        if (pausedByFocusLoss) {
+            return
+        }
+
+        // Re-assert original-audio ducking every ~1 s while dubbing so WebView/YouTube cannot unmute
+        if (speaking && nowMs - lastDuckAssertWallMs >= 1000L) {
+            lastDuckAssertWallMs = nowMs
+            playback?.setOriginalLevel(originalLevel)
+        }
+
+        // Self-check: if captions advance while playing but no audio buffer was scheduled for > 3 s, recover automatically
+        if (firstUnheardLineWallMs > 0L && nowMs - firstUnheardLineWallMs > 3000L && lastAudioScheduledWallMs < firstUnheardLineWallMs) {
+            triggerSelfRecovery()
+            return
         }
 
         val l = _lines.value
@@ -520,17 +632,18 @@ class DubEngine(private val context: Context) {
         inFlightUrgent = false
     }
 
-    private fun evictCache(t: Double) {
+    private fun evictCache(t: Double, force: Boolean = false) {
         if (cache.isEmpty()) return
-        val l = _lines.value
-        val byId = l.associateBy { it.id }
+        val nowMs = System.currentTimeMillis()
+        if (!force && nowMs - lastEvictWallMs < 1000L) return
+        lastEvictWallMs = nowMs
         val curId = _current.value?.id
         var changed = false
         val it = cache.keys.iterator()
         while (it.hasNext()) {
             val id = it.next()
             if (id == curId && _isSpeakingNow.value) continue
-            val line = byId[id]
+            val line = lineById[id]
             if (id in playedIds || line == null || line.end < t - 1.0 || line.start > t + LOOKAHEAD_WINDOW + 6.0) {
                 it.remove()
                 changed = true
@@ -761,15 +874,24 @@ class DubEngine(private val context: Context) {
     }
 
     private fun playPcm(samples: FloatArray, sampleRate: Int, line: DubLine, my: Int) {
-        recordAudioStartLag(line)
-        started()
-        pcm.play(samples, sampleRate) {
+        audioFocus.request()
+        val ok = pcm.play(samples, sampleRate) {
             if (my == speakToken) finished()
         }
-        if (pausedByVideo) pcm.pause()
+        if (ok) {
+            recordAudioStartLag(line)
+            started()
+            if (pausedByVideo) pcm.pause()
+        } else if (firstUnheardLineWallMs == 0L) {
+            firstUnheardLineWallMs = System.currentTimeMillis()
+        }
     }
 
     private fun speakSystem(line: DubLine, voice: Voice?, pitch: Float, factor: Float, my: Int) {
+        audioFocus.request()
+        if (firstUnheardLineWallMs == 0L) {
+            firstUnheardLineWallMs = System.currentTimeMillis()
+        }
         SystemTts.speak(
             text = line.text,
             voice = voice,
@@ -791,6 +913,9 @@ class DubEngine(private val context: Context) {
     private fun started() {
         restoreRunnable?.let { main.removeCallbacks(it) }
         restoreRunnable = null
+        lastAudioScheduledWallMs = System.currentTimeMillis()
+        lastDuckAssertWallMs = lastAudioScheduledWallMs
+        firstUnheardLineWallMs = 0L
         playback?.setOriginalLevel(originalLevel)
     }
 

@@ -36,6 +36,7 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
     /// Live-dub messages (tick / cue / capmode / pcm / panel) are handed to the live session.
     var onLive: (([String: Any]) -> Void)?
     var onPageNavigated: (() -> Void)?
+    var onFullscreenRequest: ((Bool?) -> Void)?
     weak var webView: WKWebView?
     let start: URL
     private var frames: [String: FrameState] = [:]
@@ -52,8 +53,10 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.preferences.isElementFullscreenEnabled = false
         let ucc = WKUserContentController()
-        // Inject at document start across all frames so fetch/XHR subtitle & stream hooks catch initial requests.
+        // Inject fullscreen interceptor + stream/caption hooks at document start across all frames.
+        ucc.addUserScript(WKUserScript(source: ScriptLoader.js("fs-hook"), injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: ScriptLoader.js("web-find"), injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: ScriptLoader.js("web-capture"), injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.add(WeakScriptHandler(self), name: "vdweb")
@@ -133,6 +136,15 @@ final class WebFinder: NSObject, ObservableObject, WKScriptMessageHandler, WKNav
                 pickWarning = "यह इन-मेमोरी स्ट्रीम बहुत बड़ी है — कृपया ऊपर 'लाइव डब' इस्तेमाल करें या सीधा लिंक पेस्ट करें।"
             } else {
                 pickWarning = "यह स्ट्रीम (MSE/DRM) सीधे फाइल के रूप में डाउनलोड नहीं हो सकती — कृपया 'लाइव डब' इस्तेमाल करें।"
+            }
+
+        case "fullscreen":
+            if (m["toggle"] as? Bool) == true {
+                onFullscreenRequest?(nil)
+            } else if let enter = m["enter"] as? Bool {
+                onFullscreenRequest?(enter)
+            } else {
+                onFullscreenRequest?(true)
             }
 
         default:
@@ -329,6 +341,18 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     private var screenProbeTask: Task<Void, Never>?
     private var autoFallbackTask: Task<Void, Never>?
     private var lineSub: AnyCancellable?
+    private(set) var isInFullScreen = false
+
+    func setFullScreenState(_ on: Bool) {
+        isInFullScreen = on
+        if on {
+            screenProbeTask?.cancel()
+            screenProbeTask = nil
+        }
+        finder.js("window.__vdSetAppFullscreen && __vdSetAppFullscreen(\(on ? "true" : "false"))")
+        try? AVAudioSessionHelper.activate()
+        engine.handleAudioSessionOrEngineRecovered()
+    }
 
     init(finder: WebFinder) {
         self.finder = finder
@@ -656,14 +680,17 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
 
     private func startBackgroundWebScreenProbe(gen: Int) {
         screenProbeTask?.cancel()
+        screenProbeTask = nil
+        guard !isInFullScreen, ocrTask == nil else { return }
         screenSubtitlesAlsoFound = false
         let ocrLang = ocrLanguage
         screenProbeTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { if gen == self.sessionGen { self.screenProbeTask = nil } }
             var hits = 0
             for _ in 0..<8 {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, gen == self.sessionGen, self.active, self.activeSource == .textSubtitles else { return }
+                guard !Task.isCancelled, gen == self.sessionGen, self.active, self.activeSource == .textSubtitles, !self.isInFullScreen, self.ocrTask == nil else { return }
                 guard self.isVideoPlaying, let wv = self.finder.webView else { continue }
                 let vr = self.effectiveVideoRect(in: wv)
                 guard let snap = await WebViewOCRSampler.captureBand(
@@ -706,6 +733,8 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     }
 
     private func startWebOCRLoop(gen: Int) {
+        screenProbeTask?.cancel()
+        screenProbeTask = nil
         ocrTask?.cancel()
         let ocrLang = ocrLanguage
         ocrTask = Task { @MainActor [weak self] in
@@ -814,7 +843,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         }
         guard active, gen == sessionGen, !Task.isCancelled else { return }
         if target == .hi && hinglish {
-            out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? speech : nil)
+            out = await Hinglish.shared.convertAsync(out, english: LangUtil.same(src, "en") ? speech : nil)
         }
         let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -944,6 +973,10 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
                 warning = "इस वीडियो में पेज सबटाइटल नहीं मिले — स्रोत बदलकर 'स्क्रीन पर लिखे सबटाइटल' चुनें या डाउनलोड करके डब करें।"
             }
 
+        case "nativeFullscreenEnded":
+            try? AVAudioSessionHelper.activate()
+            engine.handleAudioSessionOrEngineRecovered()
+
         case "panel":
             switch m["action"] as? String {
             case "toggle":
@@ -1050,12 +1083,18 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
                 }
             }
             guard active, gen == sessionGen, !Task.isCancelled else { return }
+            if target == .hi && hinglish {
+                let batch = speakableIndices.enumerated().map { pos, idx -> (hindi: String, english: String?) in
+                    let item = valid[idx]
+                    let raw = pos < texts.count ? texts[pos] : item.speechText
+                    return (raw, LangUtil.same(item.effectiveSrc, "en") ? item.speechText : nil)
+                }
+                texts = await Hinglish.shared.convertBatch(batch)
+                guard active, gen == sessionGen, !Task.isCancelled else { return }
+            }
             for (pos, idx) in speakableIndices.enumerated() {
                 let item = valid[idx]
-                var out = pos < texts.count ? texts[pos] : item.speechText
-                if target == .hi && hinglish {
-                    out = Hinglish.shared.convert(out, english: LangUtil.same(item.effectiveSrc, "en") ? item.speechText : nil)
-                }
+                let out = pos < texts.count ? texts[pos] : item.speechText
                 translatedMap[idx] = out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
@@ -1117,6 +1156,7 @@ struct WebBrowserView: View {
     @State private var fsShowControls = true
     @State private var orbPanelOpen = false
     @State private var fsHideTask: Task<Void, Never>?
+    @State private var ytDownloadID: String?
 
     private static let quickSites: [(title: String, url: String, isYouTube: Bool)] = [
         ("YouTube", "https://m.youtube.com", false),
@@ -1211,11 +1251,22 @@ struct WebBrowserView: View {
                 bottomControls
             }
         }
-        .background(Theme.deep.ignoresSafeArea())
+        .background(isFullScreen ? Color.black.ignoresSafeArea() : Theme.deep.ignoresSafeArea())
         .translationHost(live.translator)
         .navigationTitle(embeddedInTab ? "" : (finder.title.isEmpty ? (finder.currentPageURL.host ?? "वेब") : finder.title))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isFullScreen ? .hidden : .visible, for: .navigationBar)
+        .toolbar(isFullScreen ? .hidden : .visible, for: .tabBar)
+        .statusBarHidden(isFullScreen)
+        .sheet(isPresented: Binding(
+            get: { ytDownloadID != nil },
+            set: { if !$0 { ytDownloadID = nil } }
+        )) {
+            if let vid = ytDownloadID {
+                YouTubeDownloadSheet(videoId: vid)
+                    .environmentObject(state)
+            }
+        }
         .toolbar {
             if !embeddedInTab {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -1236,10 +1287,30 @@ struct WebBrowserView: View {
         .onChange(of: orbPanelOpen) { _, open in
             if !open && isFullScreen { scheduleHideWebFS() }
         }
-        .onAppear { live.configure(state: state) }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if isFullScreen && UIDevice.current.orientation == .portrait && !orbPanelOpen {
+                exitWebFullScreen()
+            } else {
+                live.engine.reassertDuckNow()
+            }
+        }
+        .onAppear {
+            live.configure(state: state)
+            finder.onFullscreenRequest = { enter in
+                if let enter {
+                    if enter { enterWebFullScreen() } else { exitWebFullScreen() }
+                } else {
+                    if isFullScreen { exitWebFullScreen() } else { enterWebFullScreen() }
+                }
+            }
+        }
         .onDisappear {
             fsHideTask?.cancel()
             fsHideTask = nil
+            if isFullScreen {
+                OrientationHelper.setFullScreen(false)
+            }
+            finder.onFullscreenRequest = nil
             if !embeddedInTab {
                 live.close()
                 finder.close()
@@ -1397,11 +1468,27 @@ struct WebBrowserView: View {
     }
 
     private func enterWebFullScreen() {
+        guard !isFullScreen else {
+            live.setFullScreenState(true)
+            return
+        }
         withAnimation(.easeOut(duration: 0.18)) {
             isFullScreen = true
             fsShowControls = true
         }
+        live.setFullScreenState(true)
+        OrientationHelper.setFullScreen(true)
         scheduleHideWebFS()
+    }
+
+    private func exitWebFullScreen() {
+        guard isFullScreen else { return }
+        orbPanelOpen = false
+        withAnimation(.easeOut(duration: 0.18)) {
+            isFullScreen = false
+        }
+        live.setFullScreenState(false)
+        OrientationHelper.setFullScreen(false)
     }
 
     private var bottomControls: some View {
@@ -1527,13 +1614,32 @@ struct WebBrowserView: View {
 
     private var webFullScreenOverlay: some View {
         ZStack {
+            // Top-edge swipe-down gesture to exit fullscreen cleanly
+            VStack {
+                Color.clear
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 24)
+                            .onEnded { val in
+                                if val.translation.height > 48 && abs(val.translation.height) > abs(val.translation.width) {
+                                    exitWebFullScreen()
+                                }
+                            }
+                    )
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.18)) { fsShowControls.toggle() }
+                        if fsShowControls { scheduleHideWebFS() }
+                    }
+                Spacer()
+            }
+
             // Top-left exit fullscreen pill + source badge + debug lag overlay + tappable screen hint
             if fsShowControls {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Button {
-                            orbPanelOpen = false
-                            withAnimation(.easeOut(duration: 0.18)) { isFullScreen = false }
+                            exitWebFullScreen()
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -1571,21 +1677,8 @@ struct WebBrowserView: View {
                 .padding(.top, 10)
             }
 
-            if !fsShowControls && !orbPanelOpen {
-                VStack {
-                    Color.clear
-                        .frame(height: 36)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.18)) { fsShowControls = true }
-                            scheduleHideWebFS()
-                        }
-                    Spacer()
-                }
-            }
-
-            CaptionOverlayView(
-                line: live.engine.current,
+            LiveCaptionOverlay(
+                engine: live.engine,
                 mode: state.captionMode,
                 dubEnabled: live.active,
                 bottomPadding: 28
@@ -1626,8 +1719,7 @@ struct WebBrowserView: View {
                 onSelectSpeed: { live.setUserSpeed($0) },
                 statusText: !live.status.isEmpty ? live.status : (live.active ? "सुन रहा हूँ…" : "डब बंद"),
                 onCloseFullScreen: {
-                    orbPanelOpen = false
-                    isFullScreen = false
+                    exitWebFullScreen()
                 },
                 onQuickDownload: {
                     triggerDownloadChosenVideo()
@@ -1672,12 +1764,12 @@ struct WebBrowserView: View {
             finder.pickWarning = "कृपया सही लिंक डालें (https://…)"
             return
         }
+        manualDownloadLink = ""
         if let yt = LinkRouter.youtubeID(url) {
-            state.path.append(.youtube(yt))
+            ytDownloadID = yt
             return
         }
         Downloader.setReferer(finder.currentPageURL, for: url)
-        manualDownloadLink = ""
         state.path.append(.download(url))
     }
 }
@@ -2218,6 +2310,15 @@ struct DownloadView: View {
     init(url: URL) { _dl = StateObject(wrappedValue: Downloader(url: url)) }
 
     var body: some View {
+        if let yt = LinkRouter.youtubeID(dl.url) {
+            YouTubeDownloadSheet(videoId: yt, embedded: true)
+                .environmentObject(state)
+        } else {
+            standardDownloadBody
+        }
+    }
+
+    private var standardDownloadBody: some View {
         VStack(spacing: 18) {
             Image(systemName: dl.error == nil ? "arrow.down.circle" : "exclamationmark.triangle.fill")
                 .font(.system(size: 54))

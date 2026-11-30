@@ -31,6 +31,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun HomeScreen(
@@ -38,6 +40,7 @@ fun HomeScreen(
     onGoRoute: (Route) -> Unit,
     onSwitchTab: (AppTab) -> Unit,
     onOpenFile: (Uri) -> Unit,
+    onDownloadYouTube: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     var link by remember { mutableStateOf("") }
@@ -49,7 +52,10 @@ fun HomeScreen(
     val voiceError by VoiceDownloader.lastError.collectAsState()
     val videoDownloads by VideoDownloadManager.downloads.collectAsState()
 
-    val hasHindiVoice = remember(prefs.voiceVersion) { VoiceLibrary.hasHindiPacks(context) }
+    var hasHindiVoice by remember { mutableStateOf(true) }
+    LaunchedEffect(prefs.voiceVersion) {
+        hasHindiVoice = withContext(Dispatchers.IO) { VoiceLibrary.hasHindiPacks(context) }
+    }
     val prathamEntry = remember { OfficialVoiceCatalog.byId("pratham")!! }
     val prathamDl = voiceDownloads[prathamEntry.id]
 
@@ -70,7 +76,7 @@ fun HomeScreen(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text("VaaniDub", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
-                Text("ऑन-डिवाइस हिंदी डबिंग · v1.0.0", color = VdColors.TextSecondary, fontSize = 12.sp)
+                Text("ऑन-डिवाइस हिंदी डबिंग · v${BuildConfig.VERSION_NAME}", color = VdColors.TextSecondary, fontSize = 12.sp)
             }
             IconButton(onClick = { onSwitchTab(AppTab.SETTINGS) }) {
                 Icon(Icons.Filled.Settings, "सेटिंग्स", tint = Color.White)
@@ -234,7 +240,16 @@ fun HomeScreen(
                         Text("चलाओ और डब करो", fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
-                        onClick = { LinkRouter.normalize(link)?.let { onGoRoute(Route.Download(it)) } },
+                        onClick = {
+                            LinkRouter.normalize(link)?.let { normalized ->
+                                val ytId = LinkRouter.youtubeId(normalized)
+                                if (ytId != null) {
+                                    onDownloadYouTube(ytId)
+                                } else {
+                                    onGoRoute(Route.Download(normalized))
+                                }
+                            }
+                        },
                         enabled = link.isNotBlank(),
                     ) {
                         Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
@@ -352,10 +367,14 @@ fun MyVideosScreen(
     onOpenVideo: (source: String, title: String) -> Unit,
     onOpenFile: (Uri) -> Unit,
     onNotify: (String) -> Unit,
+    onDownloadYouTube: (String) -> Unit = {},
+    onDownloadUrl: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     var items by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var showLinkBar by remember { mutableStateOf(false) }
+    var linkInput by remember { mutableStateOf("") }
     val downloads by VideoDownloadManager.downloads.collectAsState()
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -389,6 +408,9 @@ fun MyVideosScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("मेरी वीडियो", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(onClick = { showLinkBar = !showLinkBar }) {
+                Icon(Icons.Filled.Download, "लिंक से डाउनलोड", tint = if (showLinkBar) VdColors.Accent else Color.White)
+            }
             TextButton(onClick = { folderPicker.launch(null) }) {
                 Icon(Icons.Filled.CreateNewFolder, null, tint = VdColors.Accent, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
@@ -396,6 +418,43 @@ fun MyVideosScreen(
             }
             IconButton(onClick = { filePicker.launch(arrayOf("video/*", "audio/*", "application/octet-stream")) }) {
                 Icon(Icons.Filled.Add, "फाइल खोलें", tint = Color.White)
+            }
+        }
+
+        if (showLinkBar) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = VdColors.CardBg,
+                border = BorderStroke(1.dp, VdColors.Border),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            ) {
+                Row(
+                    Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = linkInput,
+                        onValueChange = { linkInput = it },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("YouTube या वीडियो लिंक पेस्ट करें", fontSize = 12.5.sp) },
+                        textStyle = LocalTextStyle.current.copy(fontSize = 13.sp, color = Color.White),
+                    )
+                    Button(
+                        onClick = {
+                            val normalized = LinkRouter.normalize(linkInput) ?: return@Button
+                            val ytId = LinkRouter.youtubeId(normalized)
+                            linkInput = ""
+                            showLinkBar = false
+                            if (ytId != null) onDownloadYouTube(ytId) else onDownloadUrl(normalized)
+                        },
+                        enabled = linkInput.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = VdColors.Accent, contentColor = VdColors.OnAccent),
+                    ) {
+                        Text("डाउनलोड", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                }
             }
         }
 
@@ -604,8 +663,26 @@ fun DownloadScreen(
     url: String,
     suggestedName: String?,
     onDoneOpen: (path: String, title: String) -> Unit,
+    onOpenYouTubePlayer: (videoId: String) -> Unit = {},
+    onOpenMyVideos: () -> Unit = {},
     onBack: () -> Unit,
 ) {
+    val ytId = remember(url) { LinkRouter.youtubeId(url) }
+    if (ytId != null) {
+        Column(Modifier.fillMaxSize().background(VdColors.Deep)) {
+            VdTopBar("YouTube डाउनलोड", onBack)
+            YouTubeDownloadContent(
+                prefs = prefs,
+                videoId = ytId,
+                onDismiss = onBack,
+                onOpenLocal = onDoneOpen,
+                onOpenYouTubePlayer = onOpenYouTubePlayer,
+                onOpenMyVideos = onOpenMyVideos,
+            )
+        }
+        return
+    }
+
     val context = LocalContext.current
     val dlId = remember(url) { VideoDownloadManager.start(context, prefs, url, suggestedName) }
     val allDownloads by VideoDownloadManager.downloads.collectAsState()

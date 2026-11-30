@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 
 struct DubLine: Identifiable, Equatable {
     let id: Int
@@ -138,6 +139,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var gateWaitStartedAt: Double?
     private var gatingLineID: Int?
 
+    private static let logger = Logger(subsystem: "com.vaanidub.app", category: "DubEngine")
+
     // Playback state
     private let synth = AVSpeechSynthesizer()
     private let pcm = PCMPlayer()
@@ -147,6 +150,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var pendingSystemLine: DubLine?
     private var activeUtteranceID: ObjectIdentifier?
     private var next = 0
+    private var lineByID: [Int: DubLine] = [:]
     private var lastRawTime: Double = -1
     private var lastTime: Double = -1
     private var lastTickWallTime: Double = 0
@@ -155,9 +159,67 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var restoreWork: DispatchWorkItem?
     private var lagSamples: [Double] = []
 
+    // Resilience: periodic duck re-assertion (~1s) + 3s silent-audio self-check
+    private var lastEvictWallTime: Double = 0
+    private var lastDuckAssertWallTime: Double = 0
+    private var lastAudioScheduledWallTime: Double = 0
+    private var firstUnheardLineWallTime: Double = 0
+    private var unheardLinesCount: Int = 0
+    private var lastSelfRecoveryWallTime: Double = 0
+
     override init() {
         super.init()
         synth.delegate = self
+        pcm.onRecovered = { [weak self] in
+            self?.handleAudioSessionOrEngineRecovered()
+        }
+    }
+
+    /// Re-activates audio session, resets stale playback state, resumes scheduler at current time,
+    /// and re-applies original-audio ducking (called after fullscreen, rotation, interruption, or route change).
+    func handleAudioSessionOrEngineRecovered() {
+        try? AVAudioSessionHelper.activate()
+        let hadStuckSpeech = busy && !pcm.isPlaying && !synth.isSpeaking && speakTask == nil
+        if hadStuckSpeech {
+            busy = false
+            if isSpeakingNow { isSpeakingNow = false }
+            current = nil
+        }
+        if lastTime >= 0 {
+            resync(at: lastTime, keepSpeaking: speaking)
+            pumpPrefetch(at: lastTime)
+        }
+        reassertDuckNow()
+    }
+
+    /// Re-applies ducking immediately (e.g. after entering/exiting fullscreen or rotation).
+    func reassertDuckNow() {
+        lastDuckAssertWallTime = CFAbsoluteTimeGetCurrent()
+        if speaking || isSpeakingNow {
+            playback?.setOriginalLevel(originalLevel)
+        }
+    }
+
+    private func triggerSelfRecovery(reason: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastSelfRecoveryWallTime > 4.0 else { return }
+        lastSelfRecoveryWallTime = now
+        firstUnheardLineWallTime = 0
+        unheardLinesCount = 0
+        Self.logger.warning("Audio self-check recovery triggered: \(reason, privacy: .public)")
+        try? AVAudioSessionHelper.activate()
+        silence()
+        pcm.forceRecover()
+        if lastTime >= 0 {
+            // Allow the current line window to be re-tried if it is still active
+            if let cur = current, cur.speakable, cur.end > lastTime + 0.3 {
+                playedIDs.remove(cur.id)
+            }
+            current = nil
+            resync(at: lastTime, keepSpeaking: false)
+            pumpPrefetch(at: lastTime)
+        }
+        reassertDuckNow()
     }
 
     private var speaking: Bool { busy || synth.isSpeaking || pcm.isPlaying }
@@ -175,13 +237,17 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func setLines(_ new: [DubLine]) {
         silence()
         current = nil
-        isSpeakingNow = false
-        lines = new.sorted { $0.start < $1.start }
+        if isSpeakingNow { isSpeakingNow = false }
+        let sorted = new.sorted { $0.start < $1.start }
+        lines = sorted
+        lineByID = Dictionary(uniqueKeysWithValues: sorted.map { ($0.id, $0) })
         playedIDs.removeAll()
         cache.removeAll()
         cancelPrefetch()
         gateWaitStartedAt = nil
         gatingLineID = nil
+        firstUnheardLineWallTime = 0
+        unheardLinesCount = 0
         if new.isEmpty {
             resetLagStats()
         }
@@ -202,9 +268,10 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         guard !more.isEmpty else { return }
         lines.append(contentsOf: more)
         lines.sort { $0.start < $1.start }
+        for l in more { lineByID[l.id] = l }
         let anchor = max(lastTime, 0)
         resync(at: anchor, keepSpeaking: true)
-        evictCache(around: anchor)
+        evictCache(around: anchor, force: true)
         pumpPrefetch(at: anchor)
     }
 
@@ -453,6 +520,25 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             if synth.isPaused { synth.continueSpeaking() }
             pcm.resume()
             pausedByVideo = false
+            reassertDuckNow()
+        }
+
+        // Re-assert original-audio ducking every ~1 s while dubbing so WebKit/YouTube never resets mute/volume
+        if speaking && nowWall - lastDuckAssertWallTime >= 1.0 {
+            lastDuckAssertWallTime = nowWall
+            playback?.setOriginalLevel(originalLevel)
+        }
+
+        // Self-check: if captions advance while playing, or speech is active, but no audio buffer was
+        // scheduled for > 3 s, recover AVAudioEngine & session automatically!
+        if firstUnheardLineWallTime > 0 && nowWall - firstUnheardLineWallTime > 3.0 &&
+            (lastAudioScheduledWallTime < firstUnheardLineWallTime) {
+            triggerSelfRecovery(reason: "captions advancing with no audio buffer scheduled for >3s")
+            return
+        }
+        if busy && !pcm.isPlaying && !synth.isSpeaking && speakTask == nil && nowWall - lastAudioScheduledWallTime > 3.0 {
+            triggerSelfRecovery(reason: "busy flag stuck with idle audio engine for >3s")
+            return
         }
 
         // Skip non-speakable lines and lines whose window has already passed while not speaking
@@ -526,22 +612,22 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         inFlightUrgent = false
     }
 
-    private func evictCache(around t: Double) {
+    private func evictCache(around t: Double, force: Bool = false) {
         guard !cache.isEmpty else { return }
-        let validIDs = Set(lines.map(\.id))
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && now - lastEvictWallTime < 1.0 { return }
+        lastEvictWallTime = now
         var changed = false
         for id in Array(cache.keys) {
             if current?.id == id && isSpeakingNow { continue }
-            if playedIDs.contains(id) || !validIDs.contains(id) {
+            guard let line = lineByID[id] else {
                 cache.removeValue(forKey: id)
                 changed = true
                 continue
             }
-            if let line = lines.first(where: { $0.id == id }) {
-                if line.end < t - 1.0 || line.start > t + Self.lookaheadWindow + 6.0 {
-                    cache.removeValue(forKey: id)
-                    changed = true
-                }
+            if playedIDs.contains(id) || line.end < t - 1.0 || line.start > t + Self.lookaheadWindow + 6.0 {
+                cache.removeValue(forKey: id)
+                changed = true
             }
         }
         if changed { updateReadyCount() }
@@ -781,16 +867,24 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     private func playPCMBuffer(samples: [Float], sampleRate: Int, line: DubLine, token: Int) {
-        recordAudioStartLag(for: line)
-        started()
-        pcm.play(samples, sampleRate: sampleRate) { [weak self] in
+        let scheduled = pcm.play(samples, sampleRate: sampleRate) { [weak self] in
             guard let self, token == self.speakToken else { return }
             self.finished()
         }
-        if pausedByVideo { pcm.pause() }
+        if scheduled {
+            recordAudioStartLag(for: line)
+            started()
+            if pausedByVideo { pcm.pause() }
+        } else {
+            unheardLinesCount += 1
+            if firstUnheardLineWallTime == 0 {
+                firstUnheardLineWallTime = CFAbsoluteTimeGetCurrent()
+            }
+        }
     }
 
     private func speakSystem(line: DubLine, voice: AVSpeechSynthesisVoice?, pitch: Float, factor: Double) {
+        try? AVAudioSessionHelper.activate()
         let u = AVSpeechUtterance(string: line.text)
         u.voice = voice ?? AVSpeechSynthesisVoice(language: language.ttsCode)
         u.pitchMultiplier = pitch
@@ -800,7 +894,10 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         pendingSystemLine = line
         activeUtteranceID = ObjectIdentifier(u)
         busy = true
-        isSpeakingNow = true
+        if !isSpeakingNow { isSpeakingNow = true }
+        if firstUnheardLineWallTime == 0 {
+            firstUnheardLineWallTime = CFAbsoluteTimeGetCurrent()
+        }
         synth.speak(u)
     }
 
@@ -833,6 +930,10 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private func started() {
         restoreWork?.cancel()
         restoreWork = nil
+        lastAudioScheduledWallTime = CFAbsoluteTimeGetCurrent()
+        lastDuckAssertWallTime = lastAudioScheduledWallTime
+        firstUnheardLineWallTime = 0
+        unheardLinesCount = 0
         playback?.setOriginalLevel(originalLevel)
     }
 

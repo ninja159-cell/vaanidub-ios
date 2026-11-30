@@ -59,13 +59,15 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
     }
 
     weak var webView: WKWebView?
+    var onFullscreenRequest: ((Bool?) -> Void)? // nil = toggle, true = enter, false = exit
+    private(set) var isInFullScreen = false
 
     private weak var appState: AppState?
     private var target: DubLanguage = .hi
     private var ocrLanguage: OCRLanguageOption = .auto
     private var hinglish = true
     private var muteWhileSpeaking = true
-    private var videoId: String
+    private(set) var videoId: String
     private var started = false
 
     private var sessionGen = 0
@@ -111,7 +113,10 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.preferences.isElementFullscreenEnabled = false
         let ucc = WKUserContentController()
+        // Inject fullscreen interceptor at document start in ALL frames so YouTube never opens native AVKit fullscreen
+        ucc.addUserScript(WKUserScript(source: ScriptLoader.js("fs-hook"), injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: ScriptLoader.js("yt-hook"), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         ucc.addUserScript(WKUserScript(source: ScriptLoader.youtubePageScript(), injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         ucc.add(WeakScriptHandler(self), name: "vd")
@@ -119,9 +124,26 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = self
         wv.allowsBackForwardNavigationGestures = true
+        wv.isOpaque = false
+        wv.backgroundColor = .black
+        wv.scrollView.backgroundColor = .black
         wv.load(URLRequest(url: URL(string: "https://m.youtube.com/watch?v=\(videoId)")!))
         webView = wv
         return wv
+    }
+
+    func setFullScreenState(_ on: Bool) {
+        isInFullScreen = on
+        if on {
+            // Stop background screen-subtitle probe in fullscreen to prevent snapshot stalls
+            screenProbeTask?.cancel()
+            screenProbeTask = nil
+        }
+        webView?.evaluateJavaScript("window.__vdSetAppFullscreen && __vdSetAppFullscreen(\(on ? "true" : "false"))")
+        // Re-activate audio session & re-assert ducking after fullscreen layout/orientation change
+        try? AVAudioSessionHelper.activate()
+        engine.handleAudioSessionOrEngineRecovered()
+        webView?.evaluateJavaScript("window.__vd && __vd.reassertDuck && __vd.reassertDuck()")
     }
 
     func close() {
@@ -313,6 +335,18 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
                 activeSource = .youtubeCC
                 status = "YouTube की अपनी \(target.hindiName) आवाज़ चल रही है — अलग डब की ज़रूरत नहीं।"
             }
+        case "fullscreen":
+            if (m["toggle"] as? Bool) == true {
+                onFullscreenRequest?(nil)
+            } else if let enter = m["enter"] as? Bool {
+                onFullscreenRequest?(enter)
+            } else {
+                onFullscreenRequest?(true)
+            }
+        case "nativeFullscreenEnded":
+            try? AVAudioSessionHelper.activate()
+            engine.handleAudioSessionOrEngineRecovered()
+            webView?.evaluateJavaScript("window.__vd && __vd.reassertDuck && __vd.reassertDuck()")
         case "cues":
             let gen = sessionGen
             cuesTask?.cancel()
@@ -324,15 +358,23 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         }
     }
 
-    private struct Chunk {
+    private struct Chunk: Sendable {
         var start: Double
         var end: Double
         var text: String
         var tagOnly: Bool
     }
 
-    private func chunks(_ any: Any?) -> [Chunk] {
-        guard let arr = any as? [[String: Any]] else { return [] }
+    private struct CleanedYTItem: Sendable {
+        let start: Double
+        let end: Double
+        let sourceDisplay: String
+        let speech: String
+        let speakable: Bool
+    }
+
+    nonisolated private static func parseChunks(_ raw: [[String: Any]]?) -> [Chunk] {
+        guard let arr = raw else { return [] }
         return arr.compactMap { d in
             guard let s = (d["start"] as? NSNumber)?.doubleValue,
                   let e = (d["end"] as? NSNumber)?.doubleValue,
@@ -374,34 +416,34 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
         let srcLang = m["srcLang"] as? String ?? ""
         let translated = (m["translated"] as? Bool) ?? false
-        let rawLines = chunks(m["chunks"])
-        let src = chunks(m["srcChunks"])
+        // Extract sendable value arrays before offloading heavy SDH cleaning off MainActor
+        let rawChunks = Self.parseChunks(m["chunks"] as? [[String: Any]])
+        let srcChunks = Self.parseChunks(m["srcChunks"] as? [[String: Any]])
 
-        // Run unified SDH cleanup across every YouTube chunk (speaker labels, [MUSIC], (laughs), ♪ lyrics)
-        struct CleanedYTItem {
-            let start: Double
-            let end: Double
-            let sourceDisplay: String
-            let speech: String
-            let speakable: Bool
-        }
-        var items: [CleanedYTItem] = []
-        for (i, c) in rawLines.enumerated() {
-            let origText = i < src.count ? src[i].text : c.text
-            if c.tagOnly {
-                items.append(CleanedYTItem(start: c.start, end: c.end, sourceDisplay: origText, speech: "", speakable: false))
-                continue
+        // Run unified SDH cleanup across every YouTube chunk OFF the main thread
+        let items: [CleanedYTItem] = await Task.detached(priority: .userInitiated) {
+            var out: [CleanedYTItem] = []
+            out.reserveCapacity(rawChunks.count)
+            for (i, c) in rawChunks.enumerated() {
+                let origText = i < srcChunks.count ? srcChunks[i].text : c.text
+                if c.tagOnly {
+                    out.append(CleanedYTItem(start: c.start, end: c.end, sourceDisplay: origText, speech: "", speakable: false))
+                    continue
+                }
+                if let cleaned = SubtitleTextCleaner.cleanSDH(c.text) {
+                    out.append(CleanedYTItem(
+                        start: c.start,
+                        end: c.end,
+                        sourceDisplay: origText,
+                        speech: cleaned.speechText,
+                        speakable: !cleaned.isTagOnly
+                    ))
+                }
             }
-            if let cleaned = SubtitleTextCleaner.cleanSDH(c.text) {
-                items.append(CleanedYTItem(
-                    start: c.start,
-                    end: c.end,
-                    sourceDisplay: origText,
-                    speech: cleaned.speechText,
-                    speakable: !cleaned.isTagOnly
-                ))
-            }
-        }
+            return out
+        }.value
+
+        guard gen == sessionGen, !Task.isCancelled else { return }
 
         let speakableIndices = items.indices.filter { items[$0].speakable && !items[$0].speech.isEmpty }
         var texts = speakableIndices.map { items[$0].speech }
@@ -428,40 +470,59 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
         guard gen == sessionGen, !Task.isCancelled else { return }
 
-        var translatedMap: [Int: String] = [:]
         let srcIsEnglish = LangUtil.same(srcLang, "en")
-        for (pos, itemIdx) in speakableIndices.enumerated() {
-            var t = pos < texts.count ? texts[pos] : items[itemIdx].speech
-            if target == .hi && hinglish {
-                if srcIsEnglish {
-                    let l = items[itemIdx]
-                    let en = src.filter { $0.end > l.start + 0.05 && $0.start < l.end - 0.05 }.map(\.text).joined(separator: " ")
-                    t = Hinglish.shared.convert(t, english: en)
-                } else {
-                    t = Hinglish.shared.convert(t, english: nil)
+        if target == .hi && hinglish && !speakableIndices.isEmpty {
+            // Prepare English context pairings off-main and batch-convert via background Hinglish queue
+            let batchInputs: [(hindi: String, english: String?)] = await Task.detached(priority: .userInitiated) {
+                speakableIndices.enumerated().map { pos, itemIdx in
+                    let t = pos < texts.count ? texts[pos] : items[itemIdx].speech
+                    if srcIsEnglish {
+                        let l = items[itemIdx]
+                        let en = srcChunks
+                            .filter { $0.end > l.start + 0.05 && $0.start < l.end - 0.05 }
+                            .map(\.text)
+                            .joined(separator: " ")
+                        return (t, en)
+                    }
+                    return (t, nil)
                 }
-            }
-            translatedMap[itemIdx] = t
+            }.value
+            guard gen == sessionGen, !Task.isCancelled else { return }
+            texts = await Hinglish.shared.convertBatch(batchInputs)
         }
 
-        let dubLines: [DubLine] = items.enumerated().compactMap { i, item in
-            if item.speakable {
-                let finalT = (translatedMap[i] ?? item.speech).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !finalT.isEmpty else { return nil }
-                return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: finalT, pitch: nil, speakable: true)
-            } else {
-                guard !item.sourceDisplay.isEmpty else { return nil }
-                return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: item.sourceDisplay, pitch: nil, speakable: false)
+        guard gen == sessionGen, !Task.isCancelled else { return }
+
+        let finalTexts = texts
+        let dubLines: [DubLine] = await Task.detached(priority: .userInitiated) {
+            var translatedMap: [Int: String] = [:]
+            translatedMap.reserveCapacity(speakableIndices.count)
+            for (pos, itemIdx) in speakableIndices.enumerated() {
+                translatedMap[itemIdx] = pos < finalTexts.count ? finalTexts[pos] : items[itemIdx].speech
             }
-        }
+            return items.enumerated().compactMap { i, item in
+                if item.speakable {
+                    let finalT = (translatedMap[i] ?? item.speech).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !finalT.isEmpty else { return nil }
+                    return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: finalT, pitch: nil, speakable: true)
+                } else {
+                    guard !item.sourceDisplay.isEmpty else { return nil }
+                    return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: item.sourceDisplay, pitch: nil, speakable: false)
+                }
+            }
+        }.value
+
+        guard gen == sessionGen, !Task.isCancelled else { return }
 
         activeSource = .youtubeCC
         noCaptions = false
         engine.setLines(dubLines)
         status = ""
 
-        // Background probe: if burned-in subtitles ALSO exist on this YouTube video, show the hint pill!
-        startBackgroundScreenProbe(gen: gen)
+        // Background probe: only if not in fullscreen and not already dismissed
+        if !isInFullScreen && !screenHintDismissed {
+            startBackgroundScreenProbe(gen: gen)
+        }
     }
 
     // MARK: - YouTube On-Screen Vision OCR (`WKWebView.takeSnapshot(configuration:)` ~3 fps)
@@ -476,14 +537,17 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
     private func startBackgroundScreenProbe(gen: Int) {
         screenProbeTask?.cancel()
+        screenProbeTask = nil
+        guard !isInFullScreen, ocrTask == nil else { return }
         screenSubtitlesAlsoFound = false
         let ocrLang = ocrLanguage
         screenProbeTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { if gen == self.sessionGen { self.screenProbeTask = nil } }
             var hits = 0
             for _ in 0..<8 {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, gen == self.sessionGen, self.activeSource == .youtubeCC else { return }
+                guard !Task.isCancelled, gen == self.sessionGen, self.activeSource == .youtubeCC, !self.isInFullScreen, self.ocrTask == nil else { return }
                 guard self.isVideoPlaying, !self.isAdPlaying, let wv = self.webView else { continue }
                 let vr = self.effectiveVideoRect(in: wv)
                 guard let snap = await WebViewOCRSampler.captureBand(
@@ -518,6 +582,8 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
     }
 
     private func startYouTubeOCRLoop(gen: Int, explicitChoice: Bool) {
+        screenProbeTask?.cancel()
+        screenProbeTask = nil
         ocrTask?.cancel()
         activeSource = .screenOCR
         noCaptions = false
@@ -622,7 +688,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         }
         guard gen == sessionGen, !Task.isCancelled else { return }
         if target == .hi && hinglish {
-            out = Hinglish.shared.convert(out, english: LangUtil.same(src, "en") ? speech : nil)
+            out = await Hinglish.shared.convertAsync(out, english: LangUtil.same(src, "en") ? speech : nil)
         }
         let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -675,6 +741,7 @@ struct YouTubeDubView: View {
     @State private var fsShowControls = true
     @State private var orbPanelOpen = false
     @State private var fsHideTask: Task<Void, Never>?
+    @State private var downloadVideoID: String?
 
     init(videoId: String) {
         _session = StateObject(wrappedValue: YouTubeDubSession(videoId: videoId))
@@ -738,13 +805,23 @@ struct YouTubeDubView: View {
                 )
             }
         }
-        .background(Theme.deep.ignoresSafeArea())
+        .background(isFullScreen ? Color.black.ignoresSafeArea() : Theme.deep.ignoresSafeArea())
         .translationHost(session.translator)
         .navigationTitle("YouTube · \(state.target.hindiName)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isFullScreen ? .hidden : .visible, for: .navigationBar)
+        .toolbar(isFullScreen ? .hidden : .visible, for: .tabBar)
+        .statusBarHidden(isFullScreen)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    downloadVideoID = session.videoId
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .frame(minWidth: 36, minHeight: 44)
+                }
+                .accessibilityLabel("Download YouTube video")
+
                 LanguageMenu { session.configure(state: state); session.restart() }
                 Button {
                     enterFullScreen()
@@ -755,26 +832,75 @@ struct YouTubeDubView: View {
                 .accessibilityLabel("Fullscreen")
             }
         }
+        .sheet(isPresented: Binding(
+            get: { downloadVideoID != nil },
+            set: { if !$0 { downloadVideoID = nil } }
+        )) {
+            if let vid = downloadVideoID {
+                YouTubeDownloadSheet(videoId: vid)
+                    .environmentObject(state)
+            }
+        }
         .keepScreenAwake()
         .onChange(of: orbPanelOpen) { _, open in
             if !open && isFullScreen { scheduleHideFS() }
         }
-        .onAppear { session.configure(state: state) }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if isFullScreen && UIDevice.current.orientation == .portrait && !orbPanelOpen {
+                // Allow natural exit when user rotates phone back upright
+                exitFullScreen()
+            } else {
+                session.engine.reassertDuckNow()
+            }
+        }
+        .onAppear {
+            session.configure(state: state)
+            session.onFullscreenRequest = { enter in
+                if let enter {
+                    if enter { enterFullScreen() } else { exitFullScreen() }
+                } else {
+                    if isFullScreen { exitFullScreen() } else { enterFullScreen() }
+                }
+            }
+        }
         .onDisappear {
             fsHideTask?.cancel()
             fsHideTask = nil
+            if isFullScreen {
+                OrientationHelper.setFullScreen(false)
+            }
+            session.onFullscreenRequest = nil
             session.close()
         }
     }
 
     private var youtubeFullScreenOverlay: some View {
         ZStack {
+            // Top-edge swipe-down gesture to exit fullscreen cleanly
+            VStack {
+                Color.clear
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 24)
+                            .onEnded { val in
+                                if val.translation.height > 48 && abs(val.translation.height) > abs(val.translation.width) {
+                                    exitFullScreen()
+                                }
+                            }
+                    )
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.18)) { fsShowControls.toggle() }
+                        if fsShowControls { scheduleHideFS() }
+                    }
+                Spacer()
+            }
+
             if fsShowControls {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Button {
-                            orbPanelOpen = false
-                            withAnimation(.easeOut(duration: 0.18)) { isFullScreen = false }
+                            exitFullScreen()
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -812,21 +938,9 @@ struct YouTubeDubView: View {
                 .padding(.top, 10)
             }
 
-            if !fsShowControls && !orbPanelOpen {
-                VStack {
-                    Color.clear
-                        .frame(height: 36)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.18)) { fsShowControls = true }
-                            scheduleHideFS()
-                        }
-                    Spacer()
-                }
-            }
-
-            CaptionOverlayView(
-                line: session.engine.current,
+            // Isolated live caption overlay observing session.engine directly so Hindi captions always update in fullscreen!
+            LiveCaptionOverlay(
+                engine: session.engine,
                 mode: state.captionMode,
                 dubEnabled: session.dubEnabled,
                 bottomPadding: 28
@@ -866,8 +980,10 @@ struct YouTubeDubView: View {
                     ? session.status
                     : (session.dubEnabled ? "YouTube डब चालू · \(state.target.hindiName)" : "डब बंद"),
                 onCloseFullScreen: {
-                    orbPanelOpen = false
-                    isFullScreen = false
+                    exitFullScreen()
+                },
+                onQuickDownload: {
+                    downloadVideoID = session.videoId
                 },
                 onInteract: {
                     fsShowControls = true
@@ -878,11 +994,27 @@ struct YouTubeDubView: View {
     }
 
     private func enterFullScreen() {
+        guard !isFullScreen else {
+            session.setFullScreenState(true)
+            return
+        }
         withAnimation(.easeOut(duration: 0.18)) {
             isFullScreen = true
             fsShowControls = true
         }
+        session.setFullScreenState(true)
+        OrientationHelper.setFullScreen(true)
         scheduleHideFS()
+    }
+
+    private func exitFullScreen() {
+        guard isFullScreen else { return }
+        orbPanelOpen = false
+        withAnimation(.easeOut(duration: 0.18)) {
+            isFullScreen = false
+        }
+        session.setFullScreenState(false)
+        OrientationHelper.setFullScreen(false)
     }
 
     private func scheduleHideFS() {

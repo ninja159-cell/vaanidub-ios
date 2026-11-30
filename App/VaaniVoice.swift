@@ -1,6 +1,8 @@
 import AVFoundation
 import Foundation
+import os
 import SherpaOnnx
+import UIKit
 
 /// Speaker ids (sid) of the Hindi voices inside sherpa-onnx kokoro-multi-lang-v1_0's voices.bin.
 /// From the model's own metadata (speaker2id): hf_alpha->31, hf_beta->32, hm_omega->33, hm_psi->34.
@@ -212,61 +214,299 @@ enum VoiceLibrary {
     }
 }
 
-/// Plays synthesized audio through one AVAudioEngine.
+/// Plays synthesized audio through one AVAudioEngine with automatic recovery across
+/// interruptions (calls/Siri), route changes (Bluetooth/headphones), engine configuration
+/// changes (fullscreen/rotation), and app foreground transitions.
 @MainActor
 final class PCMPlayer {
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
+    private static let logger = Logger(subsystem: "com.vaanidub.app", category: "PCMPlayer")
+
+    private var engine = AVAudioEngine()
+    private var node = AVAudioPlayerNode()
     private var format: AVAudioFormat?
+    private var nodeAttached = false
+    private var needsRebuild = false
+    private var interrupted = false
+    private var lastSampleRate: Int = 22050
     private(set) var isPlaying = false
     private(set) var isPaused = false
+    private(set) var lastBufferScheduledAt: Double = 0
     private var generation = 0
+    private var watchdogTask: Task<Void, Never>?
+    private var observers: [NSObjectProtocol] = []
 
-    func prepare(sampleRate: Int) {
+    /// Fired after interruption end, route change, engine config change, or foreground resume.
+    var onRecovered: (() -> Void)?
+
+    init() {
+        installObservers()
+    }
+
+    deinit {
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func installObservers() {
+        let nc = NotificationCenter.default
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optVal = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor [weak self] in
+                self?.handleInterruption(typeRaw: typeVal, optionsRaw: optVal)
+            }
+        })
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let reasonVal = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                self?.handleRouteChange(reasonRaw: reasonVal)
+            }
+        })
+
+        observers.append(nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let objID = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if objID == nil || objID == ObjectIdentifier(self.engine) {
+                    self.handleEngineConfigurationChange()
+                }
+            }
+        })
+
+        observers.append(nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAppForegrounded()
+            }
+        })
+    }
+
+    private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt?) {
+        guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        switch type {
+        case .began:
+            interrupted = true
+            Self.logger.info("AVAudioSession interruption began")
+            if isPlaying && !isPaused {
+                node.pause()
+            }
+        case .ended:
+            interrupted = false
+            Self.logger.info("AVAudioSession interruption ended — recovering engine")
+            needsRebuild = true
+            recoverEngine(notify: true)
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleRouteChange(reasonRaw: UInt?) {
+        guard let reasonRaw, let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .wakeFromSleep, .routeConfigurationChange:
+            Self.logger.info("AVAudioSession route change (\(reason.rawValue)) — verifying engine")
+            needsRebuild = true
+            recoverEngine(notify: true)
+        default:
+            break
+        }
+    }
+
+    private func handleEngineConfigurationChange() {
+        Self.logger.info("AVAudioEngineConfigurationChange — rebuilding player graph")
+        needsRebuild = true
+        recoverEngine(notify: true)
+    }
+
+    private func handleAppForegrounded() {
+        if !engine.isRunning && (format != nil || isPlaying) {
+            Self.logger.info("App became active with stopped AVAudioEngine — recovering")
+            recoverEngine(notify: true)
+        }
+    }
+
+    /// Forces a clean AVAudioSession activation + AVAudioEngine rebuild/restart.
+    func forceRecover() {
+        interrupted = false
+        needsRebuild = true
+        recoverEngine(notify: true)
+    }
+
+    private func recoverEngine(notify: Bool) {
+        try? AVAudioSessionHelper.activate()
+        let rate = lastSampleRate > 0 ? lastSampleRate : 22050
+        let wasPlaying = isPlaying
+        if wasPlaying {
+            // Active buffer was aborted by the OS config/interruption change; release caller cleanly on next recovery
+            generation += 1
+            watchdogTask?.cancel()
+            watchdogTask = nil
+            isPlaying = false
+            isPaused = false
+        }
+        rebuildGraph(sampleRate: rate)
+        if notify {
+            onRecovered?()
+        }
+    }
+
+    private func rebuildGraph(sampleRate: Int) {
         guard sampleRate > 0,
               let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false) else { return }
-        if format == nil || format!.sampleRate != fmt.sampleRate {
-            if engine.isRunning { engine.stop() }
-            if format != nil { engine.disconnectNodeOutput(node) } else { engine.attach(node) }
-            engine.connect(node, to: engine.mainMixerNode, format: fmt)
-            format = fmt
+        lastSampleRate = sampleRate
+        if engine.isRunning { engine.stop() }
+        node.stop()
+        engine.reset()
+        // Recreate engine+node cleanly if previous graph got invalidated by an AVKit/route config change
+        if needsRebuild {
+            engine = AVAudioEngine()
+            node = AVAudioPlayerNode()
+            nodeAttached = false
+            needsRebuild = false
         }
-        if !engine.isRunning {
+        if !nodeAttached || !engine.attachedNodes.contains(node) {
+            engine.attach(node)
+            nodeAttached = true
+        } else {
+            engine.disconnectNodeOutput(node)
+        }
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        format = fmt
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            try? AVAudioSessionHelper.activate()
             try? engine.start()
         }
     }
 
-    func play(_ samples: [Float], sampleRate: Int, done: @escaping @MainActor () -> Void) {
-        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
-              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) else { done(); return }
+    func prepare(sampleRate: Int) {
+        guard sampleRate > 0 else { return }
+        lastSampleRate = sampleRate
+        if needsRebuild || format == nil || format!.sampleRate != Double(sampleRate) || !engine.attachedNodes.contains(node) {
+            try? AVAudioSessionHelper.activate()
+            rebuildGraph(sampleRate: sampleRate)
+            return
+        }
+        if !engine.isRunning {
+            try? AVAudioSessionHelper.activate()
+            engine.prepare()
+            if (try? engine.start()) == nil {
+                needsRebuild = true
+                rebuildGraph(sampleRate: sampleRate)
+            }
+        }
+    }
+
+    @discardableResult
+    func play(_ samples: [Float], sampleRate: Int, done: @escaping @MainActor () -> Void) -> Bool {
+        guard !samples.isEmpty, sampleRate > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) else {
+            done()
+            return false
+        }
         buf.frameLength = AVAudioFrameCount(samples.count)
         samples.withUnsafeBufferPointer { src in
-            buf.floatChannelData![0].update(from: src.baseAddress!, count: samples.count)
+            if let base = src.baseAddress {
+                buf.floatChannelData![0].update(from: base, count: samples.count)
+            }
         }
+
+        try? AVAudioSessionHelper.activate()
         prepare(sampleRate: sampleRate)
-        do { if !engine.isRunning { try engine.start() } } catch { done(); return }
+        if !engine.isRunning {
+            needsRebuild = true
+            rebuildGraph(sampleRate: sampleRate)
+        }
+        guard engine.isRunning else {
+            Self.logger.error("AVAudioEngine failed to start after rebuild")
+            done()
+            return false
+        }
+
         generation += 1
         let gen = generation
+        watchdogTask?.cancel()
+        watchdogTask = nil
+
         // Ensure no stale buffer remains queued from before a seek or rapid source switch.
         node.stop()
         isPlaying = true
         isPaused = false
+        lastBufferScheduledAt = CFAbsoluteTimeGetCurrent()
+
+        let expectedDuration = Double(samples.count) / Double(sampleRate)
         node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
+                self.watchdogTask?.cancel()
+                self.watchdogTask = nil
                 self.isPlaying = false
+                self.isPaused = false
                 done()
             }
         }
         node.play()
+
+        // Stall watchdog: if AVAudioEngine stops silently and never invokes completionCallback, recover automatically.
+        let timeoutNs = UInt64(max(3.0, expectedDuration + 2.5) * 1_000_000_000)
+        watchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard let self, !Task.isCancelled, gen == self.generation, self.isPlaying, !self.isPaused else { return }
+            Self.logger.warning("PCMPlayer buffer completion timed out after \(expectedDuration, format: .fixed(precision: 1))s — recovering engine")
+            self.isPlaying = false
+            self.needsRebuild = true
+            self.rebuildGraph(sampleRate: sampleRate)
+            done()
+        }
+        return true
     }
 
-    func pause() { if isPlaying && !isPaused { node.pause(); isPaused = true } }
-    func resume() { if isPlaying && isPaused { node.play(); isPaused = false } }
+    func pause() {
+        if isPlaying && !isPaused {
+            node.pause()
+            isPaused = true
+        }
+    }
+
+    func resume() {
+        if isPlaying && isPaused {
+            if !engine.isRunning {
+                try? AVAudioSessionHelper.activate()
+                try? engine.start()
+            }
+            node.play()
+            isPaused = false
+        }
+    }
 
     func stop() {
         generation += 1
-        node.stop()
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        if nodeAttached && engine.attachedNodes.contains(node) {
+            node.stop()
+        }
         isPlaying = false
         isPaused = false
     }
@@ -274,5 +514,6 @@ final class PCMPlayer {
     func shutdown() {
         stop()
         if engine.isRunning { engine.stop() }
+        onRecovered = nil
     }
 }
