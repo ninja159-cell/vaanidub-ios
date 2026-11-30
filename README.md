@@ -1,1 +1,1 @@
-Windows installer parts for the download release (built from vaanidub-desktop 1.16.1).
+Windows installer parts for the download release (vaanidub-desktop 1.16.5).
