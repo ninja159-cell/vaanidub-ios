@@ -39,6 +39,7 @@ final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScriptMessageHandler, WKNavigationDelegate {
     let engine = DubEngine()
     let translator = TranslatorBridge()
+    let transport = PlayerTransport()
 
     @Published var status = "YouTube खुल रहा है…"
     @Published var warning: String?
@@ -130,6 +131,38 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         wv.load(URLRequest(url: URL(string: "https://m.youtube.com/watch?v=\(videoId)")!))
         webView = wv
         return wv
+    }
+
+    // MARK: Fullscreen transport (YouTube-style controls drawn by the app)
+
+    func transportTogglePlay() {
+        webView?.evaluateJavaScript("window.__vd && __vd.togglePlay && __vd.togglePlay()")
+    }
+
+    func transportSeek(by seconds: Double) {
+        let target = max(0, lastTickTime + seconds)
+        transport.time = target
+        webView?.evaluateJavaScript("window.__vd && __vd.seekBy && __vd.seekBy(\(seconds))")
+    }
+
+    func transportSeek(to seconds: Double) {
+        let target = max(0, seconds)
+        transport.time = target
+        webView?.evaluateJavaScript("window.__vd && __vd.seekTo && __vd.seekTo(\(target))")
+    }
+
+    func transportLoadQualities() {
+        webView?.evaluateJavaScript("window.__vd && __vd.qualities ? __vd.qualities() : []") { [weak self] result, _ in
+            let list: [String] = ((result as? [String]) ?? []).filter { !$0.isEmpty }
+            Task { @MainActor [weak self] in
+                self?.transport.qualities = list
+            }
+        }
+    }
+
+    func transportSetQuality(_ q: String) {
+        let safe = q.replacingOccurrences(of: "'", with: "")
+        webView?.evaluateJavaScript("window.__vd && __vd.setQuality && __vd.setQuality('\(safe)')")
     }
 
     func setFullScreenState(_ on: Bool) {
@@ -322,6 +355,8 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
             lastTickTime = t
             isVideoPlaying = playing
             isAdPlaying = ad
+            let dur = (m["d"] as? NSNumber)?.doubleValue ?? 0
+            transport.update(time: t, duration: dur, playing: playing, ad: ad)
             if dubEnabled {
                 engine.tick(time: t, playing: playing && !ad)
             }
@@ -447,6 +482,37 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
         let speakableIndices = items.indices.filter { items[$0].speakable && !items[$0].speech.isEmpty }
         var texts = speakableIndices.map { items[$0].speech }
+
+        // YouTube translates auto-generated captions cue-by-cue (half sentences), which gives wrong words.
+        // When the phone already has the on-device models for this pair, translate whole sentences instead.
+        let srcKind = m["kind"] as? String ?? ""
+        if translated && srcKind == "asr" && !LangUtil.same(srcLang, target.rawValue) && !texts.isEmpty {
+            let srcLocale = LangUtil.appleLanguage(fromWhisper: srcLang)
+            if await translator.isInstalled(source: srcLocale, target: target.localeLanguage),
+               await translator.prepare(source: srcLocale, target: target.localeLanguage) {
+                let srcTexts: [String] = speakableIndices.map { idx in
+                    let raw = items[idx].sourceDisplay
+                    return SubtitleTextCleaner.cleanSDH(raw)?.speechText ?? raw
+                }
+                var out: [String] = []
+                var ok = true
+                for batch in stride(from: 0, to: srcTexts.count, by: 40) {
+                    guard gen == sessionGen, !Task.isCancelled else { return }
+                    do {
+                        out += try await translator.translate(Array(srcTexts[batch..<min(srcTexts.count, batch + 40)]))
+                    } catch {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && out.count == texts.count {
+                    texts = zip(out, texts).map { pair in
+                        let t = pair.0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return t.isEmpty ? pair.1 : t
+                    }
+                }
+            }
+        }
 
         if !translated && !LangUtil.same(srcLang, target.rawValue) && !texts.isEmpty {
             status = "फोन पर अनुवाद कर रहा हूँ…"
@@ -866,6 +932,21 @@ struct YouTubeDubView: View {
 
     private var youtubeFullScreenOverlay: some View {
         ZStack {
+            // Tap anywhere: show/hide the player controls (like YouTube). Double-tap left/right: ∓10 s.
+            // Turns itself off during ads so YouTube's own "Skip ad" button stays tappable.
+            FullscreenTapLayer(
+                transport: session.transport,
+                onSingleTap: {
+                    withAnimation(.easeOut(duration: 0.18)) { fsShowControls.toggle() }
+                    if fsShowControls { scheduleHideFS() }
+                },
+                onDoubleTap: { leftSide in
+                    session.transportSeek(by: leftSide ? -10 : 10)
+                    fsShowControls = true
+                    scheduleHideFS()
+                }
+            )
+
             // Top-edge swipe-down gesture to exit fullscreen cleanly
             VStack {
                 Color.clear
@@ -933,7 +1014,29 @@ struct YouTubeDubView: View {
                 engine: session.engine,
                 mode: state.captionMode,
                 dubEnabled: session.dubEnabled,
-                bottomPadding: 28
+                bottomPadding: fsShowControls ? 104 : 28
+            )
+            .allowsHitTesting(false)
+
+            // YouTube-style controls: ⟲10, play/pause, ⟳10, time + seek bar, captions, settings, exit
+            FullscreenTransportControls(
+                transport: session.transport,
+                visible: fsShowControls && !orbPanelOpen,
+                captionsOn: state.captionMode != .off,
+                speed: session.userSpeed,
+                captionMode: state.captionMode,
+                onTogglePlay: { session.transportTogglePlay() },
+                onSeekBy: { session.transportSeek(by: $0) },
+                onSeekTo: { session.transportSeek(to: $0) },
+                onToggleCaptions: {
+                    state.captionMode = (state.captionMode == .off) ? .translated : .off
+                },
+                onSelectSpeed: { session.setUserSpeed($0) },
+                onSelectCaptionMode: { state.captionMode = $0 },
+                onSelectQuality: { session.transportSetQuality($0) },
+                onLoadQualities: { session.transportLoadQualities() },
+                onExitFullScreen: { exitFullScreen() },
+                onInteract: { scheduleHideFS() }
             )
 
             FullscreenAssistantOrb(
@@ -1014,5 +1117,30 @@ struct YouTubeDubView: View {
             guard !Task.isCancelled, !orbPanelOpen else { return }
             withAnimation(.easeOut(duration: 0.2)) { fsShowControls = false }
         }
+    }
+}
+
+
+/// Full-screen tap catcher for the app's fullscreen video: single tap toggles the controls,
+/// double tap on the left/right half seeks ∓10 s. Disabled while an ad is playing.
+struct FullscreenTapLayer: View {
+    @ObservedObject var transport: PlayerTransport
+    var onSingleTap: () -> Void
+    var onDoubleTap: (_ leftSide: Bool) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture(count: 2)
+                        .onEnded { value in
+                            onDoubleTap(value.location.x < geo.size.width / 2)
+                        }
+                        .exclusively(before: TapGesture(count: 1).onEnded { onSingleTap() })
+                )
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(!transport.isAd)
     }
 }

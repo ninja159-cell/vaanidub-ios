@@ -311,6 +311,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
 
     let engine = DubEngine()
     let translator = TranslatorBridge()
+    let transport = PlayerTransport()
     private let finder: WebFinder
     private weak var appState: AppState?
     private var target: DubLanguage = .hi
@@ -624,6 +625,18 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         syncPanel()
     }
 
+    // MARK: Fullscreen transport (app-drawn controls for web videos)
+    func transportTogglePlay() { finder.js("window.__vdCap && __vdCap.transport && __vdCap.transport('toggle', 0)") }
+    func transportSeek(by seconds: Double) {
+        transport.time = max(0, transport.time + seconds)
+        finder.js("window.__vdCap && __vdCap.transport && __vdCap.transport('seekBy', \(seconds))")
+    }
+    func transportSeek(to seconds: Double) {
+        let target = max(0, seconds)
+        transport.time = target
+        finder.js("window.__vdCap && __vdCap.transport && __vdCap.transport('seekTo', \(target))")
+    }
+
     func setUserSpeed(_ speed: Float) {
         userSpeed = speed
         engine.userSpeed = speed
@@ -884,6 +897,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
             let playing = (m["playing"] as? Bool) ?? false
             let hasCap = (m["hasCaptions"] as? Bool) ?? false
             let src = m["src"] as? String ?? ""
+            transport.update(time: t, duration: (m["d"] as? NSNumber)?.doubleValue ?? 0, playing: playing, ad: false)
 
             if let vr = m["videoRect"] as? [String: Any],
                let x = (vr["x"] as? NSNumber)?.doubleValue,
@@ -1640,6 +1654,19 @@ struct WebBrowserView: View {
 
     private var webFullScreenOverlay: some View {
         ZStack {
+            FullscreenTapLayer(
+                transport: live.transport,
+                onSingleTap: {
+                    withAnimation(.easeOut(duration: 0.18)) { fsShowControls.toggle() }
+                    if fsShowControls { scheduleHideWebFS() }
+                },
+                onDoubleTap: { leftSide in
+                    live.transportSeek(by: leftSide ? -10 : 10)
+                    fsShowControls = true
+                    scheduleHideWebFS()
+                }
+            )
+
             // Top-edge swipe-down gesture to exit fullscreen cleanly
             VStack {
                 Color.clear
@@ -1707,7 +1734,26 @@ struct WebBrowserView: View {
                 engine: live.engine,
                 mode: state.captionMode,
                 dubEnabled: live.active,
-                bottomPadding: 28
+                bottomPadding: fsShowControls ? 104 : 28
+            )
+            .allowsHitTesting(false)
+
+            FullscreenTransportControls(
+                transport: live.transport,
+                visible: fsShowControls && !orbPanelOpen,
+                captionsOn: state.captionMode != .off,
+                speed: live.userSpeed,
+                captionMode: state.captionMode,
+                onTogglePlay: { live.transportTogglePlay() },
+                onSeekBy: { live.transportSeek(by: $0) },
+                onSeekTo: { live.transportSeek(to: $0) },
+                onToggleCaptions: {
+                    state.captionMode = (state.captionMode == .off) ? .translated : .off
+                },
+                onSelectSpeed: { live.setUserSpeed($0) },
+                onSelectCaptionMode: { state.captionMode = $0 },
+                onExitFullScreen: { exitWebFullScreen() },
+                onInteract: { scheduleHideWebFS() }
             )
 
             FullscreenAssistantOrb(

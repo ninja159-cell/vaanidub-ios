@@ -329,7 +329,10 @@
         'html.vd-app-fs ytm-mobile-topbar-renderer, html.vd-app-fs #header-bar, html.vd-app-fs ytm-pivot-bar-renderer, html.vd-app-fs .watch-below-the-player, html.vd-app-fs ytm-watch-metadata, html.vd-app-fs ytm-item-section-renderer, html.vd-app-fs ytm-single-column-watch-next-results-renderer > :not(.player-container):not(#player-container-id) { display:none!important; }',
         'html.vd-app-fs #player-container-id, html.vd-app-fs .player-container, html.vd-app-fs ytm-player, html.vd-app-fs #movie_player, html.vd-app-fs .html5-video-player { position:fixed!important; inset:0!important; top:0!important; left:0!important; right:0!important; bottom:0!important; width:100vw!important; height:100vh!important; max-width:100vw!important; max-height:100vh!important; z-index:99999!important; background:#000!important; margin:0!important; padding:0!important; }',
         'html.vd-app-fs .html5-video-container { position:absolute!important; inset:0!important; width:100%!important; height:100%!important; }',
-        'html.vd-app-fs #movie_player video, html.vd-app-fs .html5-video-player video, html.vd-app-fs ytm-player video { position:absolute!important; inset:0!important; top:0!important; left:0!important; width:100%!important; height:100%!important; max-width:100%!important; max-height:100%!important; object-fit:contain!important; }'
+        'html.vd-app-fs #movie_player video, html.vd-app-fs .html5-video-player video, html.vd-app-fs ytm-player video { position:absolute!important; inset:0!important; top:0!important; left:0!important; width:100%!important; height:100%!important; max-width:100%!important; max-height:100%!important; object-fit:contain!important; }',
+        // The app draws its own YouTube-style controls in fullscreen, so hide YouTube's (they would sit under the app layer
+        // and could not be tapped). Ad UI (Skip button) lives in .video-ads and is NOT hidden.
+        'html.vd-app-fs #player-control-container, html.vd-app-fs ytm-custom-control, html.vd-app-fs .player-controls-background-container, html.vd-app-fs .ytp-chrome-bottom, html.vd-app-fs .ytp-chrome-top, html.vd-app-fs .ytp-gradient-bottom, html.vd-app-fs .ytp-gradient-top { display:none!important; }'
       ].join('\n');
     } else {
       st.textContent = [

@@ -145,4 +145,27 @@ function withTlang(url, tlang) {
   return u.toString();
 }
 
-module.exports = { parseCaptions, parseJson3, parseXml, buildChunks, timedtextInfo, withTlang };
+
+// Group translated cues into the SAME chunks as the source (by time), so source text, translation
+// and timing always stay aligned (building chunks separately from translated text mis-aligns them).
+function alignChunks(srcChunks, tcues) {
+  const t = (tcues || []).filter((c) => c && c.text && clean(c.text)).sort((a, b) => a.start - b.start);
+  return srcChunks.map((ch) => {
+    if (ch.tagOnly) return { ...ch };
+    const parts = [];
+    for (const c of t) {
+      const mid = (c.start + Math.max(c.start, c.end)) / 2;
+      if (mid >= ch.start - 0.05 && mid < ch.end + 0.05) parts.push(clean(c.text.replace(SOUND_TAG, ' ')));
+      else if (c.start > ch.end + 0.5) break;
+    }
+    let text = clean(parts.join(' '));
+    if (!text) {
+      // nearest translated cue that overlaps this chunk at all
+      const ov = t.find((c) => c.start < ch.end && c.end > ch.start);
+      text = ov ? clean(ov.text.replace(SOUND_TAG, ' ')) : '';
+    }
+    return { ...ch, text: text || ch.text, untranslated: !text };
+  });
+}
+
+module.exports = { parseCaptions, parseJson3, parseXml, buildChunks, alignChunks, timedtextInfo, withTlang };

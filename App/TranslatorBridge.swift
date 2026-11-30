@@ -34,6 +34,12 @@ final class TranslatorBridge: ObservableObject {
         return true
     }
 
+    /// True only when the on-device models for this pair are already downloaded (never prompts).
+    func isInstalled(source: Locale.Language, target: Locale.Language) async -> Bool {
+        let status = await LanguageAvailability().status(from: source, to: target)
+        return status == .installed
+    }
+
     func translate(_ texts: [String]) async throws -> [String] {
         guard configuration != nil else { throw VDError.translation("तैयार नहीं") }
         if let prepError { throw prepError }

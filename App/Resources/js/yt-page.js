@@ -238,7 +238,7 @@
       }
       if (tb && tb.length > 20) {
         var tcues = C.parseCaptions(tb);
-        if (tcues.length) { chunks = C.buildChunks(tcues); translated = true; }
+        if (tcues.length) { chunks = C.alignChunks ? C.alignChunks(srcChunks, tcues) : C.buildChunks(tcues); translated = true; }
       }
     }
     if (!alive()) return;
@@ -302,7 +302,7 @@
         }
       } catch (e) {}
     }
-    var msg = { type: 'tick', t: v.currentTime || 0, playing: !v.paused && !v.ended && v.readyState > 2, ad: isAd(), videoId: id };
+    var msg = { type: 'tick', t: v.currentTime || 0, d: (isFinite(v.duration) ? v.duration : 0), playing: !v.paused && !v.ended && v.readyState > 2, ad: isAd(), videoId: id };
     if (vr) msg.videoRect = vr;
     post(msg);
   }, 250);
@@ -339,6 +339,14 @@
       return true;
     },
     setRate: function (r) { var v = video(); if (v) v.playbackRate = r; return true; },
+    // Transport for the app's own fullscreen controls (same functions as YouTube's player bar)
+    play: function () { var v = video(); if (v) { try { var p = v.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {} } return true; },
+    pause: function () { var v = video(); if (v) v.pause(); return true; },
+    togglePlay: function () { var v = video(); if (!v) return false; if (v.paused) { try { var p = v.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {} } else { v.pause(); } return true; },
+    seekBy: function (s) { var v = video(); if (v) { var d = isFinite(v.duration) ? v.duration : 1e9; v.currentTime = Math.max(0, Math.min(d - 0.2, (v.currentTime || 0) + s)); } return true; },
+    seekTo: function (t) { var v = video(); if (v) { var d = isFinite(v.duration) ? v.duration : 1e9; v.currentTime = Math.max(0, Math.min(d - 0.2, t)); } return true; },
+    qualities: function () { try { var p = document.getElementById('movie_player'); return (p && p.getAvailableQualityLevels) ? p.getAvailableQualityLevels() : []; } catch (e) { return []; } },
+    setQuality: function (q) { try { var p = document.getElementById('movie_player'); if (p) { if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(q, q); if (p.setPlaybackQuality) p.setPlaybackQuality(q); } } catch (e) {} return true; },
     hideCaptions: function () { hideCaptions(); return true; },
   };
   post({ type: 'ready' });

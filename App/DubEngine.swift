@@ -166,6 +166,10 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var firstUnheardLineWallTime: Double = 0
     private var unheardLinesCount: Int = 0
     private var lastSelfRecoveryWallTime: Double = 0
+    // Precise line start: instead of waiting for the next 250 ms video tick, a one-shot timer fires
+    // so the dub sound comes out of the speaker exactly at line.start (output latency included).
+    private var preciseWork: DispatchWorkItem?
+    private var preciseLineID: Int?
 
     override init() {
         super.init()
@@ -235,6 +239,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     // MARK: - Lines & Timeline Management
 
     func setLines(_ new: [DubLine]) {
+        cancelPreciseStart()
         silence()
         current = nil
         if isSpeakingNow { isSpeakingNow = false }
@@ -284,6 +289,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         lastTickWallTime = CFAbsoluteTimeGetCurrent()
         gateWaitStartedAt = nil
         gatingLineID = nil
+        cancelPreciseStart()
         silence()
         current = nil
         isSpeakingNow = false
@@ -315,6 +321,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         cancelPrefetch()
+        cancelPreciseStart()
         silence()
         current = nil
         isSpeakingNow = false
@@ -511,6 +518,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         pumpPrefetch(at: t)
 
         if !playing {
+            cancelPreciseStart()
             if synth.isSpeaking && !synth.isPaused { synth.pauseSpeaking(at: .word); pausedByVideo = true }
             if pcm.isPlaying && !pcm.isPaused { pcm.pause(); pausedByVideo = true }
             updateDisplayOnlyCaption(at: t)
@@ -556,9 +564,11 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         updateReadyCount()
 
-        if next < lines.count && lines[next].speakable && lines[next].start <= t + Self.speakLead {
+        let teNow = estimatedVideoTimeNow()
+        if next < lines.count && lines[next].speakable && lines[next].start <= teNow + triggerLead(for: lines[next]) {
             if !speaking {
                 let line = lines[next]
+                cancelPreciseStart()
                 next += 1
                 speak(line, at: t)
             } else if autoSlow && t - lines[next].start > Self.behindToSlow && !slowed {
@@ -568,6 +578,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             }
         } else if !speaking {
             updateDisplayOnlyCaption(at: t)
+            armPreciseStart(at: t)
         }
 
         if slowed {
@@ -577,6 +588,80 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 slowed = false
             }
         }
+    }
+
+    private func cancelPreciseStart() {
+        preciseWork?.cancel()
+        preciseWork = nil
+        preciseLineID = nil
+    }
+
+    /// Time from scheduling a buffer until it is heard (speaker ≈ 10–40 ms, Bluetooth ≈ 150–250 ms).
+    private func outputLatency() -> Double {
+        let s = AVAudioSession.sharedInstance()
+        let lat = s.outputLatency + s.ioBufferDuration
+        return min(0.45, max(0.0, lat.isFinite ? lat : 0.02))
+    }
+
+    private func isReadyPCM(_ line: DubLine) -> Bool {
+        if case .ready(let c) = cache[line.id], c.settingsKey == currentSettingsKey { return true }
+        return false
+    }
+
+    /// How early (video seconds) a line must be triggered so its first syllable is heard at line.start.
+    private func triggerLead(for line: DubLine) -> Double {
+        if isReadyPCM(line) {
+            return outputLatency() + 0.015
+        }
+        // System voice / not-yet-synthesized: keep the older, earlier lead (synthesis start-up time)
+        return Self.speakLead + outputLatency()
+    }
+
+    /// Arms a one-shot timer for the next line if it is due before the next tick.
+    private func armPreciseStart(at t: Double) {
+        guard !speaking, next < lines.count else { return }
+        let line = lines[next]
+        guard line.speakable, !playedIDs.contains(line.id), isReadyPCM(line) else { return }
+        if preciseLineID == line.id { return }
+        let effRate = Double(lastRate * max(0.25, userSpeed))
+        let te = estimatedVideoTimeNow()
+        let dueVideo = line.start - triggerLead(for: line)
+        let delayWall = (dueVideo - te) / max(0.25, effRate)
+        guard delayWall > 0.004, delayWall < 0.45 else { return }
+        cancelPreciseStart()
+        preciseLineID = line.id
+        let token = speakToken
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.preciseLineID == line.id, token == self.speakToken else { return }
+                self.preciseWork = nil
+                self.preciseLineID = nil
+                guard self.lastPlayingState, !self.speaking, self.next < self.lines.count,
+                      self.lines[self.next].id == line.id, !self.playedIDs.contains(line.id) else { return }
+                self.next += 1
+                self.speak(line, at: self.estimatedVideoTimeNow())
+            }
+        }
+        preciseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delayWall, execute: work)
+    }
+
+    /// Removes leading silence (TTS models add 50–150 ms) so speech starts the moment the buffer plays,
+    /// and trims trailing silence so the next line is never blocked by a silent tail.
+    nonisolated static func trimSilence(_ samples: [Float], sampleRate: Int) -> [Float] {
+        guard samples.count > 64, sampleRate > 0 else { return samples }
+        let threshold: Float = 0.012
+        let pad = max(1, sampleRate / 100)          // keep 10 ms before the first sound
+        let tailPad = max(1, sampleRate * 6 / 100)  // keep 60 ms after the last sound
+        var first = 0
+        while first < samples.count && abs(samples[first]) < threshold { first += 1 }
+        if first >= samples.count { return samples }
+        var last = samples.count - 1
+        while last > first && abs(samples[last]) < threshold { last -= 1 }
+        let lo = max(0, first - pad)
+        let hi = min(samples.count - 1, last + tailPad)
+        if lo == 0 && hi == samples.count - 1 { return samples }
+        return Array(samples[lo...hi])
     }
 
     private func deadline(for line: DubLine) -> Double {
@@ -867,7 +952,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     private func playPCMBuffer(samples: [Float], sampleRate: Int, line: DubLine, token: Int) {
-        let scheduled = pcm.play(samples, sampleRate: sampleRate) { [weak self] in
+        let trimmed = Self.trimSilence(samples, sampleRate: sampleRate)
+        let scheduled = pcm.play(trimmed, sampleRate: sampleRate) { [weak self] in
             guard let self, token == self.speakToken else { return }
             self.finished()
         }

@@ -461,6 +461,7 @@
       var tickMsg = {
         type: 'tick',
         t: curT,
+        d: (isFinite(c.duration) ? c.duration : 0),
         playing: !c.paused && !c.ended,
         hasCaptions: captionsActive,
         src: c.currentSrc ? c.currentSrc.slice(0, 80) : ''
@@ -541,7 +542,20 @@
     if (current) watchCaptions(current);
   }
 
+  // Transport for the app's own fullscreen controls (play/pause, seek) on the active video in any frame
+  function localTransport(a, v) {
+    var c = current;
+    if (!c) return;
+    try {
+      var d = isFinite(c.duration) ? c.duration : 1e9;
+      if (a === 'toggle') { if (c.paused) { var p = c.play(); if (p && p.catch) p.catch(function () {}); } else { c.pause(); } }
+      else if (a === 'seekBy') { c.currentTime = Math.max(0, Math.min(d - 0.2, (c.currentTime || 0) + v)); }
+      else if (a === 'seekTo') { c.currentTime = Math.max(0, Math.min(d - 0.2, v)); }
+    } catch (e) {}
+  }
+
   window.__vdCap = {
+    transport: function (a, v) { localTransport(a, v); broadcastFrames({ type: 'tport', a: a, v: v }); return true; },
     start: function () { localStart(); broadcastFrames({ type: 'start' }); return true; },
     stop: function () { localStop(); broadcastFrames({ type: 'stop' }); return true; },
     setGain: function (g) { localSetGain(g); broadcastFrames({ type: 'gain', g: g }); return true; },
@@ -835,6 +849,7 @@
     else if (c.type === 'captions') localSetCaptions(c.c);
     else if (c.type === 'selectTrack') localSelectTrack(c.id);
     else if (c.type === 'panelSet') applyPanelState(c.s);
+    else if (c.type === 'tport') localTransport(c.a, c.v);
     broadcastFrames(c);
   });
 })();

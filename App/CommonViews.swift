@@ -585,7 +585,10 @@ struct FullscreenAssistantOrb: View {
 
     @State private var dockedLeading = false
     @State private var verticalFraction: CGFloat = 0.44
-    @State private var dragOffset: CGSize = .zero
+    // Live drag translation lives in @GestureState: it updates only this small view (no parent
+    // re-render per finger move) and springs back together with the snap when the finger lifts.
+    @GestureState(resetTransaction: Transaction(animation: .interactiveSpring(response: 0.32, dampingFraction: 0.86)))
+    private var dragOffset: CGSize = .zero
     @State private var isDragging = false
     @State private var cachedVoices: [AVSpeechSynthesisVoice] = []
     @State private var cachedVoicesLang: DubLanguage?
@@ -666,8 +669,7 @@ struct FullscreenAssistantOrb: View {
             }
             .animation(panelSpring, value: panelOpen)
             .onChange(of: geo.size) { _, _ in
-                // Clear any in-flight drag offset so the orb is never stuck off-screen after rotation.
-                dragOffset = .zero
+                // Keep the orb on-screen after rotation (the drag offset resets by itself).
                 isDragging = false
                 verticalFraction = min(max(verticalFraction, 0.16), 0.82)
             }
@@ -694,62 +696,69 @@ struct FullscreenAssistantOrb: View {
     }
 
     private func orbButton(containerWidth: CGFloat, containerHeight: CGFloat, minY: CGFloat, maxY: CGFloat) -> some View {
-        Button {
+        let drag = DragGesture(minimumDistance: 6, coordinateSpace: .global)
+            .updating($dragOffset) { value, state, transaction in
+                // No implicit animation while the finger moves: the orb follows it 1:1 at display rate.
+                transaction.animation = nil
+                state = value.translation
+            }
+            .onChanged { _ in
+                guard !panelOpen, !isDragging else { return }
+                isDragging = true          // set once per drag, not on every move
+                onInteract()
+            }
+            .onEnded { val in
+                guard !panelOpen else { return }
+                // Velocity-aware edge snapping using predictedEndTranslation
+                let pred = val.predictedEndTranslation
+                let curStartX: CGFloat = dockedLeading ? 40 : (containerWidth - 40)
+                let predictedX = curStartX + pred.width
+                let predictedY = min(max(containerHeight * verticalFraction + pred.height * 0.65, minY), maxY)
+                let nextFrac = predictedY / max(containerHeight, 1)
+                let nextLeading = predictedX < containerWidth * 0.5
+
+                VDHaptics.snap()
+                withAnimation(snapSpring) {
+                    verticalFraction = min(max(nextFrac, 0.16), 0.82)
+                    dockedLeading = nextLeading
+                    isDragging = false
+                }
+                onInteract()
+            }
+
+        return ZStack {
+            Circle()
+                .fill(Theme.deep.opacity(0.88))
+                .overlay(
+                    Circle()
+                        .strokeBorder(dubEnabled ? Theme.accent : Color.white.opacity(0.45), lineWidth: 2.0)
+                )
+                .shadow(color: dubEnabled ? Theme.accent.opacity(0.32) : .black.opacity(0.5), radius: isDragging ? 12 : 8)
+
+            Image(systemName: dubEnabled ? "waveform" : "waveform.slash")
+                .font(.system(size: 19, weight: .bold))
+                .foregroundStyle(dubEnabled ? Theme.accent : .white.opacity(0.85))
+        }
+        .frame(width: 52, height: 52)
+        .compositingGroup()
+        .scaleEffect(isDragging && !reduceMotion ? 1.08 : 1.0)
+        .animation(reduceMotion ? nil : .interactiveSpring(response: 0.25, dampingFraction: 0.8), value: isDragging)
+        .contentShape(Circle().inset(by: -8))
+        .onTapGesture {
             guard !isDragging else { return }
             VDHaptics.tap()
             onInteract()
             withAnimation(panelSpring) {
                 panelOpen = true
             }
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(Theme.deep.opacity(0.88))
-                    .overlay(
-                        Circle()
-                            .strokeBorder(dubEnabled ? Theme.accent : Color.white.opacity(0.45), lineWidth: 2.0)
-                    )
-                    .shadow(color: dubEnabled ? Theme.accent.opacity(0.32) : .black.opacity(0.5), radius: isDragging ? 12 : 8)
-
-                Image(systemName: dubEnabled ? "waveform" : "waveform.slash")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(dubEnabled ? Theme.accent : .white.opacity(0.85))
-            }
-            .frame(width: 52, height: 52)
-            .scaleEffect(isDragging && !reduceMotion ? 1.08 : 1.0)
-            .animation(reduceMotion ? nil : .interactiveSpring(response: 0.25, dampingFraction: 0.8), value: isDragging)
-            .contentShape(Circle().inset(by: -6))
         }
-        .buttonStyle(.plain)
+        .gesture(drag)
+        .accessibilityElement()
         .accessibilityLabel("VaaniDub नियंत्रण पैनल")
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 8)
-                .onChanged { val in
-                    guard !panelOpen else { return }
-                    if !isDragging { isDragging = true }
-                    onInteract()
-                    dragOffset = val.translation
-                }
-                .onEnded { val in
-                    guard !panelOpen else { return }
-                    // Velocity-aware edge snapping using predictedEndTranslation
-                    let pred = val.predictedEndTranslation
-                    let curStartX: CGFloat = dockedLeading ? 40 : (containerWidth - 40)
-                    let predictedX = curStartX + pred.width
-                    let predictedY = min(max(containerHeight * verticalFraction + pred.height * 0.65, minY), maxY)
-                    let nextFrac = predictedY / max(containerHeight, 1)
-                    let nextLeading = predictedX < containerWidth * 0.5
-
-                    VDHaptics.snap()
-                    withAnimation(snapSpring) {
-                        verticalFraction = min(max(nextFrac, 0.16), 0.82)
-                        dockedLeading = nextLeading
-                        dragOffset = .zero
-                        isDragging = false
-                    }
-                    onInteract()
-                }
-        )
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            withAnimation(panelSpring) { panelOpen = true }
+        }
     }
 
     private func fullPanel(width: CGFloat, maxHeight: CGFloat) -> some View {
