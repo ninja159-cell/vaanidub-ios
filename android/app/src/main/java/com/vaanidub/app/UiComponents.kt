@@ -432,6 +432,9 @@ fun FullscreenAssistantOrb(
     var dockedLeft by remember { mutableStateOf(false) }
     var verticalFrac by remember { mutableFloatStateOf(0.42f) }
     var isDragging by remember { mutableStateOf(false) }
+    // Live finger position while dragging (updated synchronously, no coroutine per move = no stutter)
+    var dragX by remember { mutableFloatStateOf(0f) }
+    var dragY by remember { mutableFloatStateOf(0f) }
     val orbXAnim = remember { Animatable(0f) }
     val orbYAnim = remember { Animatable(0f) }
     var orbInitialized by remember { mutableStateOf(false) }
@@ -719,7 +722,10 @@ fun FullscreenAssistantOrb(
             )
             Box(
                 Modifier
-                    .offset { IntOffset(orbXAnim.value.roundToInt(), orbYAnim.value.roundToInt()) }
+                    .offset {
+                        if (isDragging) IntOffset(dragX.roundToInt(), dragY.roundToInt())
+                        else IntOffset(orbXAnim.value.roundToInt(), orbYAnim.value.roundToInt())
+                    }
                     .scale(dragScale)
                     .size(52.dp)
                     .clip(CircleShape)
@@ -729,20 +735,27 @@ fun FullscreenAssistantOrb(
                         val tracker = VelocityTracker()
                         detectDragGestures(
                             onDragStart = {
+                                dragX = orbXAnim.value
+                                dragY = orbYAnim.value
                                 isDragging = true
                                 tracker.resetTracking()
                             },
                             onDragEnd = {
-                                isDragging = false
                                 val vel = tracker.calculateVelocity()
-                                val predictedCenterX = orbXAnim.value + orbPx / 2f + vel.x * 0.14f
-                                val predictedY = (orbYAnim.value + vel.y * 0.10f).coerceIn(minY, maxY)
+                                val endX = dragX
+                                val endY = dragY
+                                val predictedCenterX = endX + orbPx / 2f + vel.x * 0.14f
+                                val predictedY = (endY + vel.y * 0.10f).coerceIn(minY, maxY)
                                 val nextLeft = predictedCenterX < wPx * 0.5f
                                 dockedLeft = nextLeft
                                 verticalFrac = ((predictedY + orbPx / 2f) / hPx).coerceIn(0.14f, 0.82f)
                                 val snapX = if (nextLeft) marginPx else (wPx - orbPx - marginPx).coerceAtLeast(marginPx)
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 animScope.launch {
+                                    // Continue from exactly where the finger left the orb, then spring to the edge
+                                    orbXAnim.snapTo(endX)
+                                    orbYAnim.snapTo(endY)
+                                    isDragging = false
                                     if (reduceMotion) {
                                         orbXAnim.snapTo(snapX)
                                         orbYAnim.snapTo(predictedY)
@@ -763,21 +776,22 @@ fun FullscreenAssistantOrb(
                                 }
                             },
                             onDragCancel = {
-                                isDragging = false
+                                val endX = dragX
+                                val endY = dragY
                                 animScope.launch {
+                                    orbXAnim.snapTo(endX)
+                                    orbYAnim.snapTo(endY)
+                                    isDragging = false
                                     orbXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
                                     orbYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
                                 }
                             },
                         ) { change, dragAmount ->
                             change.consume()
-                            tracker.addPosition(change.uptimeMillis, change.position)
-                            val nx = (orbXAnim.value + dragAmount.x).coerceIn(marginPx, (wPx - orbPx - marginPx).coerceAtLeast(marginPx))
-                            val ny = (orbYAnim.value + dragAmount.y).coerceIn(minY, maxY)
-                            animScope.launch {
-                                orbXAnim.snapTo(nx)
-                                orbYAnim.snapTo(ny)
-                            }
+                            dragX = (dragX + dragAmount.x).coerceIn(marginPx, (wPx - orbPx - marginPx).coerceAtLeast(marginPx))
+                            dragY = (dragY + dragAmount.y).coerceIn(minY, maxY)
+                            // Track the orb's absolute position (the box itself moves, so local positions are useless)
+                            tracker.addPosition(change.uptimeMillis, androidx.compose.ui.geometry.Offset(dragX, dragY))
                         }
                     }
                     .clickable {

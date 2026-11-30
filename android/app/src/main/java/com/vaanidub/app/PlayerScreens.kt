@@ -483,6 +483,7 @@ fun YouTubeScreen(
     val customFsView by session.customFullscreenView.collectAsState()
     val curVideoId by session.currentVideoId.collectAsState()
     var orbOpen by remember { mutableStateOf(false) }
+    var fsControls by remember { mutableStateOf(true) }
     var showSourceMenu by remember { mutableStateOf(false) }
     var showTrackMenu by remember { mutableStateOf(false) }
 
@@ -506,6 +507,7 @@ fun YouTubeScreen(
     }
 
     LaunchedEffect(fullscreen) {
+        if (fullscreen) fsControls = true
         val act = context as? Activity ?: return@LaunchedEffect
         act.requestedOrientation = if (fullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -597,16 +599,20 @@ fun YouTubeScreen(
                     mode = prefs.captionMode,
                     style = prefs.captionStyle,
                     dubEnabled = dubEnabled,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 18.dp),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = if (fullscreen && fsControls) 96.dp else 18.dp),
                 )
 
                 if (fullscreen) {
-                    IconButton(
-                        onClick = { session.setFullScreenState(false) },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(40.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(50)),
-                    ) {
-                        Icon(Icons.Filled.FullscreenExit, "छोटा करें", tint = Color.White, modifier = Modifier.size(22.dp))
-                    }
+                    // YouTube-style controls (play/pause, ±10 s, seek bar, time, captions, settings, exit)
+                    FullscreenTransportControls(
+                        session = session,
+                        prefs = prefs,
+                        visible = fsControls,
+                        onVisibleChange = { fsControls = it },
+                        orbOpen = orbOpen,
+                        onExitFullScreen = { session.setFullScreenState(false) },
+                        supportsQuality = true,
+                    )
                     FullscreenAssistantOrb(
                         prefs = prefs,
                         dubEnabled = dubEnabled,
@@ -731,6 +737,7 @@ fun WebBrowserScreen(
     val fullscreen by session.fullscreenState.collectAsState()
     val customFsView by session.customFullscreenView.collectAsState()
     var orbOpen by remember { mutableStateOf(false) }
+    var fsControls by remember { mutableStateOf(true) }
     var showSourceMenu by remember { mutableStateOf(false) }
     val currentUrl by session.currentUrl.collectAsState()
     var addressText by remember(currentUrl) { mutableStateOf(currentUrl) }
@@ -755,6 +762,7 @@ fun WebBrowserScreen(
     }
 
     LaunchedEffect(fullscreen) {
+        if (fullscreen) fsControls = true
         val act = context as? Activity ?: return@LaunchedEffect
         act.requestedOrientation = if (fullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -888,17 +896,21 @@ fun WebBrowserScreen(
                         mode = prefs.captionMode,
                         style = prefs.captionStyle,
                         dubEnabled = true,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 18.dp),
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = if (fullscreen && fsControls) 96.dp else 18.dp),
                     )
                 }
 
                 if (fullscreen) {
-                    IconButton(
-                        onClick = { session.setFullScreenState(false) },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(40.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(50)),
-                    ) {
-                        Icon(Icons.Filled.FullscreenExit, "छोटा करें", tint = Color.White, modifier = Modifier.size(22.dp))
-                    }
+                    // YouTube-style controls (play/pause, ±10 s, seek bar, time, captions, settings, exit)
+                    FullscreenTransportControls(
+                        session = session,
+                        prefs = prefs,
+                        visible = fsControls,
+                        onVisibleChange = { fsControls = it },
+                        orbOpen = orbOpen,
+                        onExitFullScreen = { session.setFullScreenState(false) },
+                        supportsQuality = false,
+                    )
                     FullscreenAssistantOrb(
                         prefs = prefs,
                         dubEnabled = active,

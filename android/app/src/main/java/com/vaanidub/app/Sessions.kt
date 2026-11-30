@@ -59,6 +59,26 @@ abstract class DubSession(val context: Context, val prefs: Prefs) : DubPlayback 
     val sourceLanguage = MutableStateFlow<String?>(null)
     val waitingForDub = MutableStateFlow(false)
 
+    // Video clock for the app's own fullscreen controls (play/pause, ±10 s, seek bar)
+    val transportTime = MutableStateFlow(0.0)
+    val transportDuration = MutableStateFlow(0.0)
+    val transportPlaying = MutableStateFlow(false)
+    val transportAd = MutableStateFlow(false)
+    val transportQualities = MutableStateFlow<List<String>>(emptyList())
+
+    protected fun updateTransport(t: Double, d: Double, playing: Boolean, ad: Boolean) {
+        if (kotlin.math.abs(t - transportTime.value) >= 0.1) transportTime.value = t
+        if (d > 0 && kotlin.math.abs(d - transportDuration.value) >= 0.5) transportDuration.value = d
+        if (transportPlaying.value != playing) transportPlaying.value = playing
+        if (transportAd.value != ad) transportAd.value = ad
+    }
+
+    open fun transportToggle() {}
+    open fun transportSeekBy(seconds: Double) {}
+    open fun transportSeekTo(seconds: Double) {}
+    open fun transportLoadQualities() {}
+    open fun transportSetQuality(q: String) {}
+
     protected val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     protected var target: DubLanguage = prefs.target
     protected var screenHintDismissed = false
@@ -1081,6 +1101,33 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         main.post { web?.evaluateJavascript(code, null) }
     }
 
+    override fun transportToggle() { js("window.__vd && __vd.togglePlay && __vd.togglePlay()") }
+    override fun transportSeekBy(seconds: Double) {
+        transportTime.value = (transportTime.value + seconds).coerceAtLeast(0.0)
+        js("window.__vd && __vd.seekBy && __vd.seekBy($seconds)")
+    }
+    override fun transportSeekTo(seconds: Double) {
+        val t = seconds.coerceAtLeast(0.0)
+        transportTime.value = t
+        js("window.__vd && __vd.seekTo && __vd.seekTo($t)")
+    }
+    override fun transportLoadQualities() {
+        main.post {
+            web?.evaluateJavascript("window.__vd && __vd.qualities ? JSON.stringify(__vd.qualities()) : '[]'") { res ->
+                val list = runCatching {
+                    // evaluateJavascript returns a JSON-encoded string of our JSON string
+                    val inner = JSONArray(JSONArray("[$res]").getString(0))
+                    (0 until inner.length()).map { inner.getString(it) }.filter { it.isNotBlank() }
+                }.getOrDefault(emptyList())
+                transportQualities.value = list
+            }
+        }
+    }
+    override fun transportSetQuality(q: String) {
+        val safe = q.replace("'", "")
+        js("window.__vd && __vd.setQuality && __vd.setQuality('$safe')")
+    }
+
     fun restart(wantedTrack: String? = null) {
         stopOcrLoop()
         engine.stop()
@@ -1249,6 +1296,7 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
                 lastT = m.optDouble("t", 0.0)
                 lastAd = m.optBoolean("ad")
                 lastPlaying = m.optBoolean("playing") && !lastAd
+                updateTransport(lastT, m.optDouble("d", 0.0), m.optBoolean("playing"), lastAd)
                 m.optJSONObject("videoRect")?.let { r ->
                     val x = r.optDouble("x", 0.0).toFloat()
                     val y = r.optDouble("y", 0.0).toFloat()
@@ -1523,6 +1571,17 @@ class WebDubSession(
     fun reload() { web?.reload() }
 
     fun js(code: String) { main.post { web?.evaluateJavascript(code, null) } }
+
+    override fun transportToggle() { js("window.__vdCap && __vdCap.transport && __vdCap.transport('toggle', 0)") }
+    override fun transportSeekBy(seconds: Double) {
+        transportTime.value = (transportTime.value + seconds).coerceAtLeast(0.0)
+        js("window.__vdCap && __vdCap.transport && __vdCap.transport('seekBy', $seconds)")
+    }
+    override fun transportSeekTo(seconds: Double) {
+        val t = seconds.coerceAtLeast(0.0)
+        transportTime.value = t
+        js("window.__vdCap && __vdCap.transport && __vdCap.transport('seekTo', $t)")
+    }
     fun pickVideo() { js("window.__vdPick && __vdPick()") }
     fun clearPick() { js("window.__vdClearPick && __vdClearPick()") }
     fun extractBlob() { js("window.__vdExtractBlob && __vdExtractBlob()") }
@@ -1704,6 +1763,7 @@ class WebDubSession(
                 val t = m.optDouble("t", 0.0)
                 val src = m.optString("src")
                 lastPlaying = m.optBoolean("playing")
+                updateTransport(t, m.optDouble("d", 0.0), lastPlaying, false)
                 hasWebCaptions = m.optBoolean("hasCaptions")
                 if ((lastSrc.isNotEmpty() && src != lastSrc) || (lastT >= 0 && t < lastT - 2.0)) resetStream()
                 lastSrc = src; lastT = t
