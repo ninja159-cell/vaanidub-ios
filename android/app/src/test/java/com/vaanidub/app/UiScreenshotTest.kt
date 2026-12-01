@@ -10,6 +10,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.test.core.app.ApplicationProvider
 import com.github.takahirom.roborazzi.captureRoboImage
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -83,5 +85,24 @@ class UiScreenshotTest {
             }
         }
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/04_videos.png")
+    }
+
+    /** The translation-model notice over the home screen: downloading, then failed (with retry). */
+    @OptIn(ExperimentalRoborazziApi::class)
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
+    fun modelNotice() {
+        val prefs = Prefs(ctx)
+        compose.mainClock.autoAdvance = false
+        ModelNotice.downloading("अंग्रेज़ी → हिंदी") { false }
+        compose.setContent {
+            Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) }
+            ModelNoticeDialog()
+        }
+        compose.mainClock.advanceTimeBy(1800)
+        captureScreenRoboImage("build/outputs/roborazzi/09_model_downloading.png")
+        ModelNotice.finished(false)
+        compose.mainClock.advanceTimeBy(600)
+        captureScreenRoboImage("build/outputs/roborazzi/10_model_failed.png")
+        ModelNotice.dismiss()
     }
 }
