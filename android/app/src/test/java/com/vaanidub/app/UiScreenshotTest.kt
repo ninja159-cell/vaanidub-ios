@@ -37,15 +37,31 @@ class UiScreenshotTest {
     @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
     fun home() {
         val prefs = Prefs(ctx)
+        compose.mainClock.autoAdvance = false
         compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
+        compose.mainClock.advanceTimeBy(1800)
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/01_home.png")
     }
 
     @Test @Config(sdk = [34], qualifiers = "w393dp-h1500dp-night-xxhdpi")
     fun homeFull() {
         val prefs = Prefs(ctx)
+        compose.mainClock.autoAdvance = false
         compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
+        compose.mainClock.advanceTimeBy(1800)
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/02_home_full.png")
+    }
+
+    /** Frames of the animated home (hero prism, glyph streams, rings) for a preview video. */
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
+    fun homeAnim() {
+        val prefs = Prefs(ctx)
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
+        for (i in 0 until 60) {
+            compose.mainClock.advanceTimeBy(80)
+            compose.onRoot().captureRoboImage("build/outputs/roborazzi/anim/f%03d.png".format(i))
+        }
     }
 
     @Test @Config(sdk = [34], qualifiers = "w393dp-h1700dp-night-xxhdpi")

@@ -40,7 +40,7 @@ jobs:
       - name: Push PNGs to the ui-shots branch
         if: always()
         run: |
-          mkdir -p /tmp/out && cp android/app/build/outputs/roborazzi/*.png /tmp/out/ 2>/dev/null || true
+          mkdir -p /tmp/out/anim && cp android/app/build/outputs/roborazzi/*.png /tmp/out/ 2>/dev/null || true; cp android/app/build/outputs/roborazzi/anim/*.png /tmp/out/anim/ 2>/dev/null || true
           cp shots.log /tmp/out/ || true
           cd /tmp/out
           git init -q -b ui-shots && git config user.name ci && git config user.email ci@users.noreply.github.com
