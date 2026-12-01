@@ -36,10 +36,11 @@ class DubEngine(private val context: Context) {
         const val LOOKAHEAD_WINDOW = 40.0
         const val SPEAK_LEAD = 0.12
         private const val MAX_LATE_TOL = 1.35
-        private const val SLOW_RATE = 0.94f
-        private const val BEHIND_TO_SLOW = 1.35
-        private const val MIN_SLOW_DWELL = 0.80
-        private const val AHEAD_TO_RESTORE = 0.35
+        // Video slow-down = VaaniDub for Windows `_adapt`: never speed the video up or skip ahead;
+        // slow it just enough (>= 0.85x) for the voice to finish as the video reaches the next line.
+        const val MIN_SLOW_FACTOR = 0.85
+        // Speak at most 15 % faster (faster TTS slurs and drops words); the rest is absorbed by the video slow-down.
+        const val MAX_SYNTH_SPEED = 1.15
     }
 
     private val _lines = MutableStateFlow<List<DubLine>>(emptyList())
@@ -73,7 +74,7 @@ class DubEngine(private val context: Context) {
                 silence()
                 _current.value = null
                 _isSpeakingNow.value = false
-                if (_slowed.value) { setRate(1f); _slowed.value = false }
+                if (_slowed.value || slowFactor < 1.0) resetSlow()
                 playback?.setOriginalLevel(1f)
             } else if (lastTime >= 0) {
                 resync(lastTime)
@@ -183,8 +184,14 @@ class DubEngine(private val context: Context) {
     private var pausedByVideo = false
     private var pausedByFocusLoss = false
     private var restoreRunnable: Runnable? = null
-    private var slowedSince = 0.0
+    private var slowFactor = 1.0
+    private var rateChangedMs = 0L
+    private var okSinceMs = 0L
     private var lastRate = 1f
+    private var voiceDur = 0.0
+    private var voiceStartMs = 0L
+    private var voicePausedAtMs = 0L
+    private var voicePausedTotalMs = 0L
     private val lagSamples = ArrayDeque<Double>()
 
     // Resilience: periodic duck re-assertion (~1 s), throttled cache eviction, and 3 s silent-audio self-check
@@ -333,7 +340,7 @@ class DubEngine(private val context: Context) {
         silence()
         _current.value = null
         _isSpeakingNow.value = false
-        if (_slowed.value) { setRate(1f); _slowed.value = false }
+        if (_slowed.value || slowFactor < 1.0) resetSlow()
         playback?.setOriginalLevel(1f)
 
         val l = _lines.value
@@ -368,7 +375,7 @@ class DubEngine(private val context: Context) {
         _isSpeakingNow.value = false
         gateWaitStartedAtMs = null
         gatingLineId = null
-        if (_slowed.value) { setRate(1f); _slowed.value = false }
+        if (_slowed.value || slowFactor < 1.0) resetSlow()
         playback?.setOriginalLevel(1f)
     }
 
@@ -533,6 +540,7 @@ class DubEngine(private val context: Context) {
             if (pcm.playing && !pcm.paused) {
                 pcm.pause()
                 pausedByVideo = true
+                voicePausedAtMs = System.currentTimeMillis()
             } else if (busy && !pcm.playing) {
                 // Android SystemTts cannot pause mid-utterance; stop immediately so it never talks over paused video.
                 val curLine = _current.value
@@ -547,6 +555,7 @@ class DubEngine(private val context: Context) {
         }
         if (pausedByVideo) {
             pcm.resume()
+            if (voicePausedAtMs > 0L) { voicePausedTotalMs += System.currentTimeMillis() - voicePausedAtMs; voicePausedAtMs = 0L }
             pausedByVideo = false
             reassertDuckNow()
         }
@@ -587,21 +596,73 @@ class DubEngine(private val context: Context) {
                 val line = l[next]
                 next++
                 speak(line, t)
-            } else if (autoSlow && !live && t - l[next].start > BEHIND_TO_SLOW && !_slowed.value) {
-                setRate(SLOW_RATE)
-                _slowed.value = true
-                slowedSince = t
             }
         } else if (!speaking) {
             updateDisplayOnlyCaption(t)
         }
 
-        if (_slowed.value) {
-            val caughtUp = !speaking || next >= l.size || l[next].start > t + AHEAD_TO_RESTORE
-            if (caughtUp && t - slowedSince > MIN_SLOW_DWELL) {
-                setRate(1f)
-                _slowed.value = false
-            }
+        adaptVideoRate(t)
+    }
+
+    private fun resetSlow() {
+        slowFactor = 1.0
+        _slowed.value = false
+        okSinceMs = 0L
+        rateChangedMs = System.currentTimeMillis()
+        setRate(1f)
+    }
+
+    private fun applySlowFactor(f: Double) {
+        val v = Math.round(f.coerceIn(0.5, 1.0) * 100) / 100.0
+        if (abs(v - slowFactor) < 0.001) return
+        slowFactor = v
+        _slowed.value = v < 1.0
+        rateChangedMs = System.currentTimeMillis()
+        setRate(v.toFloat())
+    }
+
+    /** Seconds of the current line's voice still to be heard. */
+    private fun voiceRemaining(): Double {
+        if (voiceStartMs <= 0L) return 0.0
+        val now = System.currentTimeMillis()
+        var el = now - voiceStartMs - voicePausedTotalMs
+        if (voicePausedAtMs > 0L) el -= now - voicePausedAtMs
+        return max(0.0, voiceDur - el / 1000.0)
+    }
+
+    private fun adaptVideoRate(t: Double) {
+        if (!autoSlow || live) {
+            if (slowFactor < 1.0) resetSlow()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val l = _lines.value
+        var nextLine: DubLine? = null
+        var i = next
+        while (i < l.size) {
+            val c = l[i]
+            if (c.speakable && c.id !in playedIds) { nextLine = c; break }
+            i++
+        }
+        val vr = max(0.25f, userSpeed).toDouble()
+        var target = 1.0
+        if (speaking && nextLine != null) {
+            val left = voiceRemaining()
+            if (left > 0.25) target = (nextLine.start - t) / (left * vr)
+        } else if (!speaking && nextLine != null && cache.containsKey(nextLine.id) && cache[nextLine.id] !is SynthEntry.Ready &&
+            t > nextLine.start - 0.1 && t < deadline(nextLine)) {
+            target = MIN_SLOW_FACTOR
+        }
+        target = target.coerceIn(MIN_SLOW_FACTOR, 1.0)
+        if (rateChangedMs > 0L && now - rateChangedMs < 250L) return
+        if (target < slowFactor - 0.01) {
+            okSinceMs = 0L
+            applySlowFactor(max(target, slowFactor - 0.05))
+        } else if (target > slowFactor + 0.04 || (target >= 1.0 && slowFactor < 1.0)) {
+            if (okSinceMs == 0L) okSinceMs = now
+            if (now - okSinceMs > 1500L) applySlowFactor(min(target, slowFactor + 0.03))
+        } else {
+            okSinceMs = 0L
         }
     }
 
@@ -668,7 +729,7 @@ class DubEngine(private val context: Context) {
         val scaledSlot = max(0.65, rawSlot / max(0.5, userSpeed.toDouble()))
         val cps = learnedCharsPerSec ?: language.charsPerSecond
         val estimate = line.text.length / max(3.0, cps)
-        return (estimate / scaledSlot).coerceIn(1.0, 1.45)
+        return (estimate / (scaledSlot * 0.95)).coerceIn(1.0, MAX_SYNTH_SPEED)
     }
 
     private fun isLineUrgent(line: DubLine, t: Double, forceUrgentId: Int?): Boolean {
@@ -873,15 +934,20 @@ class DubEngine(private val context: Context) {
         }
     }
 
-    private fun playPcm(samples: FloatArray, sampleRate: Int, line: DubLine, my: Int) {
+    private fun playPcm(rawSamples: FloatArray, sampleRate: Int, line: DubLine, my: Int) {
         audioFocus.request()
+        val samples = HindiTtsText.trimSilence(rawSamples, sampleRate)
         val ok = pcm.play(samples, sampleRate) {
             if (my == speakToken) finished()
         }
         if (ok) {
+            voiceDur = if (sampleRate > 0) samples.size.toDouble() / sampleRate else 0.0
+            voiceStartMs = System.currentTimeMillis()
+            voicePausedTotalMs = 0L
+            voicePausedAtMs = 0L
             recordAudioStartLag(line)
             started()
-            if (pausedByVideo) pcm.pause()
+            if (pausedByVideo) { pcm.pause(); voicePausedAtMs = System.currentTimeMillis() }
         } else if (firstUnheardLineWallMs == 0L) {
             firstUnheardLineWallMs = System.currentTimeMillis()
         }
@@ -889,11 +955,15 @@ class DubEngine(private val context: Context) {
 
     private fun speakSystem(line: DubLine, voice: Voice?, pitch: Float, factor: Float, my: Int) {
         audioFocus.request()
+        voiceDur = line.text.length / max(3.0, learnedCharsPerSec ?: language.charsPerSecond) / max(1f, factor)
+        voiceStartMs = System.currentTimeMillis()
+        voicePausedTotalMs = 0L
+        voicePausedAtMs = 0L
         if (firstUnheardLineWallMs == 0L) {
             firstUnheardLineWallMs = System.currentTimeMillis()
         }
         SystemTts.speak(
-            text = line.text,
+            text = if (HindiTtsText.hasDevanagari(line.text)) HindiTtsText.clean(line.text).ifEmpty { line.text } else line.text,
             voice = voice,
             lang = language,
             rate = factor,
@@ -920,6 +990,7 @@ class DubEngine(private val context: Context) {
     }
 
     private fun finished() {
+        voiceStartMs = 0L
         busy = false
         _isSpeakingNow.value = false
         _current.value = null

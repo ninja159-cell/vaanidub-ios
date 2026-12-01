@@ -498,9 +498,9 @@ class VoicePack(
                     model = model.absolutePath,
                     tokens = tokens,
                     dataDir = dataDir.absolutePath,
-                    noiseScale = 0.70f,
-                    noiseScaleW = 0.90f,
-                    lengthScale = 0.94f,
+                    noiseScale = 0.6f,
+                    noiseScaleW = 0.75f,
+                    lengthScale = 1.0f,
                 )
                 OfflineTtsModelConfig(vits = vits, numThreads = 2)
             }
@@ -532,9 +532,32 @@ class VoicePack(
             val result = try {
                 val eng = getOrCreateEngine(langCode) ?: return@execute if (cont.isActive) cont.resume(null) else Unit
                 val t0 = System.nanoTime()
-                val audio = eng.generate(text, sid, speed.coerceIn(0.75f, 1.8f))
+                val sp = speed.coerceIn(0.75f, 1.8f)
+                val said = if (HindiTtsText.hasDevanagari(text)) HindiTtsText.clean(text).ifEmpty { text } else text
+                var outSamples = FloatArray(0)
+                var rate = 22050
+                if (isKokoro) {
+                    val audio = eng.generate(said, sid, sp)
+                    outSamples = audio.samples
+                    rate = audio.sampleRate
+                } else {
+                    // Piper/VITS: clause by clause (like VaaniDub for Windows) - long sentences make VITS skip words
+                    val chunks = mutableListOf<FloatArray>()
+                    for ((part, pause) in HindiTtsText.clauses(said)) {
+                        val audio = eng.generate(part, sid, sp)
+                        rate = audio.sampleRate
+                        val piece = HindiTtsText.trimSilence(audio.samples, rate)
+                        if (piece.isEmpty()) continue
+                        chunks += piece
+                        if (pause > 0) chunks += FloatArray((rate * pause).toInt())
+                    }
+                    val total = chunks.sumOf { it.size }
+                    outSamples = FloatArray(total)
+                    var off = 0
+                    for (c in chunks) { c.copyInto(outSamples, off); off += c.size }
+                }
                 val elapsed = ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.001)
-                if (audio.samples.isEmpty()) null else SynthResult(audio.samples, audio.sampleRate, elapsed)
+                if (outSamples.isEmpty()) null else SynthResult(outSamples, rate, elapsed)
             } catch (_: Throwable) {
                 null
             }

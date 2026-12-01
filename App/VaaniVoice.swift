@@ -89,10 +89,11 @@ final class VoicePack: @unchecked Sendable {
                     tokens: tokens, dataDir: self.dataDir.path, lengthScale: 1.0, dictDir: "", lexicon: lexicon, lang: "hi")
                 return sherpaOnnxOfflineTtsModelConfig(kokoro: kokoro, numThreads: 2, debug: 0)
             } else {
-                // Prosody tuned so the narrator sounds like a man talking, not reading a story.
+                // Lower noise than Piper's default = steadier, clearer words (less mumbling/skipping);
+                // natural length (speed-ups are decided per line by DubEngine, max 15 %).
                 let vits = sherpaOnnxOfflineTtsVitsModelConfig(
                     model: self.model.path, lexicon: "", tokens: tokens,
-                    dataDir: self.dataDir.path, noiseScale: 0.70, noiseScaleW: 0.9, lengthScale: 0.94)
+                    dataDir: self.dataDir.path, noiseScale: 0.6, noiseScaleW: 0.75, lengthScale: 1.0)
                 return sherpaOnnxOfflineTtsModelConfig(vits: vits, numThreads: 2, debug: 0)
             }
         }()
@@ -125,10 +126,33 @@ final class VoicePack: @unchecked Sendable {
             queue.async(qos: qos) {
                 guard let tts = self.engine() else { cont.resume(returning: nil); return }
                 let t0 = CFAbsoluteTimeGetCurrent()
-                let audio = tts.generate(text: text, sid: sid, speed: speed)
+                var said = text
+                if HindiTTSText.hasDevanagari(text) {
+                    let c = HindiTTSText.clean(text)
+                    if !c.isEmpty { said = c }
+                }
+                var samples: [Float] = []
+                var rate = 22050
+                if self.isKokoro {
+                    let audio = tts.generate(text: said, sid: sid, speed: speed)
+                    samples = audio.samples
+                    rate = Int(audio.sampleRate)
+                } else {
+                    // Piper/VITS: say the line clause by clause (as VaaniDub for Windows does) —
+                    // long sentences make VITS skip or garble words.
+                    for part in HindiTTSText.clauses(said) {
+                        let audio = tts.generate(text: part.text, sid: sid, speed: speed)
+                        rate = Int(audio.sampleRate)
+                        let piece = DubEngine.trimSilence(audio.samples, sampleRate: rate)
+                        if piece.isEmpty { continue }
+                        samples.append(contentsOf: piece)
+                        if part.pause > 0 {
+                            samples.append(contentsOf: [Float](repeating: 0, count: Int(Double(rate) * part.pause)))
+                        }
+                    }
+                }
                 let elapsed = max(0.001, CFAbsoluteTimeGetCurrent() - t0)
-                let samples = audio.samples
-                cont.resume(returning: samples.isEmpty ? nil : (samples, Int(audio.sampleRate), elapsed))
+                cont.resume(returning: samples.isEmpty ? nil : (samples, rate, elapsed))
             }
         }
     }

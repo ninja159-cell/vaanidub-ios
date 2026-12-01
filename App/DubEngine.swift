@@ -72,12 +72,21 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     // Last-resort auto-slow tuning: with 40 s pre-synthesis + gap speed fitting, auto-slow only
     // engages when rapid overlapping dialogue genuinely runs well past the next line's slot.
-    private static let slowRate: Float = 0.94
-    private static let behindToSlow = 1.35
-    private static let minSlowDwell = 0.80
-    private static let aheadToRestore = 0.35
-    private var slowedSince: Double = 0
+    // Video slow-down (same trick as VaaniDub for Windows, scheduler.js `_adapt`): the video never
+    // speeds up and never jumps. When the dialog is faster than the Hindi voice, the video is slowed
+    // just enough (never below `minSlowFactor`) for the voice to finish as the video reaches the next
+    // line, then eased back to normal speed once the voice is comfortably in time.
+    static let minSlowFactor: Double = 0.85
+    static let maxSynthSpeed: Double = 1.15
+    private var slowFactor: Double = 1
+    private var rateChangedWall: Double = 0
+    private var okSinceWall: Double = 0
     private var lastRate: Float = 1
+    // remaining-voice tracking for the current PCM line
+    private var voiceDur: Double = 0
+    private var voiceStartWall: Double = 0
+    private var voicePausedAt: Double = 0
+    private var voicePausedTotal: Double = 0
 
     weak var playback: DubPlayback?
 
@@ -293,7 +302,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         silence()
         current = nil
         isSpeakingNow = false
-        if slowed { setRate(1); slowed = false }
+        if slowed || slowFactor < 1 { resetSlow() }
         playback?.setOriginalLevel(1)
 
         // Cancel in-flight synthesis if it is behind the new playhead or outside lookahead.
@@ -327,7 +336,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         isSpeakingNow = false
         gateWaitStartedAt = nil
         gatingLineID = nil
-        if slowed { setRate(1); slowed = false }
+        if slowed || slowFactor < 1 { resetSlow() }
         playback?.setOriginalLevel(1)
     }
 
@@ -520,13 +529,14 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         if !playing {
             cancelPreciseStart()
             if synth.isSpeaking && !synth.isPaused { synth.pauseSpeaking(at: .word); pausedByVideo = true }
-            if pcm.isPlaying && !pcm.isPaused { pcm.pause(); pausedByVideo = true }
+            if pcm.isPlaying && !pcm.isPaused { pcm.pause(); pausedByVideo = true; voicePausedAt = CFAbsoluteTimeGetCurrent() }
             updateDisplayOnlyCaption(at: t)
             return
         }
         if pausedByVideo {
             if synth.isPaused { synth.continueSpeaking() }
             pcm.resume()
+            if voicePausedAt > 0 { voicePausedTotal += CFAbsoluteTimeGetCurrent() - voicePausedAt; voicePausedAt = 0 }
             pausedByVideo = false
             reassertDuckNow()
         }
@@ -571,22 +581,86 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 cancelPreciseStart()
                 next += 1
                 speak(line, at: t)
-            } else if autoSlow && t - lines[next].start > Self.behindToSlow && !slowed {
-                setRate(Self.slowRate)
-                slowed = true
-                slowedSince = t
             }
         } else if !speaking {
             updateDisplayOnlyCaption(at: t)
             armPreciseStart(at: t)
         }
 
-        if slowed {
-            let caughtUp = !speaking || next >= lines.count || lines[next].start > t + Self.aheadToRestore
-            if caughtUp && t - slowedSince > Self.minSlowDwell {
-                setRate(1)
-                slowed = false
+        adaptVideoRate(at: t)
+    }
+
+    // MARK: - Video slow-down (Windows `_adapt`)
+
+    private func resetSlow() {
+        slowFactor = 1
+        slowed = false
+        okSinceWall = 0
+        rateChangedWall = CFAbsoluteTimeGetCurrent()
+        setRate(1)
+    }
+
+    private func applySlowFactor(_ f: Double) {
+        let v = (max(0.5, min(1, f)) * 100).rounded() / 100
+        guard abs(v - slowFactor) > 0.001 else { return }
+        slowFactor = v
+        slowed = v < 1
+        rateChangedWall = CFAbsoluteTimeGetCurrent()
+        setRate(Float(v))
+    }
+
+    /// Seconds of the current line's voice still to be heard.
+    private func voiceRemaining(for line: DubLine?) -> Double {
+        let now = CFAbsoluteTimeGetCurrent()
+        if pcm.isPlaying, voiceStartWall > 0 {
+            var el = now - voiceStartWall - voicePausedTotal
+            if voicePausedAt > 0 { el -= now - voicePausedAt }
+            return max(0, voiceDur - el)
+        }
+        if synth.isSpeaking, let line = line, voiceStartWall > 0 {
+            // system voice: estimate from the text length
+            let cps = learnedCharsPerSec ?? language.charsPerSecond
+            let est = Double(line.text.count) / max(3.0, cps)
+            return max(0, est - (now - voiceStartWall - voicePausedTotal))
+        }
+        return 0
+    }
+
+    private func adaptVideoRate(at t: Double) {
+        guard autoSlow else {
+            if slowFactor < 1 { resetSlow() }
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        var nextLine: DubLine?
+        var i = next
+        while i < lines.count {
+            let c = lines[i]
+            if c.speakable && !playedIDs.contains(c.id) { nextLine = c; break }
+            i += 1
+        }
+        let vr = Double(max(0.25, userSpeed))
+        var target = 1.0
+        if speaking, let nl = nextLine {
+            let left = voiceRemaining(for: current)
+            if left > 0.25 {
+                target = (nl.start - t) / (left * vr)   // the speed at which voice and video end together
             }
+        } else if !speaking, let nl = nextLine, cache[nl.id] != nil, !isReadyPCM(nl),
+                  t > nl.start - 0.1, t < deadline(for: nl) {
+            target = Self.minSlowFactor                 // the next line's voice is still being made
+        }
+        target = max(Self.minSlowFactor, min(1, target))
+        if rateChangedWall > 0 && now - rateChangedWall < 0.25 { return }
+        if target < slowFactor - 0.01 {
+            okSinceWall = 0
+            applySlowFactor(max(target, slowFactor - 0.05))          // ease down
+        } else if target > slowFactor + 0.04 || (target >= 1 && slowFactor < 1) {
+            if okSinceWall == 0 { okSinceWall = now }
+            // ease back up only once the voice has been comfortably in time for a moment
+            if now - okSinceWall > 1.5 { applySlowFactor(min(target, slowFactor + 0.03)) }
+        } else {
+            okSinceWall = 0
         }
     }
 
@@ -738,7 +812,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         let scaledSlot = max(0.65, rawSlot / Double(max(0.5, userSpeed)))
         let cps = learnedCharsPerSec ?? language.charsPerSecond
         let estimate = Double(line.text.count) / max(3.0, cps)
-        return min(1.45, max(1.0, estimate / scaledSlot))
+        // Speak at most 15 % faster (like VaaniDub for Windows): faster TTS slurs and drops words.
+        // Anything beyond that is absorbed by gently slowing the video (adaptVideoRate).
+        return min(Self.maxSynthSpeed, max(1.0, estimate / (scaledSlot * 0.95)))
     }
 
     private func isLineUrgent(_ line: DubLine, at t: Double, forceUrgentID: Int? = nil) -> Bool {
@@ -958,9 +1034,13 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             self.finished()
         }
         if scheduled {
+            voiceDur = sampleRate > 0 ? Double(trimmed.count) / Double(sampleRate) : 0
+            voiceStartWall = CFAbsoluteTimeGetCurrent()
+            voicePausedTotal = 0
+            voicePausedAt = 0
             recordAudioStartLag(for: line)
             started()
-            if pausedByVideo { pcm.pause() }
+            if pausedByVideo { pcm.pause(); voicePausedAt = CFAbsoluteTimeGetCurrent() }
         } else {
             unheardLinesCount += 1
             if firstUnheardLineWallTime == 0 {
@@ -971,7 +1051,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func speakSystem(line: DubLine, voice: AVSpeechSynthesisVoice?, pitch: Float, factor: Double) {
         try? AVAudioSessionHelper.activate()
-        let u = AVSpeechUtterance(string: line.text)
+        let spoken = HindiTTSText.hasDevanagari(line.text) ? HindiTTSText.clean(line.text) : line.text
+        let u = AVSpeechUtterance(string: spoken.isEmpty ? line.text : spoken)
         u.voice = voice ?? AVSpeechSynthesisVoice(language: language.ttsCode)
         u.pitchMultiplier = pitch
         u.rate = min(AVSpeechUtteranceMaximumSpeechRate * 0.66, AVSpeechUtteranceDefaultSpeechRate * Float(factor))
@@ -984,6 +1065,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         if firstUnheardLineWallTime == 0 {
             firstUnheardLineWallTime = CFAbsoluteTimeGetCurrent()
         }
+        voiceStartWall = CFAbsoluteTimeGetCurrent(); voicePausedTotal = 0; voicePausedAt = 0
         synth.speak(u)
     }
 
