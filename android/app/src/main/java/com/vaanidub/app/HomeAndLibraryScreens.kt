@@ -154,6 +154,10 @@ fun HomeScreen(
                             onClick = openLink,
                             enabled = link.isNotBlank(),
                             shape = MaterialTheme.shapes.medium,
+                            colors = ButtonDefaults.buttonColors(
+                                disabledContainerColor = VdTokens.Marigold.copy(alpha = 0.22f),
+                                disabledContentColor = VdTokens.Marigold.copy(alpha = 0.75f),
+                            ),
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             modifier = Modifier.weight(1f).height(52.dp),
                         ) {
@@ -480,7 +484,7 @@ fun MyVideosScreen(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("मेरी वीडियो", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text("मेरी वीडियो", style = MaterialTheme.typography.headlineMedium, color = VdTokens.Text, modifier = Modifier.weight(1f))
             IconButton(onClick = { showLinkBar = !showLinkBar }) {
                 Icon(Icons.Filled.Download, "लिंक से डाउनलोड", tint = if (showLinkBar) VdColors.Accent else Color.White)
             }

@@ -15,7 +15,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("VD_VERSION_CODE") ?: "3").toInt()
-        versionName = "1.0.5"
+        versionName = "1.0.6"
         ndk { abiFilters += listOf("arm64-v8a") }
         resourceConfigurations += listOf("hi", "en")
     }
@@ -106,6 +106,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.webkit:webkit:1.12.1")
+    // Installs the Compose/AndroidX baseline profiles on first launch (sideloaded APKs get no
+    // Play cloud profiles): smoother scrolling and faster start-up, less CPU = less heat.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")

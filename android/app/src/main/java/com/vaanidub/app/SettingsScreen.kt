@@ -94,7 +94,7 @@ fun SettingsScreen(prefs: Prefs) {
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("सेटिंग्स", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Text("सेटिंग्स", style = MaterialTheme.typography.headlineMedium, color = VdTokens.Text)
 
         // 1. Dub language, Hinglish, Voice Mode, Caption Mode & Style, OCR Language
         SettingsCard("डब और कैप्शन") {
@@ -397,13 +397,12 @@ fun SettingsScreen(prefs: Prefs) {
 @Composable
 private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = VdColors.CardBg,
-        border = BorderStroke(1.dp, VdColors.Border),
+        shape = MaterialTheme.shapes.large,
+        color = VdTokens.Surface,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, color = VdColors.Accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
             content()
         }
     }
