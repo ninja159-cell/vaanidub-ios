@@ -9,11 +9,18 @@
   var token = 0;
 
   function player() { return document.getElementById('movie_player') || document.querySelector('.html5-video-player'); }
-  function video() { return document.querySelector('video'); }
+  // The main player's own <video> — never an inline preview from the page feed.
+  function video() {
+    var p = player();
+    return (p && p.querySelector && p.querySelector('video')) || document.querySelector('#player video, ytm-player video') || document.querySelector('video');
+  }
+  // An ad is playing only when the MAIN player says so. (Sponsored videos in the feed below the
+  // player used to count too, so the dub thought an ad was running for the whole video.)
   function isAd() {
     var p = player();
-    return !!(p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting'))) ||
-      !!document.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytm-promoted-video-renderer video');
+    if (!p) return false;
+    if (p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting'))) return true;
+    return !!(p.querySelector && p.querySelector('.ytp-ad-player-overlay, .ytp-ad-player-overlay-layout, .ytp-ad-preview-container, .ytp-ad-skip-button-container'));
   }
   function response() {
     var p = player(), r = null;

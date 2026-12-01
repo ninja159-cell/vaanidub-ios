@@ -1301,6 +1301,10 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
                 lastT = m.optDouble("t", 0.0)
                 lastAd = m.optBoolean("ad")
                 lastPlaying = m.optBoolean("playing") && !lastAd
+                if (++tickLogCount % 30 == 0) {
+                    android.util.Log.i("VaaniDub", "yt tick t=%.1f playing=%s ad=%s lines=%d cur=%s".format(
+                        lastT, m.optBoolean("playing"), lastAd, engine.lines.value.size, engine.current.value?.id))
+                }
                 updateTransport(lastT, m.optDouble("d", 0.0), m.optBoolean("playing"), lastAd)
                 m.optJSONObject("videoRect")?.let { r ->
                     val x = r.optDouble("x", 0.0).toFloat()
@@ -1328,7 +1332,11 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         Chunk(o.optDouble("start"), o.optDouble("end"), o.optString("text"))
     }
 
+    private var tickLogCount = 0
+
     private suspend fun handleCues(m: JSONObject) {
+        android.util.Log.i("VaaniDub", "yt cues none=${m.optBoolean("none")} src=${m.optString("srcLang")} kind=${m.optString("kind")} " +
+            "translated=${m.optBoolean("translated")} chunks=${m.optJSONArray("chunks")?.length()} reason=${m.optString("reason")}")
         m.optString("title").takeIf { it.isNotBlank() }?.let { pageTitle.value = it }
         val trArr = m.optJSONArray("tracks")
         if (trArr != null) {
@@ -1382,8 +1390,12 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         }
         if (target == DubLanguage.HI && prefs.hinglish) {
             val english = LangUtil.same(srcLang, "en")
-            texts = texts.mapIndexed { i, t ->
-                if (t.isBlank()) t else Hinglish.convert(t, if (english) cleanedPairs[i].third else null)
+            val before = texts
+            // thousands of lines on long videos: keep it off the main thread
+            texts = withContext(Dispatchers.Default) {
+                before.mapIndexed { i, t ->
+                    if (t.isBlank()) t else Hinglish.convert(t, if (english) cleanedPairs[i].third else null)
+                }
             }
         }
         engine.setLines(cleanedPairs.mapIndexed { i, (c, cl, orig) ->
@@ -1391,6 +1403,7 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
             DubLine(i, c.start, c.end, orig, out, speakable = !cl.isTagOnly && out.isNotBlank())
         })
         status.value = ""
+        android.util.Log.i("VaaniDub", "yt lines set n=${engine.lines.value.size} first=${engine.lines.value.firstOrNull()?.start} last=${engine.lines.value.lastOrNull()?.start}")
 
         // Background probe for burned-in screen subtitles (skipped in fullscreen, capped at 8 checks)
         if (sourceChoice.value == SubtitleSourceChoice.AUTO && !screenHintDismissed && !fullscreenState.value) {
