@@ -1,5 +1,6 @@
 package com.vaanidub.app
 
+import androidx.compose.ui.focus.focusRequester
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -58,6 +59,8 @@ fun HomeScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var link by remember { mutableStateOf("") }
+    val linkFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val detectedYtId = remember(link) { LinkRouter.normalize(link)?.let { LinkRouter.youtubeId(it) } }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(onOpenFile)
@@ -159,7 +162,7 @@ fun HomeScreen(
                             cursorBrush = androidx.compose.ui.graphics.SolidColor(VdTokens.Blue),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                             keyboardActions = KeyboardActions(onGo = { openLink() }),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().focusRequester(linkFocus),
                         )
                     }
                     if (link.isNotEmpty()) {
@@ -195,7 +198,10 @@ fun HomeScreen(
                             .glow(VdTokens.Blue, 26.dp, alpha = if (enabled) 0.55f else 0.25f)
                             .background(VdTokens.PrimaryGradient, RoundedCornerShape(50))
                             .clip(RoundedCornerShape(50))
-                            .clickable(interactionSource = playPress, indication = androidx.compose.material3.ripple(), onClick = { if (enabled) openLink() })
+                            .clickable(interactionSource = playPress, indication = androidx.compose.material3.ripple(), onClick = {
+                                // empty link: put the cursor in the link box (like iOS) instead of doing nothing
+                                if (enabled) openLink() else { runCatching { linkFocus.requestFocus() }; keyboard?.show() }
+                            })
                             .graphicsLayer { alpha = if (enabled) 1f else 0.72f },
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,

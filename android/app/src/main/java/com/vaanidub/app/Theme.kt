@@ -221,26 +221,30 @@ fun LiveWaveform(
     restColor: Color = VdTokens.Lavender,
 ) {
     val rest = listOf(0.45f, 0.75f, 1f, 0.6f, 0.3f)
-    val levels = rest.mapIndexed { i, r ->
-        if (active) {
-            val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "wave$i")
-            t.animateFloat(
-                initialValue = 0.25f,
-                targetValue = 1f,
-                animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-                    animation = androidx.compose.animation.core.tween(durationMillis = 380 + i * 90, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-                    repeatMode = androidx.compose.animation.core.RepeatMode.Reverse,
-                    initialStartOffset = androidx.compose.animation.core.StartOffset(i * 70),
-                ),
-                label = "bar$i",
-            ).value
-        } else {
-            androidx.compose.animation.core.animateFloatAsState(r, androidx.compose.animation.core.tween(300), label = "rest$i").value
+    // The bars move at ~20 fps, driven by one clock that is read only while drawing: no
+    // recomposition and no 90/120 Hz redraws (it used to keep the whole home screen at 120 fps).
+    val clock = androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    if (active) {
+        androidx.compose.runtime.LaunchedEffect(Unit) {
+            val t0 = System.nanoTime()
+            while (true) {
+                clock.floatValue = (System.nanoTime() - t0) / 1_000_000f
+                kotlinx.coroutines.delay(50)
+            }
         }
+    }
+    val restLevels = rest.mapIndexed { i, r ->
+        androidx.compose.animation.core.animateFloatAsState(if (active) r else r, androidx.compose.animation.core.tween(300), label = "rest$i").value
     }
     androidx.compose.foundation.Canvas(modifier) {
         val bw = size.width / 9f
-        levels.forEachIndexed { i, h ->
+        val ms = clock.floatValue
+        rest.indices.forEach { i ->
+            val h = if (active) {
+                val period = 2f * (380 + i * 90)
+                val ph = (((ms - i * 70f) % period) + period) % period / period
+                0.25f + 0.75f * (0.5f - 0.5f * kotlin.math.cos(ph * 2f * Math.PI.toFloat()))
+            } else restLevels[i]
             val bh = size.height * h.coerceIn(0.15f, 1f)
             drawRoundRect(
                 color = if (active || i < 3) color else restColor,
