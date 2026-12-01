@@ -67,6 +67,7 @@
   }
 
   function findCap(vid, lang, kind, tlang) {
+    try { window.__vdScanPerf && window.__vdScanPerf(); } catch (e) {}
     var caps = window.__vdCaps || [];
     for (var i = caps.length - 1; i >= 0; i--) {
       var c = C.timedtextInfo(caps[i].url);
