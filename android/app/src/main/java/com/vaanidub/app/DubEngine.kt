@@ -161,6 +161,11 @@ class DubEngine(private val context: Context) {
         onRouteChanged = { handleAudioRecovery() },
     )
 
+    /** Set by YouTube / web sessions: the dub must duck, never pause, the WebView's video. */
+    var overWebVideo: Boolean
+        get() = audioFocus.duckWebVideo
+        set(v) { audioFocus.duckWebVideo = v }
+
     private val cache = HashMap<Int, SynthEntry>()
     private val lineById = HashMap<Int, DubLine>()
     private val playedIds = HashSet<Int>()
@@ -204,6 +209,11 @@ class DubEngine(private val context: Context) {
     private val speaking: Boolean get() = busy || pcm.playing
 
     private fun handleAudioFocusLoss(transient: Boolean) {
+        if (overWebVideo && !transient) {
+            // Our own WebView took focus to start its video: keep dubbing. The next line asks for
+            // (duck-only) focus again, so the video is lowered, never paused.
+            return
+        }
         if (!transient) {
             pausedByFocusLoss = true
             silence()

@@ -987,6 +987,8 @@ class LocalDubSession(
  */
 @SuppressLint("SetJavaScriptEnabled")
 class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: String) : DubSession(context, prefs) {
+    init { engine.overWebVideo = true }
+
     val noCaptions = MutableStateFlow(false)
     val pageTitle = MutableStateFlow("YouTube")
     val fullscreenState = MutableStateFlow(false)
@@ -1439,6 +1441,8 @@ class WebDubSession(
     private val onNavigateYouTube: (String) -> Unit,
     private val onBlobSaved: (String, String) -> Unit,
 ) : DubSession(context, prefs) {
+    init { engine.overWebVideo = true }
+
 
     val active = MutableStateFlow(false)
     val currentUrl = MutableStateFlow(startUrl)

@@ -925,8 +925,17 @@ class DubAudioFocusHelper(
     private val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val main = Handler(Looper.getMainLooper())
     private var focusRequest: AudioFocusRequest? = null
+    private var focusRequestDucks = false
     private var hasFocus = false
     private var receiverRegistered = false
+
+    /**
+     * True while the dub plays over a WebView video (YouTube / web pages). A full AUDIOFOCUS_GAIN
+     * from us makes the WebView's own media session lose focus and PAUSE the video — the dub then
+     * stops too and nothing is ever heard. Asking for a transient, may-duck focus instead makes
+     * the WebView only lower its volume (which is the ducking we want anyway).
+     */
+    var duckWebVideo: Boolean = false
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         main.post {
@@ -958,8 +967,15 @@ class DubAudioFocusHelper(
     fun request(): Boolean {
         val am = audioManager ?: return true
         registerReceiverIfNeeded()
-        if (hasFocus) return true
-        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        if (hasFocus && focusRequestDucks == duckWebVideo) return true
+        if (focusRequest != null && focusRequestDucks != duckWebVideo) {
+            focusRequest?.let { old -> runCatching { am.abandonAudioFocusRequest(old) } }
+            focusRequest = null
+            hasFocus = false
+        }
+        val gainType = if (duckWebVideo) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK else AudioManager.AUDIOFOCUS_GAIN
+        focusRequestDucks = duckWebVideo
+        val req = focusRequest ?: AudioFocusRequest.Builder(gainType)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
