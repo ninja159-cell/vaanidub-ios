@@ -219,7 +219,7 @@ struct HomeView: View {
 
     private var heroGlyphs: [String] {
         switch state.target {
-        case .hi: return ["अ", "हिं", "व", "व", "नी", "अ"]
+        case .hi: return ["अ", "हिं", "व", "नी", "दी", "भा"]
         case .en: return ["A", "Hi", "b", "C", "D", "E"]
         case .ja: return ["あ", "日", "い", "本", "語", "う"]
         case .zh: return ["中", "你", "文", "好", "语", "音"]

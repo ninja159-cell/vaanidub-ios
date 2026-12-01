@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 
 // The owner's concept look: navy background, frosted-glass cards with a thin blue-grey rim,
@@ -283,27 +284,86 @@ struct ConceptTabBar: View {
     }
 }
 
-// MARK: - 3D prism hero
+// MARK: - 3D prism hero (v2: real Blender glass prism)
 
-/// Words in many scripts stream into a slowly turning glass prism and come out as Hindi riding
-/// blue sound rings. Redrawn ~30 times a second only while on screen (heat-friendly), still
-/// when Reduce Motion is on. Drag on it to tilt the whole card in 3D.
+/// The glass prism is a real Blender render: 96 frames of a seamless 180° turn (448 px WebP
+/// with alpha, ~1.7 MB in the "prism" folder). Only the frame being shown is decoded, on a
+/// background queue, so the phone keeps ~1–2 decoded frames in memory and the main thread only
+/// draws. Everything else is drawn live: coloured words fly in from the left and vanish into
+/// the prism with a flash; Hindi words come out on the right and sink into water-drop ripples.
+final class PrismFrameStore {
+    /// One store for the whole app (the hero view struct is recreated often).
+    static let shared = PrismFrameStore()
+    static let frameCount = 96
+    static let fps: CGFloat = 24
+
+    private let urls: [URL]
+    private let queue = DispatchQueue(label: "vaanidub.prism.decode", qos: .userInitiated)
+    private let lock = NSLock()
+    private var current: CGImage?
+    private var shown = -1
+    private var inFlight = false
+
+    init() {
+        let base = Bundle.main.url(forResource: "prism", withExtension: nil)
+        urls = (0..<Self.frameCount).compactMap { i in
+            base?.appendingPathComponent(String(format: "prism_%02d.webp", i))
+        }
+        current = urls.count > 12 ? Self.decode(urls[12]) : nil   // never start empty
+        shown = 12
+    }
+
+    var image: CGImage? {
+        lock.lock(); defer { lock.unlock() }
+        return current
+    }
+
+    /// Ask for frame `i`; returns at once, the decoded frame appears a few ms later.
+    func request(_ i: Int) {
+        lock.lock()
+        guard i != shown, !inFlight, i >= 0, i < urls.count else { lock.unlock(); return }
+        inFlight = true
+        lock.unlock()
+        let url = urls[i]
+        queue.async { [weak self] in
+            let img = Self.decode(url)
+            guard let self else { return }
+            self.lock.lock()
+            if let img { self.current = img; self.shown = i }
+            self.inFlight = false
+            self.lock.unlock()
+        }
+    }
+
+    private static func decode(_ url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    }
+}
+
+/// Redrawn ~30 times a second only while on screen; a still picture with Reduce Motion or
+/// Low Power Mode. Drag on it to tilt the whole card in 3D.
 struct PrismHeroView: View {
     var sourceLabel: String
     var targetLabel: String
-    var outGlyphs: [String] = ["अ", "हिं", "व", "व", "नी", "अ"]
+    var outGlyphs: [String] = ["अ", "हिं", "व", "नी", "दी", "भा"]
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var onScreen = false
     @State private var tilt: CGSize = .zero
+    private var frames: PrismFrameStore { .shared }
+
+    private var still: Bool { reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !onScreen || reduceMotion || scenePhase != .active)) { tl in
-                let t = CGFloat(tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !onScreen || still || scenePhase != .active)) { tl in
+                let t = still ? 0.5 : CGFloat(tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
                 Canvas { ctx, size in
-                    PrismRenderer.draw(&ctx, size: size, t: reduceMotion ? 2.0 : t, outGlyphs: outGlyphs)
+                    let idx = Int(floor(t * PrismFrameStore.fps)) % PrismFrameStore.frameCount
+                    frames.request(idx)
+                    PrismRenderer.draw(&ctx, size: size, t: t, frame: frames.image, outGlyphs: outGlyphs)
                 }
             }
             Text("\(sourceLabel) → \(targetLabel) • लाइव")
@@ -320,7 +380,7 @@ struct PrismHeroView: View {
         .frame(height: 214)
         .frame(maxWidth: .infinity)
         .background(
-            RadialGradient(colors: [Color(hex: 0x1B2D63), Color(hex: 0x0E1834), Color(hex: 0x0A1022)],
+            RadialGradient(colors: [Color(hex: 0x1B2D63), Color(hex: 0x0E1834), Color(hex: 0x080E20)],
                            center: .center, startRadius: 0, endRadius: 260)
         )
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
@@ -346,201 +406,174 @@ struct PrismHeroView: View {
     }
 }
 
-private struct V3 {
-    var x: CGFloat, y: CGFloat, z: CGFloat
-}
-
 private enum PrismRenderer {
     static let inGlyphs = ["A", "あ", "中", "A", "あ", "中", "A", "中", "あ", "A"]
-    static let inColors: [Color] = [.white, Color(hex: 0xFF9EC7), Color(hex: 0x8FB4FF), Color(hex: 0xBFD3FF), Color(hex: 0xFFB3D1)]
-    static let streamColors: [Color] = [Color(hex: 0xFF8FB8), Color(hex: 0x8FB4FF), .white, Color(hex: 0xFFC08F), Color(hex: 0x7FE3FF)]
+    static let inColors: [Color] = [Color(hex: 0x9CC0FF), Color(hex: 0xFF9EC7), .white, Color(hex: 0x8FB4FF), Color(hex: 0xFFB3D1)]
+    static let streamColors: [Color] = [Color(hex: 0xFF8FB8), Color(hex: 0x8FB4FF), .white, Color(hex: 0xFFC08F), Color(hex: 0x7FE3FF), Color(hex: 0xB98CFF)]
     static let rainbow: [Color] = [Color(hex: 0xFF6B9A), Color(hex: 0xFFC56B), Color(hex: 0x7CFFB2), Color(hex: 0x6BC6FF), Color(hex: 0x7D7BFF)]
-    static let spots: [CGPoint] = [CGPoint(x: 0.68, y: 0.20), CGPoint(x: 0.62, y: 0.44), CGPoint(x: 0.84, y: 0.36),
-                                   CGPoint(x: 0.64, y: 0.66), CGPoint(x: 0.78, y: 0.62), CGPoint(x: 0.74, y: 0.86)]
+    static let lanes: [CGFloat] = [-0.45, 0.25, -0.1, 0.45, -0.3, 0.1]
 
-    static func draw(_ ctx: inout GraphicsContext, size: CGSize, t: CGFloat, outGlyphs: [String]) {
-        let w = size.width, h = size.height
-        let cx = w * 0.5, cy = h * 0.46
-        let prismLeft = CGPoint(x: cx - w * 0.11, y: cy + h * 0.02)
-        let prismRight = CGPoint(x: cx + w * 0.10, y: cy - h * 0.02)
-        let ringCenter = CGPoint(x: w * 0.80, y: cy)
+    static func frac(_ v: CGFloat) -> CGFloat { v - floor(v) }
+    static func ease(_ p: CGFloat, _ e: CGFloat = 2.4) -> CGFloat { 1 - pow(1 - p, e) }
+    static func clamp01(_ v: CGFloat) -> CGFloat { max(0, min(1, v)) }
 
-        inStreams(&ctx, t: t, w: w, h: h, target: prismLeft)
-        rings(&ctx, t: t, c: ringCenter, h: h)
-        platform(&ctx, c: CGPoint(x: cx, y: h * 0.80), w: w)
-        prism(&ctx, t: t, c: CGPoint(x: cx, y: cy), height: h * 0.64)
-        outBeams(&ctx, t: t, from: prismRight, to: ringCenter, h: h)
+    static func draw(_ ctx: inout GraphicsContext, size: CGSize, t: CGFloat, frame: CGImage?, outGlyphs: [String]) {
+        let w = size.width, h = size.height, k = h / 214
+        let cx = w * 0.5, cy = h * 0.43, s = h * 0.98
+        let entry = CGPoint(x: cx - s * 0.07, y: cy + s * 0.10)
+        let exit = CGPoint(x: cx + s * 0.08, y: cy - s * 0.02)
+        let ring = CGPoint(x: w * 0.80, y: h * 0.46)
 
-        // glyphs converging on the prism from the left
-        let n = inGlyphs.count
+        var add = ctx
+        add.blendMode = .plusLighter
+
+        // light streams converging on the entry point
+        for i in 0..<10 {
+            let y0 = h * (0.12 + CGFloat(i) * 0.082)
+            let col = streamColors[i % streamColors.count]
+            let a = 0.18 + 0.14 * sin(t * 2.3 + CGFloat(i) * 1.7)
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: y0))
+            path.addQuadCurve(to: entry, control: CGPoint(x: w * 0.2, y: y0 + (entry.y - y0) * 0.3))
+            let g = Gradient(stops: [.init(color: .clear, location: 0),
+                                     .init(color: col.opacity(clamp01(a * 0.6)), location: 0.7),
+                                     .init(color: col.opacity(clamp01(a + 0.25)), location: 1)])
+            add.stroke(path, with: .linearGradient(g, startPoint: CGPoint(x: 0, y: y0), endPoint: entry),
+                       style: StrokeStyle(lineWidth: (0.9 + CGFloat(i % 3) * 0.35) * k, lineCap: .round))
+        }
+        for i in 0..<22 {
+            let p = frac(t * 0.26 + CGFloat(i) / 22)
+            let y0 = h * (0.1 + CGFloat((i * 53) % 80) / 100)
+            let r = (0.8 + CGFloat(i % 3) * 0.5) * k
+            let pt = CGPoint(x: entry.x * p, y: y0 + (entry.y - y0) * p * p)
+            add.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)),
+                     with: .color(streamColors[i % streamColors.count].opacity(clamp01(0.8 * sin(.pi * p)))))
+        }
+
+        ripples(&add, t: t, c: ring, h: h, k: k)
+
+        for (i, col) in rainbow.enumerated() {
+            let spread = CGFloat(i - 2) * h * 0.05
+            var path = Path()
+            path.move(to: exit)
+            path.addQuadCurve(to: CGPoint(x: ring.x - h * 0.06, y: ring.y + spread),
+                              control: CGPoint(x: (exit.x + ring.x) / 2, y: exit.y + spread * 0.5))
+            add.stroke(path, with: .linearGradient(Gradient(colors: [col.opacity(clamp01(0.40 + 0.12 * sin(t * 3 + CGFloat(i)))), Color(hex: 0x3F8BFF, alpha: 0)]),
+                                                   startPoint: exit, endPoint: ring),
+                       lineWidth: 1.3 * k)
+        }
+
+        // platform
+        let py = h * 0.855
+        ctx.fill(Path(ellipseIn: CGRect(x: cx - w * 0.3, y: py - w * 0.039, width: w * 0.6, height: w * 0.078)),
+                 with: .radialGradient(Gradient(colors: [Color(hex: 0x4F86FF, alpha: 0.45), Color(hex: 0x274A9E, alpha: 0)]),
+                                       center: CGPoint(x: cx, y: py), startRadius: 0, endRadius: w * 0.3))
+        let r1 = min(w * 0.21, h * 0.36), r2 = min(w * 0.24, h * 0.41)
+        add.stroke(Path(ellipseIn: CGRect(x: cx - r1, y: py - h * 0.035, width: r1 * 2, height: h * 0.07)),
+                   with: .color(Color(hex: 0x6EA0FF, alpha: 0.75)), lineWidth: 1.2 * k)
+        add.stroke(Path(ellipseIn: CGRect(x: cx - r2, y: py + 2 * k - h * 0.042, width: r2 * 2, height: h * 0.084)),
+                   with: .color(Color(hex: 0xFF8ABE, alpha: 0.35)), lineWidth: 0.8 * k)
+        // glow behind the prism
+        let gr = s * 0.55
+        add.fill(Path(ellipseIn: CGRect(x: cx - gr, y: cy - gr, width: gr * 2, height: gr * 2)),
+                 with: .radialGradient(Gradient(colors: [Color(hex: 0x4678FF, alpha: 0.30), Color(hex: 0x4678FF, alpha: 0)]),
+                                       center: CGPoint(x: cx, y: cy), startRadius: 0, endRadius: gr))
+
+        // the Blender prism
+        if let frame {
+            let p = h * 0.80
+            ctx.draw(Image(decorative: frame, scale: 1), in: CGRect(x: cx - p / 2, y: cy + h * 0.018 - p / 2, width: p, height: p))
+        }
+
+        // words flying in and vanishing into the prism
+        var pulse: CGFloat = 0
+        let n = CGFloat(inGlyphs.count)
         for (i, g) in inGlyphs.enumerated() {
-            let p = (t * 0.16 + CGFloat(i) / CGFloat(n)).truncatingRemainder(dividingBy: 1)
-            let startY = h * (0.12 + 0.76 * CGFloat((i * 37) % 100) / 100)
-            let x = w * 0.04 + (prismLeft.x - w * 0.04) * p
-            let y = startY + (prismLeft.y - startY) * (p * p)
-            let a = max(0, min(1, sin(.pi * p))) * (1 - p * 0.35)
+            let p = frac(t * 0.15 + CGFloat(i) / n)
+            if p > 0.9 { pulse = max(pulse, (p - 0.9) / 0.1) }
+            let y0 = h * (0.14 + 0.72 * CGFloat((i * 37) % 100) / 100)
+            let x = w * 0.03 + (entry.x - w * 0.03) * p
+            let y = y0 + (entry.y - y0) * p * p
+            let absorb = clamp01((1 - p) / 0.28)
+            let a = clamp01(p / 0.15) * absorb
+            guard a > 0.02 else { continue }
+            let col = inColors[i % inColors.count]
+            var c = ctx
+            c.opacity = a
+            c.addFilter(.shadow(color: col.opacity(0.9), radius: 5 * k))
+            let sizePt = (13 + CGFloat(i % 4) * 4) * k * (0.35 + 0.65 * absorb)
+            let txt = c.resolve(Text(g).font(.system(size: sizePt, weight: .semibold)).foregroundColor(absorb < 1 ? .white : col))
+            c.draw(txt, at: CGPoint(x: x, y: y))
+        }
+
+        // flash where the light enters + the light passing through the glass
+        let hr = (14 + 10 * pulse) * k
+        add.fill(Path(ellipseIn: CGRect(x: entry.x - hr, y: entry.y - hr, width: hr * 2, height: hr * 2)),
+                 with: .radialGradient(Gradient(stops: [.init(color: .white.opacity(0.95), location: 0),
+                                                        .init(color: Color(hex: 0xFFDCF0, alpha: 0.55), location: 0.25),
+                                                        .init(color: Color(hex: 0xFFC8E6, alpha: 0), location: 1)]),
+                                       center: entry, startRadius: 0, endRadius: hr))
+        var starPath = Path()
+        starPath.move(to: CGPoint(x: entry.x - hr * 1.3, y: entry.y)); starPath.addLine(to: CGPoint(x: entry.x + hr * 1.3, y: entry.y))
+        starPath.move(to: CGPoint(x: entry.x, y: entry.y - hr * 0.8)); starPath.addLine(to: CGPoint(x: entry.x, y: entry.y + hr * 0.8))
+        add.stroke(starPath, with: .color(.white.opacity(clamp01(0.55 + 0.35 * pulse))), lineWidth: k)
+        var beam = Path()
+        beam.move(to: entry); beam.addLine(to: exit)
+        let through = GraphicsContext.Shading.linearGradient(Gradient(colors: [.white.opacity(0.22), Color(hex: 0x78BEFF, alpha: 0.10)]),
+                                                             startPoint: entry, endPoint: exit)
+        add.stroke(beam, with: through, lineWidth: 6 * k)
+        add.stroke(beam, with: through, lineWidth: 1.2 * k)
+
+        // Hindi words: born at the exit, drift out and sink into the ripples
+        let m = CGFloat(outGlyphs.count)
+        for (i, g) in outGlyphs.enumerated() {
+            let p = frac(t * 0.14 + CGFloat(i) / m)
+            let lane = lanes[i % lanes.count]
+            let tx = ring.x + lane * h * 0.12, ty = ring.y + lane * h * 0.62
+            let e = ease(p, 1.7)
+            let x = exit.x + (tx - exit.x) * e
+            let y = exit.y + (ty - exit.y) * e - sin(.pi * p) * h * 0.04
+            let born = clamp01(p / 0.18), sink = clamp01((1 - p) / 0.3)
+            let a = born * sink
             guard a > 0.02 else { continue }
             var c = ctx
             c.opacity = a
-            c.addFilter(.shadow(color: inColors[i % inColors.count].opacity(0.9), radius: 5))
-            let txt = c.resolve(Text(g).font(.system(size: 13 + CGFloat(i % 4) * 4, weight: .semibold)).foregroundColor(.white))
+            c.addFilter(.shadow(color: Theme.cyan, radius: (5 + 6 * (1 - sink)) * k))
+            let sizePt = (21 + CGFloat(i % 3) * 4) * k * (0.45 + 0.55 * born) * (0.85 + 0.15 * sink)
+            let txt = c.resolve(Text(g).font(.system(size: sizePt, weight: .heavy)).foregroundColor(Color(hex: 0xF2FAFF)))
             c.draw(txt, at: CGPoint(x: x, y: y))
         }
-        // Hindi glyphs bobbing on the rings
-        for (i, g) in outGlyphs.prefix(spots.count).enumerated() {
-            let s = spots[i]
-            let bob = sin(t * 1.6 + CGFloat(i) * 1.3) * h * 0.025
-            var c = ctx
-            c.opacity = 0.75 + 0.25 * sin(t * 2.1 + CGFloat(i))
-            c.addFilter(.shadow(color: Theme.cyan, radius: 7))
-            let txt = c.resolve(Text(g).font(.system(size: 24 + CGFloat(i % 3) * 5, weight: .heavy)).foregroundColor(Color(hex: 0xDDF4FF)))
-            c.draw(txt, at: CGPoint(x: w * s.x, y: h * s.y + bob))
-        }
     }
 
-    private static func inStreams(_ ctx: inout GraphicsContext, t: CGFloat, w: CGFloat, h: CGFloat, target: CGPoint) {
-        for i in 0..<9 {
-            let y0 = h * (0.15 + CGFloat(i) * 0.085)
-            var path = Path()
-            path.move(to: CGPoint(x: w * 0.02, y: y0))
-            path.addQuadCurve(to: target, control: CGPoint(x: w * 0.22, y: y0 + (target.y - y0) * 0.35))
-            let shimmer = 0.10 + 0.10 * sin(t * 2.2 + CGFloat(i))
-            ctx.stroke(path,
-                       with: .linearGradient(Gradient(colors: [.clear, streamColors[i % streamColors.count].opacity(shimmer + 0.12)]),
-                                             startPoint: CGPoint(x: w * 0.02, y: y0), endPoint: target),
-                       style: StrokeStyle(lineWidth: 0.7, lineCap: .round))
-        }
-        for i in 0..<18 {
-            let p = (t * 0.22 + CGFloat(i) / 18).truncatingRemainder(dividingBy: 1)
-            let y0 = h * (0.1 + CGFloat((i * 53) % 80) / 100)
-            let x = w * 0.02 + (target.x - w * 0.02) * p
-            let y = y0 + (target.y - y0) * p * p
-            let r = 0.7 + CGFloat(i % 3) * 0.45
-            ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                     with: .color(streamColors[i % streamColors.count].opacity(0.7 * max(0, sin(.pi * p)))))
-        }
-    }
-
-    private static func rings(_ ctx: inout GraphicsContext, t: CGFloat, c: CGPoint, h: CGFloat) {
-        let gap = h * 0.11
-        let shift = (t * gap * 0.55).truncatingRemainder(dividingBy: gap)
-        for k in 0..<6 {
-            let r = h * 0.10 + CGFloat(k) * gap + shift
-            let a = max(0, min(1, 1 - r / (h * 0.78)))
-            let rect = CGRect(x: c.x - r * 0.62, y: c.y - r, width: r * 1.24, height: r * 2)
-            ctx.stroke(Path(ellipseIn: rect), with: .color(Color(hex: 0x3F8BFF).opacity(0.55 * a)), lineWidth: 1.1)
-            ctx.stroke(Path(ellipseIn: rect.insetBy(dx: -1.5, dy: -1.5)), with: .color(Theme.cyan.opacity(0.12 * a)), lineWidth: 3.5)
-        }
-    }
-
-    private static func platform(_ ctx: inout GraphicsContext, c: CGPoint, w: CGFloat) {
-        ctx.fill(Path(ellipseIn: CGRect(x: c.x - w * 0.30, y: c.y - w * 0.035, width: w * 0.60, height: w * 0.07)),
-                 with: .radialGradient(Gradient(colors: [Color(hex: 0x4F86FF, alpha: 0.4), .clear]),
-                                       center: c, startRadius: 0, endRadius: w * 0.30))
-        ctx.stroke(Path(ellipseIn: CGRect(x: c.x - w * 0.22, y: c.y - w * 0.02, width: w * 0.44, height: w * 0.04)),
-                   with: .color(Color(hex: 0x5C93FF, alpha: 0.67)), lineWidth: 0.8)
-    }
-
-    private static func outBeams(_ ctx: inout GraphicsContext, t: CGFloat, from: CGPoint, to: CGPoint, h: CGFloat) {
-        for (i, col) in rainbow.enumerated() {
-            let spread = CGFloat(i - 2) * h * 0.06
-            var path = Path()
-            path.move(to: from)
-            path.addQuadCurve(to: CGPoint(x: to.x - h * 0.15, y: to.y + spread),
-                              control: CGPoint(x: (from.x + to.x) / 2, y: from.y + spread * 0.5))
-            let a = 0.35 + 0.15 * sin(t * 3 + CGFloat(i))
-            ctx.stroke(path,
-                       with: .linearGradient(Gradient(colors: [col.opacity(a), Color(hex: 0x3F8BFF, alpha: 0.05)]),
-                                             startPoint: from, endPoint: to),
-                       style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
-        }
-    }
-
-    /// A triangular glass prism turning slowly in 3D, with a triangular window through it.
-    private static func prism(_ ctx: inout GraphicsContext, t: CGFloat, c: CGPoint, height: CGFloat) {
-        let r3: CGFloat = 1.7320508
-        let side = height / (r3 / 2) * 0.86
-        func tri(_ s: CGFloat) -> [V3] {
-            let hh = s * r3 / 2
-            return [V3(x: 0, y: -hh * 2 / 3, z: 0), V3(x: -s / 2, y: hh / 3, z: 0), V3(x: s / 2, y: hh / 3, z: 0)]
-        }
-        let depth = side * 0.36
-        let yaw = 0.55 * sin(t * 0.45) + 0.25
-        let pitch = -0.18 + 0.05 * sin(t * 0.7)
-        let outer = tri(side)
-        let inner = tri(side * 0.42).map { V3(x: $0.x, y: $0.y + side * 0.06, z: $0.z) }
-
-        func rot(_ p: V3, _ z: CGFloat) -> V3 {
-            let x1 = p.x * cos(yaw) + z * sin(yaw)
-            let z1 = -p.x * sin(yaw) + z * cos(yaw)
-            let y2 = p.y * cos(pitch) - z1 * sin(pitch)
-            let z2 = p.y * sin(pitch) + z1 * cos(pitch)
-            return V3(x: x1, y: y2, z: z2)
-        }
-        let f = height * 3.2
-        func proj(_ p: V3) -> CGPoint {
-            let k = f / (f + p.z)
-            return CGPoint(x: c.x + p.x * k, y: c.y + p.y * k)
-        }
-
-        let front = outer.map { rot($0, -depth / 2) }
-        let back = outer.map { rot($0, depth / 2) }
-        let frontIn = inner.map { rot($0, -depth / 2) }
-
-        var faces: [(pts: [V3], kind: Int)] = [(back, 0)]
-        for i in 0..<3 {
-            let j = (i + 1) % 3
-            faces.append(([front[i], front[j], back[j], back[i]], 1 + i))
-        }
-        faces.append((front, 9))
-        func avgZ(_ pts: [V3]) -> CGFloat { pts.reduce(0) { $0 + $1.z } / CGFloat(pts.count) }
-        faces.sort { avgZ($0.pts) > avgZ($1.pts) }
-
-        // glow behind the prism
-        let gr = height * 0.9
-        ctx.fill(Path(ellipseIn: CGRect(x: c.x - gr, y: c.y - gr, width: gr * 2, height: gr * 2)),
-                 with: .radialGradient(Gradient(colors: [Color(hex: 0x3D7BFF, alpha: 0.33), .clear]), center: c, startRadius: 0, endRadius: gr))
-
-        for face in faces {
-            let pts = face.pts.map(proj)
-            var path = Path()
-            path.addLines(pts)
-            path.closeSubpath()
-            let light = max(0.15, min(1, 0.5 - avgZ(face.pts) / (depth * 2)))
-            let shading: GraphicsContext.Shading
-            switch face.kind {
-            case 9:
-                shading = .linearGradient(Gradient(colors: [.white.opacity(0.16 * light + 0.06), Color(hex: 0x9FC3FF, alpha: 0.10), Color(hex: 0xFFB8E0, alpha: 0.10)]),
-                                          startPoint: pts[0], endPoint: pts[2])
-            case 0:
-                shading = .linearGradient(Gradient(colors: [Color(hex: 0x6FA0FF, alpha: 0.10), Color(hex: 0xB98CFF, alpha: 0.08)]),
-                                          startPoint: pts[0], endPoint: pts[1])
-            default:
-                shading = .linearGradient(Gradient(colors: [.white.opacity(0.22 * light), Color(hex: 0x7FB2FF).opacity(0.12 * light), Color(hex: 0xFF9ED2).opacity(0.10 * light)]),
-                                          startPoint: pts[0], endPoint: pts[2])
+    /// Water-drop ripples: start small and fast, slow down, thin out and fade, with an echo ring.
+    private static func ripples(_ ctx: inout GraphicsContext, t: CGFloat, c: CGPoint, h: CGFloat, k: CGFloat) {
+        let period: CGFloat = 0.85, life: CGFloat = 3.4, rMax = h * 0.62
+        var n = Int(floor((t - life) / period))
+        let last = Int(floor(t / period))
+        while n <= last {
+            let age = t - CGFloat(n) * period
+            if age >= 0 && age <= life {
+                let p = age / life
+                let r = rMax * (0.08 + 0.92 * ease(p))
+                let a = pow(1 - p, 1.6)
+                let wob = 0.012 * sin(age * 9 + CGFloat(n))
+                for layer in 0..<2 {
+                    let dr: CGFloat = layer == 0 ? 0 : -h * 0.045
+                    let wd: CGFloat = layer == 0 ? 2.2 : 1.0
+                    let al: CGFloat = layer == 0 ? 1 : 0.5
+                    let rr = r + dr * (1 - p * 0.5)
+                    if rr <= 2 { continue }
+                    let rx = rr * (0.72 + wob), ry = rr * (1 - wob)
+                    let oval = Path(ellipseIn: CGRect(x: c.x - rx, y: c.y - ry, width: rx * 2, height: ry * 2))
+                    ctx.stroke(oval, with: .color(Color(hex: 0x3FA3FF).opacity(clamp01(0.10 * a * al))), lineWidth: wd * 4.5 * k)
+                    ctx.stroke(oval, with: .color(Color(hex: 0x6EBEFF).opacity(clamp01(0.75 * a * al))), lineWidth: wd * k * (1 - p * 0.5))
+                }
             }
-            ctx.fill(path, with: shading)
-            ctx.stroke(path, with: .color(Color(hex: 0x9FC6FF, alpha: 0.22)), lineWidth: 3.5)
-            ctx.stroke(path, with: .color(.white.opacity(0.55 + 0.35 * light)), lineWidth: 1)
+            n += 1
         }
-
-        // the triangular window with a refraction rainbow inside it
-        let win = frontIn.map(proj)
-        var winPath = Path()
-        winPath.addLines(win)
-        winPath.closeSubpath()
-        ctx.fill(winPath, with: .color(Color(hex: 0x0B1430, alpha: 0.75)))
-        ctx.fill(winPath, with: .linearGradient(Gradient(colors: [Color(hex: 0xFF6B9A, alpha: 0), Color(hex: 0xFF6B9A, alpha: 0.33),
-                                                                  Color(hex: 0xFFD36B, alpha: 0.33), Color(hex: 0x7CFFB2, alpha: 0.33),
-                                                                  Color(hex: 0x6BC6FF, alpha: 0.33), .clear]),
-                                                startPoint: win[1], endPoint: win[2]))
-        ctx.stroke(winPath, with: .color(.white.opacity(0.85)), lineWidth: 1)
-
-        // a bright glint travelling up the front edge
-        let g = (t * 0.35).truncatingRemainder(dividingBy: 1)
-        let e0 = proj(front[1]), e1 = proj(front[0])
-        let gp = CGPoint(x: e0.x + (e1.x - e0.x) * g, y: e0.y + (e1.y - e0.y) * g)
-        ctx.fill(Path(ellipseIn: CGRect(x: gp.x - 9, y: gp.y - 9, width: 18, height: 18)),
-                 with: .radialGradient(Gradient(colors: [.white.opacity(0.9), .clear]), center: gp, startRadius: 0, endRadius: 9))
+        let cr = h * 0.16
+        ctx.fill(Path(ellipseIn: CGRect(x: c.x - cr, y: c.y - cr, width: cr * 2, height: cr * 2)),
+                 with: .radialGradient(Gradient(colors: [Color(hex: 0x3FD3FF, alpha: 0.30), Color(hex: 0x3FD3FF, alpha: 0)]),
+                                       center: c, startRadius: 0, endRadius: cr))
     }
 }

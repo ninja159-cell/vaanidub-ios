@@ -60,13 +60,15 @@ jobs:
           grep -q "BUILD SUCCEEDED" build.log || { grep -E "error:" build.log | head -60; exit 1; }
 
       - name: Run in simulator and capture
+        timeout-minutes: 20
         run: |
           set -x
           mkdir -p shots
           DEV=$(xcrun simctl list devices available | grep -E "iPhone 16 Pro \(" | head -1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
           [ -z "$DEV" ] && DEV=$(xcrun simctl list devices available | grep -E "iPhone 1[5-7]" | head -1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
           xcrun simctl boot "$DEV"
-          xcrun simctl bootstatus "$DEV" -b
+          for i in $(seq 1 36); do xcrun simctl list devices | grep -q "$DEV) (Booted)" && break; sleep 5; done
+          sleep 30
           xcrun simctl ui "$DEV" appearance dark || true
           xcrun simctl status_bar "$DEV" override --time 9:41 --batteryLevel 100 --batteryState charged --cellularBars 4 || true
           APP=$(find build/Build/Products -name "VaaniDub.app" -type d | head -1)
@@ -78,7 +80,9 @@ jobs:
           xcrun simctl io "$DEV" recordVideo --codec=h264 --force shots/ios_home.mp4 &
           REC=$!
           sleep 9
-          kill -INT $REC; wait $REC || true
+          kill -INT $REC || true
+          for i in $(seq 1 20); do kill -0 $REC 2>/dev/null || break; sleep 1; done
+          kill -9 $REC 2>/dev/null || true
           sleep 1
           xcrun simctl io "$DEV" screenshot shots/ios_02_home.png
           ls -la shots
