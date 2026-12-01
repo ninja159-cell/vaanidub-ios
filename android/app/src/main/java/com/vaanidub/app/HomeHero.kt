@@ -17,6 +17,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -139,9 +140,7 @@ fun PrismHero(
     }
 }
 
-private fun Modifier.clip26(): Modifier = this.then(Modifier.clipShape(RoundedCornerShape(26.dp)))
-private fun Modifier.clipShape(shape: androidx.compose.ui.graphics.Shape): Modifier =
-    androidx.compose.ui.draw.clip(this, shape)
+private fun Modifier.clip26(): Modifier = this.clip(RoundedCornerShape(26.dp))
 
 @Composable
 private fun LivePill(sourceLabel: String, targetLabel: String, modifier: Modifier = Modifier) {
