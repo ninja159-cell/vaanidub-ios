@@ -150,10 +150,12 @@ struct OnDevicePill: View {
                     .shadow(color: Theme.green.opacity(0.8), radius: 4)
             }
             Text("ऑन-डिवाइस AI")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 11)
         .frame(height: 36)
         .vdGlassCapsule()
         .onAppear {
