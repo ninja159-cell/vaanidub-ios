@@ -1256,6 +1256,33 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         }
     }
 
+    // Captions the YouTube player is drawing (sent while its caption file could not be caught):
+    // exact text, so they replace screen OCR until the file itself arrives.
+    private var domCueCount = 0
+    private suspend fun handleDomCue(m: JSONObject) {
+        if (ccAvailable || !dubEnabled.value) return
+        if (sourceChoice.value == SubtitleSourceChoice.SCREEN_OCR || sourceChoice.value == SubtitleSourceChoice.WHISPER) return
+        val text = m.optString("text").trim()
+        if (text.isEmpty()) return
+        if (activeSource.value != ActiveSubtitleSource.YOUTUBE_CC || !engine.live) {
+            stopOcrLoop()
+            if (!engine.live) {
+                engine.stop()
+                engine.setLines(emptyList())
+                engine.live = true
+                ocrEmitter.reset()
+                ocrLangPrepared = false
+                ocrTranslate = false
+                ocrDetectedLang = null
+            }
+            noCaptions.value = false
+            activeSource.value = ActiveSubtitleSource.YOUTUBE_CC
+            status.value = "YouTube के दिख रहे सबटाइटल से डब कर रहा हूँ…"
+        }
+        if (domCueCount++ % 10 == 0) android.util.Log.i("VaaniDub", "yt domcue #$domCueCount t=${m.optDouble("start")} '${text.take(40)}'")
+        handleOcrCue(OCRCue(m.optDouble("start"), m.optDouble("end"), text), null)
+    }
+
     private suspend fun handleOcrCue(cue: OCRCue, detectedLang: String?) = ocrMutex.withLock {
         val cleaned = SubtitleTextCleaner.cleanSDH(cue.text) ?: return@withLock
         if (cleaned.isTagOnly) {
@@ -1285,6 +1312,7 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
                 restart()
             }
             "status" -> status.value = m.optString("text")
+            "diag" -> android.util.Log.i("VaaniDub", "yt " + m.optString("text"))
             "video" -> m.optString("videoId").takeIf { it.isNotBlank() && it != videoId }?.let {
                 videoId = it
                 currentVideoId.value = it
@@ -1324,6 +1352,7 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
                 status.value = "YouTube की अपनी ${target.hindiName} आवाज़ चल रही है — अलग डब की ज़रूरत नहीं।"
             }
             "cues" -> scope.launch { handleCues(m) }
+            "domcue" -> scope.launch { handleDomCue(m) }
         }
     }
 
@@ -1364,7 +1393,7 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
 
         ccAvailable = true
         // Captions arrived late (after the automatic screen-OCR fallback started): CC wins.
-        if (sourceChoice.value == SubtitleSourceChoice.AUTO && engine.live) {
+        if (sourceChoice.value != SubtitleSourceChoice.SCREEN_OCR && sourceChoice.value != SubtitleSourceChoice.WHISPER && engine.live) {
             stopOcrLoop()
             engine.stop()
             engine.live = false

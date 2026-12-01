@@ -94,14 +94,20 @@
   }
   // Any caption file the player already downloaded for this video (no translation) — it carries
   // the player's own access token, so the same URL works for every other track too.
+  // A file the player fetched already translated (its own auto-translate) still works as a URL
+  // template — capFromTemplate drops tlang — but its text is never used as the source captions.
   function anyCap(vid) {
-    var caps = window.__vdCaps || [];
+    try { window.__vdScanPerf && window.__vdScanPerf(); } catch (e) {}
+    var caps = window.__vdCaps || [], translatedTpl = null;
     for (var i = caps.length - 1; i >= 0; i--) {
       var c = C.timedtextInfo(caps[i].url);
-      if (c.v === vid && !c.tlang) return caps[i];
+      if (c.v !== vid) continue;
+      if (!c.tlang) return caps[i];
+      if (!translatedTpl) translatedTpl = caps[i];
     }
-    return null;
+    return translatedTpl;
   }
+  function plain(cap) { return cap && !C.timedtextInfo(cap.url).tlang ? cap : null; }
   async function waitAnyCap(vid, ms) {
     var t0 = Date.now();
     while (Date.now() - t0 < ms) {
@@ -116,7 +122,7 @@
     try {
       var u = new URL(tpl.url, location.href);
       var info = C.timedtextInfo(u.toString());
-      if (info.lang === track.languageCode && (info.kind || '') === (track.kind || '')) return tpl;
+      if (!info.tlang && info.lang === track.languageCode && (info.kind || '') === (track.kind || '')) return tpl;
       u.searchParams.set('lang', track.languageCode);
       if (track.kind) u.searchParams.set('kind', track.kind); else u.searchParams.delete('kind');
       u.searchParams.delete('tlang');
@@ -283,7 +289,7 @@
     if (!cap && alive()) {
       captionsOn(src);
       tpl = await waitAnyCap(inf.videoId, 2500);
-      if (tpl) cap = findCap(inf.videoId, src.languageCode, src.kind, '') || await capFromTemplate(tpl, src) || tpl;
+      if (tpl) cap = findCap(inf.videoId, src.languageCode, src.kind, '') || await capFromTemplate(tpl, src) || plain(tpl);
     }
     if (!cap && alive()) {
       // some players only fetch captions while playing: play silently for a moment, the video
@@ -292,7 +298,7 @@
       if (vv) { holding = false; vv.muted = true; var pp = vv.play(); if (pp && pp.catch) pp.catch(function () {}); }
       captionsOn(src);
       tpl = await waitAnyCap(inf.videoId, 6000);
-      if (tpl) cap = findCap(inf.videoId, src.languageCode, src.kind, '') || await capFromTemplate(tpl, src) || tpl;
+      if (tpl) cap = findCap(inf.videoId, src.languageCode, src.kind, '') || await capFromTemplate(tpl, src) || plain(tpl);
       if (vv) { vv.muted = false; holding = true; vv.pause(); }
     }
     // a different track than planned may have come back (the player's own default): use it
@@ -311,8 +317,10 @@
     if (!alive()) return;
     if (!cap) {
       release(false);
+      post({ type: 'diag', text: capDiag(inf.videoId) });
       post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture', tracks: trackList });
       watchLateCaptions(inf.videoId, src, target, wantedTrack, my);
+      watchDomCaptions(inf.videoId, my);
       return;
     }
     var srcCues = C.parseCaptions(cap.body);
@@ -341,6 +349,46 @@
   // The player often downloads its captions only once the video really plays (with its own
   // token). If we could not get them up front, keep the CC switched on while it plays and start
   // the caption dub the moment the file shows up — instead of staying on screen-OCR for good.
+  // One line for the app's log: what the hook caught and what the browser saw for captions.
+  function capDiag(vid) {
+    var caps = (window.__vdCaps || []).map(function (c) { var i = C.timedtextInfo(c.url); return (i.v === vid ? '' : 'other:') + i.lang + '/' + (i.kind || '') + (i.tlang ? '>' + i.tlang : ''); });
+    var perf = 0, segs = 0;
+    try { perf = performance.getEntriesByType('resource').filter(function (e) { return e.name.indexOf('timedtext') >= 0; }).length; } catch (e) {}
+    try { segs = document.querySelectorAll('.ytp-caption-segment, .captions-text, .caption-window').length; } catch (e) {}
+    return 'late-cc caps=[' + caps.join(',') + '] perf=' + perf + ' onscreen=' + segs;
+  }
+  // Until the caption file itself is caught, read the captions the player is drawing (exact text,
+  // unlike screen OCR, and it works with the small inline player too). YouTube's auto captions
+  // roll word by word, so a line is sent once it has stood still for a moment, and only the
+  // words not sent before.
+  function watchDomCaptions(vid, my) {
+    var last = '', since = 0, sent = '', said = [];
+    var iv = setInterval(function () {
+      if (my !== token || currentId() !== vid) { clearInterval(iv); return; }
+      var v = video();
+      if (!v || v.paused || isAd()) return;
+      var p = player(), segs = [];
+      try {
+        segs = (p && p.querySelectorAll) ? p.querySelectorAll('.ytp-caption-segment') : [];
+        if (!segs.length) segs = document.querySelectorAll('.ytp-caption-segment, .captions-text .caption-visual-line');
+      } catch (e) {}
+      var txt = Array.prototype.map.call(segs, function (x) { return x.textContent || ''; }).join(' ').replace(/\s+/g, ' ').trim();
+      var now = Date.now();
+      if (txt !== last) { last = txt; since = now; return; }
+      if (!txt || txt === sent || now - since < 600) return;
+      sent = txt;
+      var words = txt.split(' '), from = 0;
+      if (said.length) {
+        var k = Math.min(3, said.length), tail = said.slice(-k).join(' ');
+        for (var j = words.length - k; j >= 0; j--) { if (words.slice(j, j + k).join(' ') === tail) { from = j + k; break; } }
+      }
+      var fresh = words.slice(from);
+      if (!fresh.length) return;
+      said = said.concat(fresh).slice(-40);
+      var t0 = Math.max(0, v.currentTime - 0.3);
+      post({ type: 'domcue', videoId: vid, start: t0, end: t0 + Math.min(6, Math.max(1.2, fresh.length * 0.38)), text: fresh.join(' ') });
+    }, 200);
+  }
   function watchLateCaptions(vid, track, target, wantedTrack, my) {
     var n = 0;
     var iv = setInterval(function () {
@@ -348,6 +396,7 @@
       if (my !== token || n > 900 || currentId() !== vid) { clearInterval(iv); return; }
       var v = video();
       if (v && !v.paused && !isAd() && n % 5 === 1) captionsOn(track);
+      if (n % 15 === 0) post({ type: 'diag', text: capDiag(vid) });
       if (anyCap(vid)) {
         clearInterval(iv);
         post({ type: 'status', text: 'YouTube सबटाइटल मिल गए — उनसे डब कर रहा हूँ…' });

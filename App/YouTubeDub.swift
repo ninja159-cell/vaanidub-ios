@@ -74,6 +74,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
     private var sessionGen = 0
     private var cuesTask: Task<Void, Never>?
     private var ocrTask: Task<Void, Never>?
+    private var ccLinesLoaded = false
     private var screenProbeTask: Task<Void, Never>?
     private let liveOCR = LiveOCREmitter()
     private var ocrNextID = 100_000
@@ -195,6 +196,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
     private func cancelActivePipelines() {
         sessionGen += 1
+        ccLinesLoaded = false
         cuesTask?.cancel(); cuesTask = nil
         ocrTask?.cancel(); ocrTask = nil
         screenProbeTask?.cancel(); screenProbeTask = nil
@@ -384,6 +386,21 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
             try? AVAudioSessionHelper.activate()
             engine.handleAudioSessionOrEngineRecovered()
             webView?.evaluateJavaScript("window.__vd && __vd.reassertDuck && __vd.reassertDuck()")
+        case "domcue":
+            // Captions the YouTube player is drawing, sent while its caption file could not be
+            // caught: exact text, so they take over from screen OCR until the file arrives.
+            guard dubEnabled, !ccLinesLoaded, sourceChoice != .screenOCR, sourceChoice != .whisper,
+                  let text = m["text"] as? String, !text.isEmpty else { break }
+            if ocrTask != nil { ocrTask?.cancel(); ocrTask = nil }
+            if activeSource != .youtubeCC {
+                activeSource = .youtubeCC
+                noCaptions = false
+                status = "YouTube के दिख रहे सबटाइटल से डब कर रहा हूँ…"
+            }
+            let start = (m["start"] as? Double) ?? lastTickTime
+            let cue = OCRCue(start: start, end: (m["end"] as? Double) ?? start + 2, text: text, isTop: false)
+            let gen = sessionGen
+            Task { @MainActor [weak self] in await self?.ingestOCRCue(cue, inferredLang: nil, gen: gen) }
         case "cues":
             let gen = sessionGen
             cuesTask?.cancel()
@@ -586,6 +603,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         if sourceChoice == .auto, ocrTask != nil { ocrTask?.cancel(); ocrTask = nil }
         activeSource = .youtubeCC
         noCaptions = false
+        ccLinesLoaded = true
         engine.setLines(tagLines + first)
         status = ""
 

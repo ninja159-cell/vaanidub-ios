@@ -27,6 +27,29 @@
     };
   }
 
+  // Safety net: the browser's own resource list sees every caption request, even ones made with a
+  // fetch reference the player grabbed before this hook (or from a worker). Re-ask for the same
+  // URL (it carries the player's token) and keep the answer like a hooked one.
+  var asked = {};
+  function seen(url) {
+    try {
+      if (!url || url.indexOf('/api/timedtext') < 0 || asked[url]) return;
+      for (var i = 0; i < window.__vdCaps.length; i++) if (window.__vdCaps[i].url === url) return;
+      asked[url] = true;
+      (origFetch || fetch).call(window, url, { credentials: 'include' })
+        .then(function (r) { return r.ok ? r.text() : ''; })
+        .then(function (b) { keep(url, b); }).catch(function () {});
+    } catch (e) {}
+  }
+  window.__vdScanPerf = function () {
+    try { performance.getEntriesByType('resource').forEach(function (e) { seen(e.name); }); } catch (e) {}
+  };
+  try { performance.setResourceTimingBufferSize(4000); } catch (e) {}
+  try {
+    new PerformanceObserver(function (list) { list.getEntries().forEach(function (e) { seen(e.name); }); })
+      .observe({ type: 'resource', buffered: true });
+  } catch (e) {}
+
   var open = XMLHttpRequest.prototype.open;
   var send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (m, u) {
