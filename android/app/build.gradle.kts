@@ -15,7 +15,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("VD_VERSION_CODE") ?: "3").toInt()
-        versionName = "1.1.2"
+        versionName = "1.1.3"
         ndk { abiFilters += listOf("arm64-v8a") }
         resourceConfigurations += listOf("hi", "en")
     }

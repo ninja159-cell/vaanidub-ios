@@ -309,7 +309,12 @@
       if (b && b.length > 20) cap = { url: u.toString(), body: b };
     }
     if (!alive()) return;
-    if (!cap) { release(false); post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture', tracks: trackList }); return; }
+    if (!cap) {
+      release(false);
+      post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture', tracks: trackList });
+      watchLateCaptions(inf.videoId, src, target, wantedTrack, my);
+      return;
+    }
     var srcCues = C.parseCaptions(cap.body);
     var srcChunks = C.buildChunks(srcCues);
     var translated = false, chunks = srcChunks;
@@ -331,6 +336,24 @@
     post({ type: 'cues', videoId: inf.videoId, title: inf.title, srcLang: src.languageCode, kind: src.kind,
       trackId: chosenTrackId, tracks: trackList,
       reason: pick.reason, translated: translated, chunks: chunks, srcChunks: srcChunks });
+  }
+
+  // The player often downloads its captions only once the video really plays (with its own
+  // token). If we could not get them up front, keep the CC switched on while it plays and start
+  // the caption dub the moment the file shows up — instead of staying on screen-OCR for good.
+  function watchLateCaptions(vid, track, target, wantedTrack, my) {
+    var n = 0;
+    var iv = setInterval(function () {
+      n++;
+      if (my !== token || n > 900 || currentId() !== vid) { clearInterval(iv); return; }
+      var v = video();
+      if (v && !v.paused && !isAd() && n % 5 === 1) captionsOn(track);
+      if (anyCap(vid)) {
+        clearInterval(iv);
+        post({ type: 'status', text: 'YouTube सबटाइटल मिल गए — उनसे डब कर रहा हूँ…' });
+        start(target, wantedTrack);
+      }
+    }, 1000);
   }
 
   var lastId = '';

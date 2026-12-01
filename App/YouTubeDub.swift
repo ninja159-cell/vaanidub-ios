@@ -582,6 +582,8 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
         guard let first = await finish(firstBatch) else { return }
         guard gen == sessionGen, !Task.isCancelled else { return }
+        // Captions arrived late (after the automatic screen-OCR fallback started): CC wins.
+        if sourceChoice == .auto, ocrTask != nil { ocrTask?.cancel(); ocrTask = nil }
         activeSource = .youtubeCC
         noCaptions = false
         engine.setLines(tagLines + first)

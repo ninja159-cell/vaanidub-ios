@@ -1361,6 +1361,12 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
         }
 
         ccAvailable = true
+        // Captions arrived late (after the automatic screen-OCR fallback started): CC wins.
+        if (sourceChoice.value == SubtitleSourceChoice.AUTO && engine.live) {
+            stopOcrLoop()
+            engine.stop()
+            engine.live = false
+        }
         activeSource.value = ActiveSubtitleSource.YOUTUBE_CC
         val srcLang = m.optString("srcLang").ifBlank { "en" }
         sourceLanguage.value = srcLang
