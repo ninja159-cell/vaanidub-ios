@@ -320,7 +320,7 @@
       post({ type: 'diag', text: capDiag(inf.videoId) });
       post({ type: 'cues', none: true, videoId: inf.videoId, reason: 'no-capture', tracks: trackList });
       watchLateCaptions(inf.videoId, src, target, wantedTrack, my);
-      watchDomCaptions(inf.videoId, my);
+      watchDomCaptions(inf.videoId, my, src, target);
       return;
     }
     var srcCues = C.parseCaptions(cap.body);
@@ -361,12 +361,20 @@
   // unlike screen OCR, and it works with the small inline player too). YouTube's auto captions
   // roll word by word, so a line is sent once it has stood still for a moment, and only the
   // words not sent before.
-  function watchDomCaptions(vid, my) {
-    var last = '', since = 0, sent = '', said = [];
+  // The player is also asked to draw them already translated (its own auto-translate), so the
+  // app does not need an on-device translation model for this.
+  function shownTlang() {
+    try { var c = player().getOption('captions', 'track'); return (c && c.translationLanguage && c.translationLanguage.languageCode) || ''; } catch (e) { return ''; }
+  }
+  function watchDomCaptions(vid, my, track, target) {
+    var last = '', since = 0, sent = '', said = [], n = 0;
+    var wantTl = track && target && !T.sameLang(track.languageCode, target);
     var iv = setInterval(function () {
       if (my !== token || currentId() !== vid) { clearInterval(iv); return; }
       var v = video();
       if (!v || v.paused || isAd()) return;
+      n++;
+      if (wantTl && n % 25 === 5 && !T.sameLang(shownTlang(), target)) setTrack(track, target);
       var p = player(), segs = [];
       try {
         segs = (p && p.querySelectorAll) ? p.querySelectorAll('.ytp-caption-segment') : [];
@@ -377,6 +385,7 @@
       if (txt !== last) { last = txt; since = now; return; }
       if (!txt || txt === sent || now - since < 600) return;
       sent = txt;
+      var tl = shownTlang();
       var words = txt.split(' '), from = 0;
       if (said.length) {
         var k = Math.min(3, said.length), tail = said.slice(-k).join(' ');
@@ -386,8 +395,11 @@
       if (!fresh.length) return;
       said = said.concat(fresh).slice(-40);
       var t0 = Math.max(0, v.currentTime - 0.3);
-      post({ type: 'domcue', videoId: vid, start: t0, end: t0 + Math.min(6, Math.max(1.2, fresh.length * 0.38)), text: fresh.join(' ') });
+      post({ type: 'domcue', videoId: vid, start: t0, end: t0 + Math.min(6, Math.max(1.2, fresh.length * 0.38)), text: fresh.join(' '), lang: tl || (track && track.languageCode) || '' });
     }, 200);
+  }
+  function captionsDrawn() {
+    try { return !!document.querySelector('.ytp-caption-segment'); } catch (e) { return false; }
   }
   function watchLateCaptions(vid, track, target, wantedTrack, my) {
     var n = 0;
@@ -395,7 +407,7 @@
       n++;
       if (my !== token || n > 900 || currentId() !== vid) { clearInterval(iv); return; }
       var v = video();
-      if (v && !v.paused && !isAd() && n % 5 === 1) captionsOn(track);
+      if (v && !v.paused && !isAd() && n % 5 === 1 && !captionsDrawn()) captionsOn(track);
       if (n % 15 === 0) post({ type: 'diag', text: capDiag(vid) });
       if (anyCap(vid)) {
         clearInterval(iv);

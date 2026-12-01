@@ -398,9 +398,27 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
                 status = "YouTube के दिख रहे सबटाइटल से डब कर रहा हूँ…"
             }
             let start = (m["start"] as? Double) ?? lastTickTime
+            let lang = (m["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if let lang, LangUtil.same(lang, target.rawValue) {
+                // already in the dub language (the player translated it): no translation step
+                guard let cleaned = SubtitleTextCleaner.cleanSDH(text), !cleaned.isEmpty else { break }
+                let gen = sessionGen
+                let end = (m["end"] as? Double) ?? start + 2
+                Task { @MainActor [weak self] in
+                    guard let self, gen == self.sessionGen else { return }
+                    var out = cleaned.speechText
+                    if self.target == .hi && self.hinglish { out = await Hinglish.shared.convertAsync(out, english: nil) }
+                    guard gen == self.sessionGen else { return }
+                    self.engine.append([DubLine(id: self.ocrNextID, start: start, end: end, source: cleaned.displayText,
+                                                text: out, pitch: nil, speakable: !cleaned.isTagOnly)])
+                    self.ocrNextID += 1
+                    self.engine.tick(time: self.lastTickTime, playing: self.isVideoPlaying && !self.isAdPlaying)
+                }
+                break
+            }
             let cue = OCRCue(start: start, end: (m["end"] as? Double) ?? start + 2, text: text, isTop: false)
             let gen = sessionGen
-            Task { @MainActor [weak self] in await self?.ingestOCRCue(cue, inferredLang: nil, gen: gen) }
+            Task { @MainActor [weak self] in await self?.ingestOCRCue(cue, inferredLang: lang, gen: gen) }
         case "cues":
             let gen = sessionGen
             cuesTask?.cancel()

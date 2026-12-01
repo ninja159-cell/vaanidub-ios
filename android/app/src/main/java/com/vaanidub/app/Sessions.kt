@@ -1279,8 +1279,19 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
             activeSource.value = ActiveSubtitleSource.YOUTUBE_CC
             status.value = "YouTube के दिख रहे सबटाइटल से डब कर रहा हूँ…"
         }
-        if (domCueCount++ % 10 == 0) android.util.Log.i("VaaniDub", "yt domcue #$domCueCount t=${m.optDouble("start")} '${text.take(40)}'")
-        handleOcrCue(OCRCue(m.optDouble("start"), m.optDouble("end"), text), null)
+        val lang = m.optString("lang").ifBlank { null }
+        if (domCueCount++ % 10 == 0) android.util.Log.i("VaaniDub", "yt domcue #$domCueCount lang=$lang t=${m.optDouble("start")} '${text.take(40)}'")
+        if (lang != null && LangUtil.same(lang, target.code)) {
+            // already in the dub language (the player translated it): no on-device model needed
+            ocrMutex.withLock {
+                val cleaned = SubtitleTextCleaner.cleanSDH(text) ?: return@withLock
+                var out = cleaned.speechText
+                if (target == DubLanguage.HI && prefs.hinglish) out = Hinglish.convert(out, null)
+                engine.append(listOf(DubLine(ocrLineId++, m.optDouble("start"), m.optDouble("end"), cleaned.displayText, out, speakable = !cleaned.isTagOnly)))
+            }
+            return
+        }
+        handleOcrCue(OCRCue(m.optDouble("start"), m.optDouble("end"), text), lang)
     }
 
     private suspend fun handleOcrCue(cue: OCRCue, detectedLang: String?) = ocrMutex.withLock {
