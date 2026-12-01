@@ -1,5 +1,7 @@
 package com.vaanidub.app
 
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.WindowInsets
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -229,7 +231,12 @@ class MainActivity : ComponentActivity() {
                 Route.Home -> {
                     Scaffold(
                         containerColor = androidx.compose.ui.graphics.Color.Transparent,
-                        bottomBar = { VdBottomBar(tab) { selectedTab.value = it } },
+                        // the tab bar steps aside while the keyboard is up (it used to sit on the link box)
+                        bottomBar = {
+                            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                            val imeUp = WindowInsets.isImeVisible
+                            if (!imeUp) VdBottomBar(tab) { selectedTab.value = it }
+                        },
                     ) { innerPadding ->
                         Box(Modifier.fillMaxSize().padding(innerPadding)) {
                             androidx.compose.animation.Crossfade(
