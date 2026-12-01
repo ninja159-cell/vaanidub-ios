@@ -257,6 +257,14 @@ final class PCMPlayer {
     private(set) var lastBufferScheduledAt: Double = 0
     private var generation = 0
     private var watchdogTask: Task<Void, Never>?
+    // The line being played, so it can be resumed (not lost) after the audio system hiccups —
+    // e.g. WebKit re-configuring the shared audio session when the YouTube video is muted.
+    private var curSamples: [Float] = []
+    private var curRate: Int = 22050
+    private var curOffset: Int = 0               // sample index the scheduled buffer starts at
+    private var curDone: (@MainActor () -> Void)?
+    private var curResumes = 0
+    private var monitorTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
 
     /// Fired after interruption end, route change, engine config change, or foreground resume.
@@ -378,15 +386,25 @@ final class PCMPlayer {
         try? AVAudioSessionHelper.activate()
         let rate = lastSampleRate > 0 ? lastSampleRate : 22050
         let wasPlaying = isPlaying
+        let wasPaused = isPaused
+        let playedTo = wasPlaying ? currentSamplePosition() : 0
         if wasPlaying {
-            // Active buffer was aborted by the OS config/interruption change; release caller cleanly on next recovery
             generation += 1
             watchdogTask?.cancel()
             watchdogTask = nil
-            isPlaying = false
-            isPaused = false
         }
         rebuildGraph(sampleRate: rate)
+        if wasPlaying, curDone != nil, playedTo < curSamples.count - curRate / 20, curResumes < 4 {
+            // carry on from where the voice was cut off instead of dropping the rest of the line
+            curResumes += 1
+            Self.logger.info("Resuming dub line after audio reconfiguration at sample \(playedTo)")
+            scheduleCurrent(from: playedTo)
+            if wasPaused { node.pause(); isPaused = true }
+        } else if wasPlaying {
+            isPlaying = false
+            isPaused = false
+            finishCurrent()
+        }
         if notify {
             onRecovered?()
         }
@@ -443,19 +461,10 @@ final class PCMPlayer {
 
     @discardableResult
     func play(_ samples: [Float], sampleRate: Int, done: @escaping @MainActor () -> Void) -> Bool {
-        guard !samples.isEmpty, sampleRate > 0,
-              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
-              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) else {
+        guard !samples.isEmpty, sampleRate > 0 else {
             done()
             return false
         }
-        buf.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { src in
-            if let base = src.baseAddress {
-                buf.floatChannelData![0].update(from: base, count: samples.count)
-            }
-        }
-
         try? AVAudioSessionHelper.activate()
         prepare(sampleRate: sampleRate)
         if !engine.isRunning {
@@ -467,6 +476,47 @@ final class PCMPlayer {
             done()
             return false
         }
+        curSamples = samples
+        curRate = sampleRate
+        curDone = done
+        curResumes = 0
+        return scheduleCurrent(from: 0)
+    }
+
+    /// Where the voice is now, as an index into the current line's samples.
+    private func currentSamplePosition() -> Int {
+        guard let nodeTime = node.lastRenderTime, let pt = node.playerTime(forNodeTime: nodeTime) else { return curOffset }
+        let played = Int(Double(pt.sampleTime) * Double(curRate) / max(1, pt.sampleRate))
+        return min(curSamples.count, curOffset + max(0, played))
+    }
+
+    private func finishCurrent() {
+        let d = curDone
+        curDone = nil
+        curSamples = []
+        monitorTask?.cancel()
+        monitorTask = nil
+        d?()
+    }
+
+    @discardableResult
+    private func scheduleCurrent(from offset: Int) -> Bool {
+        let sampleRate = curRate
+        let count = curSamples.count - offset
+        guard count > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(count)) else {
+            isPlaying = false
+            finishCurrent()
+            return false
+        }
+        buf.frameLength = AVAudioFrameCount(count)
+        curSamples.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                buf.floatChannelData![0].update(from: base + offset, count: count)
+            }
+        }
+        if format?.sampleRate != Double(sampleRate) { rebuildGraph(sampleRate: sampleRate) }
 
         generation += 1
         let gen = generation
@@ -475,11 +525,12 @@ final class PCMPlayer {
 
         // Ensure no stale buffer remains queued from before a seek or rapid source switch.
         node.stop()
+        curOffset = offset
         isPlaying = true
         isPaused = false
         lastBufferScheduledAt = CFAbsoluteTimeGetCurrent()
 
-        let expectedDuration = Double(samples.count) / Double(sampleRate)
+        let expectedDuration = Double(count) / Double(sampleRate)
         node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
@@ -487,7 +538,7 @@ final class PCMPlayer {
                 self.watchdogTask = nil
                 self.isPlaying = false
                 self.isPaused = false
-                done()
+                self.finishCurrent()
             }
         }
         node.play()
@@ -501,9 +552,42 @@ final class PCMPlayer {
             self.isPlaying = false
             self.needsRebuild = true
             self.rebuildGraph(sampleRate: sampleRate)
-            done()
+            self.finishCurrent()
         }
+        startMonitor(gen: gen)
         return true
+    }
+
+    /// Silent-output guard: while a line is playing, the player's clock must move. If it stands
+    /// still (engine stopped or audio session taken away), restart the audio and resume the line.
+    private func startMonitor(gen: Int) {
+        monitorTask?.cancel()
+        monitorTask = Task { @MainActor [weak self] in
+            var lastPos = -1
+            var stuckSince: Double = 0
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            while let self, !Task.isCancelled, gen == self.generation, self.isPlaying {
+                if self.isPaused || self.interrupted {
+                    stuckSince = 0
+                } else {
+                    let pos = self.currentSamplePosition()
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if !self.engine.isRunning || pos == lastPos {
+                        if stuckSince == 0 { stuckSince = now }
+                        if now - stuckSince > 0.7 {
+                            Self.logger.warning("PCMPlayer output stalled — restarting audio and resuming the line")
+                            self.needsRebuild = true
+                            self.recoverEngine(notify: false)
+                            return
+                        }
+                    } else {
+                        stuckSince = 0
+                    }
+                    lastPos = pos
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
     }
 
     func pause() {
@@ -528,6 +612,10 @@ final class PCMPlayer {
         generation += 1
         watchdogTask?.cancel()
         watchdogTask = nil
+        monitorTask?.cancel()
+        monitorTask = nil
+        curDone = nil
+        curSamples = []
         if nodeAttached && engine.attachedNodes.contains(node) {
             node.stop()
         }

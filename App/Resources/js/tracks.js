@@ -105,10 +105,25 @@ function pickTrack(tracks, wanted, info) {
     if (exact.length) return { track: exact.find((t) => t.kind !== 'asr') || exact[0], reason: 'chosen', warn: false };
   }
 
-  // manual subtitles always beat auto-generated ones
+  // Captions the person already switched on in the player: use exactly those.
+  if (info && info.playerLang) {
+    const t =
+      list.find((x) => sameLang(x.languageCode, info.playerLang) && (x.kind || '') === (info.playerKind || '')) ||
+      list.find((x) => sameLang(x.languageCode, info.playerLang));
+    if (t) return { track: t, reason: 'player-loaded', warn: false };
+  }
+
+  // manual subtitles always beat auto-generated ones; among several, take the spoken language,
+  // then English (YouTube translates it best), then the default, never just the first in the list
   const manual = list.filter((t) => t.kind !== 'asr');
   if (manual.length) {
-    return { track: manual.find((t) => t.is_default) || manual[0], reason: 'manual', warn: false };
+    const ol = originalLang(info);
+    const pickM =
+      (ol && manual.find((t) => sameLang(t.languageCode, ol))) ||
+      manual.find((t) => sameLang(t.languageCode, 'en')) ||
+      manual.find((t) => t.is_default) ||
+      manual[0];
+    return { track: pickM, reason: 'manual', warn: false };
   }
 
   const oi = originalCaptionIndex(info);

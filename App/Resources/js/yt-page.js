@@ -85,6 +85,51 @@
     try { p.loadModule && p.loadModule('captions'); } catch (e) {}
     try { p.setOption('captions', 'track', t); return true; } catch (e) { return false; }
   }
+  // Any caption file the player already downloaded for this video (no translation) — it carries
+  // the player's own access token, so the same URL works for every other track too.
+  function anyCap(vid) {
+    var caps = window.__vdCaps || [];
+    for (var i = caps.length - 1; i >= 0; i--) {
+      var c = C.timedtextInfo(caps[i].url);
+      if (c.v === vid && !c.tlang) return caps[i];
+    }
+    return null;
+  }
+  async function waitAnyCap(vid, ms) {
+    var t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      var c = anyCap(vid);
+      if (c) return c;
+      await sleep(150);
+    }
+    return null;
+  }
+  // Re-use a captured caption URL (token included) to fetch the track we actually want.
+  async function capFromTemplate(tpl, track) {
+    try {
+      var u = new URL(tpl.url, location.href);
+      var info = C.timedtextInfo(u.toString());
+      if (info.lang === track.languageCode && (info.kind || '') === (track.kind || '')) return tpl;
+      u.searchParams.set('lang', track.languageCode);
+      if (track.kind) u.searchParams.set('kind', track.kind); else u.searchParams.delete('kind');
+      u.searchParams.delete('tlang');
+      u.searchParams.delete('name');
+      u.searchParams.set('fmt', 'json3');
+      var b = await get(u.toString());
+      if (b && b.length > 20) return { url: u.toString(), body: b };
+    } catch (e) {}
+    return null;
+  }
+  // Turn the captions on in the player (so it downloads them with its token), even when the
+  // person has them switched off: player API first, then the CC button itself.
+  function captionsOn(track) {
+    var ok = setTrack(track);
+    try {
+      var btn = document.querySelector('.ytp-subtitles-button, button.ytmClosedCaptioningButtonButton, .ytm-closed-captioning-button button, button[aria-label*="aption" i]');
+      if (btn && btn.getAttribute('aria-pressed') === 'false') btn.click();
+    } catch (e) {}
+    return ok;
+  }
   async function get(url) {
     try { var r = await fetch(url, { credentials: 'include' }); return r.ok ? await r.text() : ''; } catch (e) { return ''; }
   }
@@ -208,15 +253,33 @@
     post({ type: 'status', text: 'सबटाइटल ला रहा हूँ (' + src.displayName + ')…' });
     hideCaptions();
 
+    // 1. captions already on (or downloaded) in the player -> use them right away
     var cap = findCap(inf.videoId, src.languageCode, src.kind, '');
-    if (!cap) { setTrack(src); cap = await waitCap(inf.videoId, src.languageCode, src.kind, '', 3000); }
+    var tpl = cap || anyCap(inf.videoId);
+    if (!cap && tpl) cap = await capFromTemplate(tpl, src);
+    // 2. switch them on ourselves and catch the file the player downloads
+    if (!cap && alive()) {
+      captionsOn(src);
+      tpl = await waitAnyCap(inf.videoId, 2500);
+      if (tpl) cap = findCap(inf.videoId, src.languageCode, src.kind, '') || await capFromTemplate(tpl, src) || tpl;
+    }
     if (!cap && alive()) {
       // some players only fetch captions while playing: play silently for a moment, the video
       // is put back to the held position afterwards
       var vv = video();
       if (vv) { holding = false; vv.muted = true; var pp = vv.play(); if (pp && pp.catch) pp.catch(function () {}); }
-      cap = await waitCap(inf.videoId, src.languageCode, src.kind, '', 6000);
+      captionsOn(src);
+      tpl = await waitAnyCap(inf.videoId, 6000);
+      if (tpl) cap = findCap(inf.videoId, src.languageCode, src.kind, '') || await capFromTemplate(tpl, src) || tpl;
       if (vv) { vv.muted = false; holding = true; vv.pause(); }
+    }
+    // a different track than planned may have come back (the player's own default): use it
+    if (cap) {
+      var ci = C.timedtextInfo(cap.url);
+      if (ci.lang && (ci.lang !== src.languageCode || (ci.kind || '') !== (src.kind || ''))) {
+        var other = tracks.find(function (t) { return t.languageCode === ci.lang && (t.kind || '') === (ci.kind || ''); });
+        if (other) { src = other; chosenTrackId = (src.languageCode || '') + '|' + (src.kind || ''); }
+      }
     }
     if (!cap && src.baseUrl && alive()) {
       var u = new URL(src.baseUrl, location.href); u.searchParams.set('fmt', 'json3');
