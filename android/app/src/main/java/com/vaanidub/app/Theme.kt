@@ -16,6 +16,8 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.ui.composed
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -197,7 +199,7 @@ fun LiveWaveform(
 /** Gentle press feedback: the element sinks to 96 % while held (answers the touch). */
 fun androidx.compose.ui.Modifier.pressScale(
     interaction: androidx.compose.foundation.interaction.MutableInteractionSource,
-): androidx.compose.ui.Modifier = androidx.compose.ui.composed {
+): androidx.compose.ui.Modifier = composed {
     val pressed by interaction.collectIsPressedAsState()
     val s by androidx.compose.animation.core.animateFloatAsState(
         if (pressed) 0.96f else 1f,
