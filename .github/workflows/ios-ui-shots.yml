@@ -2,13 +2,18 @@ name: iOS UI screenshots
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-15-intel"
 
 permissions:
   contents: write
 
 jobs:
   shots:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +53,7 @@ jobs:
           xcodebuild build \
             -project VaaniDub.xcodeproj -scheme VaaniDub -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            -derivedDataPath build ONLY_ACTIVE_ARCH=YES \
             -skipMacroValidation -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO \
             | tee build.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
