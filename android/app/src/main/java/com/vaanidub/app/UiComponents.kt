@@ -11,6 +11,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
@@ -120,9 +121,8 @@ fun VdTopBar(
         }
         Text(
             text = title,
-            color = Color.White,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 16.sp,
+            color = VdTokens.Text,
+            style = MaterialTheme.typography.titleMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -214,7 +214,7 @@ fun DubStatusPill(
                 Text("डब तैयार हो रहा है…", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
             }
             else -> {
-                Box(Modifier.size(7.dp).background(if (speaking) VdColors.Accent else VdColors.Accent.copy(alpha = 0.6f), CircleShape))
+                LiveWaveform(active = speaking, modifier = Modifier.size(width = 14.dp, height = 11.dp))
                 Text(
                     if (speaking) "${target.hindiName} डब · बोल रहा है" else "${target.hindiName} डब",
                     color = Color.White.copy(alpha = 0.94f),
@@ -318,13 +318,24 @@ fun DubStrip(
             when {
                 cur != null && captionMode != CaptionDisplayMode.OFF -> {
                     val l = cur!!
-                    Icon(
-                        if (l.speakable) Icons.Filled.GraphicEq else Icons.Filled.MusicNote,
-                        null,
-                        tint = if (l.speakable) VdColors.Accent else Color.White.copy(alpha = 0.65f),
-                        modifier = Modifier.padding(top = 2.dp).size(18.dp),
-                    )
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val speakingNow by engine.isSpeakingNow.collectAsState()
+                    if (l.speakable) {
+                        LiveWaveform(active = speakingNow, modifier = Modifier.padding(top = 4.dp).size(width = 20.dp, height = 16.dp))
+                    } else {
+                        Icon(Icons.Filled.MusicNote, null, tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.padding(top = 2.dp).size(18.dp))
+                    }
+                    androidx.compose.animation.AnimatedContent(
+                        targetState = l,
+                        transitionSpec = {
+                            (androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(200)) +
+                                androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(220)) { it / 3 }) togetherWith
+                                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120))
+                        },
+                        contentKey = { it.id },
+                        modifier = Modifier.weight(1f),
+                        label = "caption",
+                    ) { l ->
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         val mainTxt = if (captionMode == CaptionDisplayMode.ORIGINAL) l.source.ifBlank { l.text } else l.text
                         Text(
                             mainTxt,
@@ -337,9 +348,10 @@ fun DubStrip(
                             Text(l.source, color = VdColors.TextSecondary, fontSize = 12.5.sp)
                         }
                     }
+                    }
                     if (slowed) {
                         Text(
-                            "0.9×",
+                            "धीमा",
                             color = Color.Black,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,

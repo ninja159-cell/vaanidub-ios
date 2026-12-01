@@ -86,7 +86,9 @@ fun HomeScreen(
     ) {
         // Header: wordmark + settings
         Row(verticalAlignment = Alignment.CenterVertically) {
-            VoiceMark(Modifier.size(width = 30.dp, height = 26.dp))
+            var intro by remember { mutableStateOf(true) }
+            LaunchedEffect(Unit) { kotlinx.coroutines.delay(2600); intro = false }
+            LiveWaveform(active = intro, modifier = Modifier.size(width = 30.dp, height = 26.dp))
             Spacer(Modifier.width(10.dp))
             Text("VaaniDub", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text, modifier = Modifier.weight(1f))
             Text(
@@ -102,12 +104,17 @@ fun HomeScreen(
 
         // Hero: the one thing people come here to do — give a video, hear it in their language
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("कोई भी वीडियो,\nअपनी भाषा में सुनें", style = MaterialTheme.typography.displaySmall, color = VdTokens.Text)
-            Text(
-                "लिंक डालें या फ़ाइल खोलें। आवाज़ इसी फ़ोन पर बनती है — इंटरनेट पर कुछ नहीं भेजा जाता।",
-                style = MaterialTheme.typography.bodyMedium,
-                color = VdTokens.TextSecondary,
-            )
+            EnterStagger("home-title", 0) {
+                Text("कोई भी वीडियो,\nअपनी भाषा में सुनें", style = MaterialTheme.typography.displaySmall, color = VdTokens.Text)
+            }
+            EnterStagger("home-sub", 1) {
+                Text(
+                    "लिंक डालें या फ़ाइल खोलें। आवाज़ इसी फ़ोन पर बनती है — इंटरनेट पर कुछ नहीं भेजा जाता।",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = VdTokens.TextSecondary,
+                )
+            }
+            EnterStagger("home-link", 2) {
             Surface(
                 shape = MaterialTheme.shapes.large,
                 color = VdTokens.Surface,
@@ -146,12 +153,14 @@ fun HomeScreen(
                             }
                         },
                     )
-                    if (detectedYtId != null) {
+                    androidx.compose.animation.AnimatedVisibility(visible = detectedYtId != null) {
                         Text("YouTube वीडियो मिला — देखें या डाउनलोड करें", style = MaterialTheme.typography.labelMedium, color = VdTokens.Marigold)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val playPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                         Button(
                             onClick = openLink,
+                            interactionSource = playPress,
                             enabled = link.isNotBlank(),
                             shape = MaterialTheme.shapes.medium,
                             colors = ButtonDefaults.buttonColors(
@@ -159,7 +168,7 @@ fun HomeScreen(
                                 disabledContentColor = VdTokens.Marigold.copy(alpha = 0.75f),
                             ),
                             contentPadding = PaddingValues(horizontal = 18.dp),
-                            modifier = Modifier.weight(1f).height(52.dp),
+                            modifier = Modifier.weight(1f).height(52.dp).pressScale(playPress),
                         ) {
                             Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(6.dp))
@@ -182,10 +191,15 @@ fun HomeScreen(
                     }
                 }
             }
+            }
         }
 
         // First-launch voice download (until a Hindi voice pack is installed or dismissed)
-        if (!hasHindiVoice && !prefs.voiceCardDismissed) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = !hasHindiVoice && !prefs.voiceCardDismissed,
+            enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+            exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically(),
+        ) {
             Surface(
                 shape = MaterialTheme.shapes.large,
                 color = VdTokens.MarigoldSoft,
@@ -242,6 +256,7 @@ fun HomeScreen(
         }
 
         // Language to hear
+        EnterStagger("home-lang", 3) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SectionTitle("सुनने की भाषा")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
@@ -268,6 +283,8 @@ fun HomeScreen(
             }
         }
 
+        }
+
         // Continue watching
         if (continueItems.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -284,6 +301,7 @@ fun HomeScreen(
         }
 
         // Other ways to open a video — one grouped list, not a grid of look-alike tiles
+        EnterStagger("home-open", 4) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SectionTitle("या यहाँ से खोलें")
             Surface(shape = MaterialTheme.shapes.large, color = VdTokens.Surface, modifier = Modifier.fillMaxWidth()) {
@@ -305,6 +323,8 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+
         }
 
         // Running downloads
@@ -344,10 +364,12 @@ private fun RowDivider() {
 
 @Composable
 private fun HomeOpenRow(title: String, subtitle: String, icon: ImageVector, onClick: () -> Unit) {
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .pressScale(press)
+            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

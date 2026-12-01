@@ -16,6 +16,10 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -85,8 +89,8 @@ private val VdColorScheme = darkColorScheme(
     onPrimaryContainer = Color(0xFFFFD9A3),
     secondary = VdTokens.Lavender,
     onSecondary = Color(0xFF1E1638),
-    secondaryContainer = Color(0xFF2E2650),
-    onSecondaryContainer = Color(0xFFE3DBFF),
+    secondaryContainer = VdTokens.MarigoldSoft,        // selected chips / segments everywhere
+    onSecondaryContainer = Color(0xFFFFD9A3),
     tertiary = VdTokens.Success,
     background = VdTokens.Ink,
     onBackground = VdTokens.Text,
@@ -143,4 +147,92 @@ fun VdBottomBar(tab: AppTab, onSelect: (AppTab) -> Unit) {
             )
         }
     }
+}
+
+// ───────────────────────────── Motion ─────────────────────────────
+
+/**
+ * Live voice waveform: five bars that move while the dub is speaking and settle when it is quiet.
+ * Only animates while [active] — no idle redraws (battery / heat).
+ */
+@androidx.compose.runtime.Composable
+fun LiveWaveform(
+    active: Boolean,
+    modifier: androidx.compose.ui.Modifier = androidx.compose.ui.Modifier,
+    color: Color = VdTokens.Marigold,
+    restColor: Color = VdTokens.Lavender,
+) {
+    val rest = listOf(0.45f, 0.75f, 1f, 0.6f, 0.3f)
+    val levels = rest.mapIndexed { i, r ->
+        if (active) {
+            val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "wave$i")
+            t.animateFloat(
+                initialValue = 0.25f,
+                targetValue = 1f,
+                animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                    animation = androidx.compose.animation.core.tween(durationMillis = 380 + i * 90, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+                    repeatMode = androidx.compose.animation.core.RepeatMode.Reverse,
+                    initialStartOffset = androidx.compose.animation.core.StartOffset(i * 70),
+                ),
+                label = "bar$i",
+            ).value
+        } else {
+            androidx.compose.animation.core.animateFloatAsState(r, androidx.compose.animation.core.tween(300), label = "rest$i").value
+        }
+    }
+    androidx.compose.foundation.Canvas(modifier) {
+        val bw = size.width / 9f
+        levels.forEachIndexed { i, h ->
+            val bh = size.height * h.coerceIn(0.15f, 1f)
+            drawRoundRect(
+                color = if (active || i < 3) color else restColor,
+                topLeft = androidx.compose.ui.geometry.Offset(bw * (i * 2), (size.height - bh) / 2f),
+                size = androidx.compose.ui.geometry.Size(bw, bh),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(bw / 2f, bw / 2f),
+            )
+        }
+    }
+}
+
+/** Gentle press feedback: the element sinks to 96 % while held (answers the touch). */
+fun androidx.compose.ui.Modifier.pressScale(
+    interaction: androidx.compose.foundation.interaction.MutableInteractionSource,
+): androidx.compose.ui.Modifier = androidx.compose.ui.composed {
+    val pressed by interaction.collectIsPressedAsState()
+    val s by androidx.compose.animation.core.animateFloatAsState(
+        if (pressed) 0.96f else 1f,
+        androidx.compose.animation.core.spring(dampingRatio = 0.6f, stiffness = 600f),
+        label = "press",
+    )
+    this.graphicsLayer { scaleX = s; scaleY = s }
+}
+
+/**
+ * One orchestrated entrance for a screen: children fade in and rise 16 dp, one after another.
+ * Plays once per app launch for each [key].
+ */
+@androidx.compose.runtime.Composable
+fun EnterStagger(
+    key: String,
+    index: Int,
+    content: @androidx.compose.runtime.Composable () -> Unit,
+) {
+    val seen = EntranceMemory.played.contains(key)
+    var visible by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(seen) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (!seen) {
+            kotlinx.coroutines.delay(60L * index)
+            visible = true
+            EntranceMemory.played.add(key)
+        }
+    }
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(420)) +
+            androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(420, easing = androidx.compose.animation.core.LinearOutSlowInEasing)) { it / 6 },
+    ) { content() }
+}
+
+private object EntranceMemory {
+    val played = mutableSetOf<String>()
 }

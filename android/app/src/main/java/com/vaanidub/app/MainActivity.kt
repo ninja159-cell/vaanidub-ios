@@ -231,7 +231,12 @@ class MainActivity : ComponentActivity() {
                         bottomBar = { VdBottomBar(tab) { selectedTab.value = it } },
                     ) { innerPadding ->
                         Box(Modifier.fillMaxSize().padding(innerPadding)) {
-                            when (tab) {
+                            androidx.compose.animation.Crossfade(
+                                targetState = tab,
+                                animationSpec = androidx.compose.animation.core.tween(220),
+                                label = "tab",
+                            ) { tabNow ->
+                            when (tabNow) {
                                 AppTab.HOME -> HomeScreen(
                                     prefs = prefs,
                                     onGoRoute = { route.value = it },
@@ -262,6 +267,7 @@ class MainActivity : ComponentActivity() {
                                     onQuickHome = { selectedTab.value = AppTab.HOME },
                                 )
                                 AppTab.SETTINGS -> SettingsScreen(prefs)
+                            }
                             }
                         }
                     }
