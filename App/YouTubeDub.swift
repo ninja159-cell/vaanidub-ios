@@ -483,113 +483,121 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         guard gen == sessionGen, !Task.isCancelled else { return }
 
         let speakableIndices = items.indices.filter { items[$0].speakable && !items[$0].speech.isEmpty }
-        var texts = speakableIndices.map { items[$0].speech }
-
-        // YouTube translates auto-generated captions cue-by-cue (half sentences), which gives wrong words.
-        // When the phone already has the on-device models for this pair, translate whole sentences instead.
+        let allTexts = speakableIndices.map { items[$0].speech }
         let srcKind = m["kind"] as? String ?? ""
-        if translated && srcKind == "asr" && !LangUtil.same(srcLang, target.rawValue) && !texts.isEmpty {
-            let srcLocale = LangUtil.appleLanguage(fromWhisper: srcLang)
-            if await translator.isInstalled(source: srcLocale, target: target.localeLanguage),
-               await translator.prepare(source: srcLocale, target: target.localeLanguage) {
-                let srcTexts: [String] = speakableIndices.map { idx in
-                    let raw = items[idx].sourceDisplay
+        let srcLocale = LangUtil.appleLanguage(fromWhisper: srcLang)
+
+        // Decide once how the lines get their final words; the work itself is done in small
+        // batches, starting where the video is now, so long videos (1–3 h) start dubbing in
+        // seconds instead of after every line of the whole video has been translated.
+        // YouTube translates auto-generated captions cue-by-cue (half sentences), which gives wrong
+        // words: when the phone already has the on-device models, translate whole sentences instead.
+        var refineASR = false
+        if translated && srcKind == "asr" && !LangUtil.same(srcLang, target.rawValue) && !allTexts.isEmpty,
+           await translator.isInstalled(source: srcLocale, target: target.localeLanguage) {
+            refineASR = await translator.prepare(source: srcLocale, target: target.localeLanguage)
+        }
+        var deviceTranslate = false
+        if !translated && !LangUtil.same(srcLang, target.rawValue) && !allTexts.isEmpty {
+            status = "फोन पर अनुवाद कर रहा हूँ…"
+            deviceTranslate = await translator.prepare(source: srcLocale, target: target.localeLanguage)
+            if !deviceTranslate { warning = "इस भाषा का अनुवाद उपलब्ध नहीं — मूल भाषा में बोल रहा हूँ।" }
+        }
+        guard gen == sessionGen, !Task.isCancelled else { return }
+        let useHinglish = target == .hi && hinglish
+        let srcIsEnglish = LangUtil.same(srcLang, "en")
+
+        // Final words for some speakable positions (indices into speakableIndices).
+        func finish(_ positions: [Int]) async -> [DubLine]? {
+            var texts = positions.map { allTexts[$0] }
+            if refineASR {
+                let srcTexts: [String] = positions.map { pos in
+                    let raw = items[speakableIndices[pos]].sourceDisplay
                     return SubtitleTextCleaner.cleanSDH(raw)?.speechText ?? raw
                 }
                 var out: [String] = []
                 var ok = true
-                for batch in stride(from: 0, to: srcTexts.count, by: 40) {
-                    guard gen == sessionGen, !Task.isCancelled else { return }
-                    do {
-                        out += try await translator.translate(Array(srcTexts[batch..<min(srcTexts.count, batch + 40)]))
-                    } catch {
-                        ok = false
-                        break
-                    }
+                for b in stride(from: 0, to: srcTexts.count, by: 40) {
+                    guard gen == sessionGen, !Task.isCancelled else { return nil }
+                    do { out += try await translator.translate(Array(srcTexts[b..<min(srcTexts.count, b + 40)])) } catch { ok = false; break }
                 }
                 if ok && out.count == texts.count {
                     texts = zip(out, texts).map { pair in
                         let t = pair.0.trimmingCharacters(in: .whitespacesAndNewlines)
                         return t.isEmpty ? pair.1 : t
                     }
+                } else {
+                    refineASR = false          // YouTube's own translation is used from here on
                 }
             }
-        }
-
-        if !translated && !LangUtil.same(srcLang, target.rawValue) && !texts.isEmpty {
-            status = "फोन पर अनुवाद कर रहा हूँ…"
-            if await translator.prepare(source: LangUtil.appleLanguage(fromWhisper: srcLang), target: target.localeLanguage) {
+            if deviceTranslate {
                 do {
                     var out: [String] = []
-                    for batch in stride(from: 0, to: texts.count, by: 40) {
-                        guard gen == sessionGen, !Task.isCancelled else { return }
-                        out += try await translator.translate(Array(texts[batch..<min(texts.count, batch + 40)]))
+                    for b in stride(from: 0, to: texts.count, by: 40) {
+                        guard gen == sessionGen, !Task.isCancelled else { return nil }
+                        out += try await translator.translate(Array(texts[b..<min(texts.count, b + 40)]))
                     }
-                    texts = out
+                    if out.count == texts.count { texts = out }
                 } catch is CancellationError {
-                    return
+                    return nil
                 } catch {
+                    deviceTranslate = false
                     warning = "अनुवाद नहीं हो पाया — मूल भाषा में बोल रहा हूँ।"
                 }
-            } else {
-                warning = "इस भाषा का अनुवाद उपलब्ध नहीं — मूल भाषा में बोल रहा हूँ।"
+            }
+            guard gen == sessionGen, !Task.isCancelled else { return nil }
+            if useHinglish {
+                let current = texts
+                let inputs: [(hindi: String, english: String?)] = positions.enumerated().map { k, pos in
+                    let l = items[speakableIndices[pos]]
+                    guard srcIsEnglish else { return (current[k], nil) }
+                    let en = srcChunks.filter { $0.end > l.start + 0.05 && $0.start < l.end - 0.05 }.map(\.text).joined(separator: " ")
+                    return (current[k], en)
+                }
+                texts = await Hinglish.shared.convertBatch(inputs)
+            }
+            guard gen == sessionGen, !Task.isCancelled else { return nil }
+            return positions.enumerated().compactMap { k, pos in
+                let itemIdx = speakableIndices[pos]
+                let item = items[itemIdx]
+                let t = (k < texts.count ? texts[k] : item.speech).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { return nil }
+                return DubLine(id: itemIdx, start: item.start, end: item.end, source: item.sourceDisplay, text: t, pitch: nil, speakable: true)
             }
         }
 
-        guard gen == sessionGen, !Task.isCancelled else { return }
-
-        let srcIsEnglish = LangUtil.same(srcLang, "en")
-        if target == .hi && hinglish && !speakableIndices.isEmpty {
-            // Prepare English context pairings off-main and batch-convert via background Hinglish queue
-            let batchInputs: [(hindi: String, english: String?)] = await Task.detached(priority: .userInitiated) {
-                speakableIndices.enumerated().map { pos, itemIdx in
-                    let t = pos < texts.count ? texts[pos] : items[itemIdx].speech
-                    if srcIsEnglish {
-                        let l = items[itemIdx]
-                        let en = srcChunks
-                            .filter { $0.end > l.start + 0.05 && $0.start < l.end - 0.05 }
-                            .map(\.text)
-                            .joined(separator: " ")
-                        return (t, en)
-                    }
-                    return (t, nil)
-                }
-            }.value
-            guard gen == sessionGen, !Task.isCancelled else { return }
-            texts = await Hinglish.shared.convertBatch(batchInputs)
+        // Display-only tag lines ([music] etc.) go in at once.
+        let tagLines: [DubLine] = items.enumerated().compactMap { i, item in
+            guard !item.speakable, !item.sourceDisplay.isEmpty else { return nil }
+            return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: item.sourceDisplay, pitch: nil, speakable: false)
         }
 
+        // Order: what is about to play first, then the rest of the video, then what was skipped.
+        let now = max(0, lastTickTime)
+        let ahead = speakableIndices.indices.filter { items[speakableIndices[$0]].end >= now - 1 }
+        let behind = speakableIndices.indices.filter { items[speakableIndices[$0]].end < now - 1 }
+        let firstCut = ahead.firstIndex { items[speakableIndices[$0]].start > now + 75 } ?? ahead.count
+        let firstBatch = Array(ahead.prefix(max(firstCut, min(ahead.count, 24))))
+        let rest = Array(ahead.dropFirst(firstBatch.count)) + behind
+
+        guard let first = await finish(firstBatch) else { return }
         guard gen == sessionGen, !Task.isCancelled else { return }
-
-        let finalTexts = texts
-        let dubLines: [DubLine] = await Task.detached(priority: .userInitiated) {
-            var translatedMap: [Int: String] = [:]
-            translatedMap.reserveCapacity(speakableIndices.count)
-            for (pos, itemIdx) in speakableIndices.enumerated() {
-                translatedMap[itemIdx] = pos < finalTexts.count ? finalTexts[pos] : items[itemIdx].speech
-            }
-            return items.enumerated().compactMap { i, item in
-                if item.speakable {
-                    let finalT = (translatedMap[i] ?? item.speech).trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !finalT.isEmpty else { return nil }
-                    return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: finalT, pitch: nil, speakable: true)
-                } else {
-                    guard !item.sourceDisplay.isEmpty else { return nil }
-                    return DubLine(id: i, start: item.start, end: item.end, source: item.sourceDisplay, text: item.sourceDisplay, pitch: nil, speakable: false)
-                }
-            }
-        }.value
-
-        guard gen == sessionGen, !Task.isCancelled else { return }
-
         activeSource = .youtubeCC
         noCaptions = false
-        engine.setLines(dubLines)
+        engine.setLines(tagLines + first)
         status = ""
 
         // Background probe: only if not in fullscreen and not already dismissed
         if !isInFullScreen && !screenHintDismissed {
             startBackgroundScreenProbe(gen: gen)
+        }
+
+        // The rest of the video, in batches, added without interrupting what is playing.
+        for b in stride(from: 0, to: rest.count, by: 80) {
+            guard gen == sessionGen, !Task.isCancelled, sourceChoice != .screenOCR else { return }
+            guard let more = await finish(Array(rest[b..<min(rest.count, b + 80)])) else { return }
+            guard gen == sessionGen, !Task.isCancelled, sourceChoice != .screenOCR else { return }
+            engine.mergeLines(more)
         }
     }
 

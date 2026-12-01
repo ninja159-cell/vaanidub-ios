@@ -148,23 +148,38 @@
     }
     return -1;
   }
+  // Only the track's own name/id decide its language (the whole JSON matched too much before).
   function trackHasLang(tr, target) {
     try {
-      var extra = target === 'hi' ? '|हिन|hindi' : (target === 'ja' ? '|日本|japanese' : '');
-      return new RegExp('"' + target + '[-"]' + extra, 'i').test(JSON.stringify(tr));
+      var bits = [];
+      ['id', 'name', 'displayName', 'languageCode', 'lang'].forEach(function (k) { if (tr && tr[k]) bits.push(String(tr[k])); });
+      if (tr && tr.captionTrack && tr.captionTrack.languageCode) bits.push(tr.captionTrack.languageCode);
+      var s = bits.join(' | ');
+      var names = { hi: 'hindi|हिन्दी|हिंदी', en: 'english', ja: 'japanese|日本語', zh: 'chinese|中文' }[target] || target;
+      return new RegExp('(^|[^a-z])' + target + '([-_.]|$|[^a-z])|' + names, 'i').test(s);
     } catch (e) { return false; }
   }
-  function useTargetAudio(target) {
+  function audioTrackKey(t) {
+    try { return t && (t.id || t.name || JSON.stringify(t)); } catch (e) { return ''; }
+  }
+  // Switch to YouTube's own audio in the target language, and confirm the player really did.
+  async function useTargetAudio(target) {
     var p = player();
     if (!p || !p.getAvailableAudioTracks || !p.setAudioTrack) return false;
     var tracks = [];
     try { tracks = p.getAvailableAudioTracks() || []; } catch (e) {}
     if (tracks.length < 2) return false;            // only one track — nothing to switch to
     var pick = null, idx = audioLangIndex(target);
-    if (idx >= 0 && tracks[idx]) pick = tracks[idx];
+    if (idx >= 0 && tracks[idx] && trackHasLang(tracks[idx], target)) pick = tracks[idx];
     if (!pick) { for (var i = 0; i < tracks.length; i++) { if (trackHasLang(tracks[i], target)) { pick = tracks[i]; break; } } }
     if (!pick) return false;
-    try { p.setAudioTrack(pick); return true; } catch (e) { return false; }
+    try { p.setAudioTrack(pick); } catch (e) { return false; }
+    await sleep(900);
+    try {
+      var now = p.getAudioTrack && p.getAudioTrack();
+      if (now && audioTrackKey(now) !== audioTrackKey(pick) && !trackHasLang(now, target)) return false;
+    } catch (e) {}
+    return true;
   }
   function hideCaptions() {
     if (document.getElementById('vd-style')) return;
@@ -222,7 +237,7 @@
     hold();
     // Does YouTube already have its own audio in the target language? If so, play that and skip
     // the whole synthesize-the-dub path — it sounds like a proper human dub, not TTS.
-    if (!wantedTrack && inf.audio && inf.audio.tracks && inf.audio.tracks.length > 1 && useTargetAudio(target)) {
+    if (!wantedTrack && inf.audio && inf.audio.tracks && inf.audio.tracks.length > 1 && await useTargetAudio(target)) {
       release(true);
       post({ type: 'audio', ok: true, lang: target });
       return;

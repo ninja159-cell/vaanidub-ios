@@ -247,6 +247,27 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     // MARK: - Lines & Timeline Management
 
+    /// Adds (or updates) lines while the dub keeps playing: nothing is silenced, the current
+    /// line and already-synthesized audio stay. Used to stream the rest of a long video in.
+    func mergeLines(_ more: [DubLine]) {
+        guard !more.isEmpty else { return }
+        for l in more {
+            if let old = lineByID[l.id], old.text != l.text { cache.removeValue(forKey: l.id) }
+            lineByID[l.id] = l
+        }
+        let sorted = lineByID.values.sorted { $0.start < $1.start }
+        let curID = current?.id
+        lines = sorted
+        let anchor = max(lastTime, 0)
+        if anchor > 0.5 {
+            for l in more where l.speakable && l.end < anchor + 0.05 { playedIDs.insert(l.id) }
+        }
+        // keep `next` pointing at the first line still to come, without touching what is speaking
+        next = lines.firstIndex(where: { $0.speakable && !playedIDs.contains($0.id) && $0.end > anchor + 0.25 && $0.start > anchor - 2.5 && $0.id != curID }) ?? lines.count
+        updateReadyCount()
+        pumpPrefetch(at: anchor)
+    }
+
     func setLines(_ new: [DubLine]) {
         cancelPreciseStart()
         silence()
