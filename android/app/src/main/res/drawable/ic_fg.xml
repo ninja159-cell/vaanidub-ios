@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- VaaniDub mark: a voice waveform — marigold for the dubbed voice, lavender for the original. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#21C7A8" android:pathData="M30,46h6v16h-6z M42,38h6v32h-6z M54,32h6v44h-6z" />
-    <path android:fillColor="#FAC759" android:pathData="M66,40h6v28h-6z M78,48h6v12h-6z" />
+    <path android:fillColor="#FFB23F" android:pathData="M33,44a3,3 0,0 1,6 0v20a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#FFB23F" android:pathData="M45,36a3,3 0,0 1,6 0v36a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#FFB23F" android:pathData="M57,30a3,3 0,0 1,6 0v48a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#B7A9E8" android:pathData="M69,40a3,3 0,0 1,6 0v28a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#B7A9E8" android:pathData="M81,48a3,3 0,0 1,6 0v12a3,3 0,0 1,-6 0z" />
 </vector>

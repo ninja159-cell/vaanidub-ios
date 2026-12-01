@@ -63,15 +63,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = VdColors.Accent,
-                    onPrimary = VdColors.OnAccent,
-                    background = VdColors.Deep,
-                    surface = VdColors.Deep,
-                    surfaceVariant = VdColors.CardBg,
-                )
-            ) {
+            VaaniTheme {
                 Surface(Modifier.fillMaxSize(), color = VdColors.Deep) {
                     AppRoot()
                 }
@@ -236,34 +228,7 @@ class MainActivity : ComponentActivity() {
                 Route.Home -> {
                     Scaffold(
                         containerColor = VdColors.Deep,
-                        bottomBar = {
-                            NavigationBar(containerColor = VdColors.CardBg) {
-                                NavigationBarItem(
-                                    selected = tab == AppTab.HOME,
-                                    onClick = { selectedTab.value = AppTab.HOME },
-                                    icon = { Icon(Icons.Filled.Home, null) },
-                                    label = { Text("होम") },
-                                )
-                                NavigationBarItem(
-                                    selected = tab == AppTab.VIDEOS,
-                                    onClick = { selectedTab.value = AppTab.VIDEOS },
-                                    icon = { Icon(Icons.Filled.VideoLibrary, null) },
-                                    label = { Text("मेरी वीडियो") },
-                                )
-                                NavigationBarItem(
-                                    selected = tab == AppTab.WEB,
-                                    onClick = { selectedTab.value = AppTab.WEB },
-                                    icon = { Icon(Icons.Filled.Language, null) },
-                                    label = { Text("वेब") },
-                                )
-                                NavigationBarItem(
-                                    selected = tab == AppTab.SETTINGS,
-                                    onClick = { selectedTab.value = AppTab.SETTINGS },
-                                    icon = { Icon(Icons.Filled.Settings, null) },
-                                    label = { Text("सेटिंग") },
-                                )
-                            }
-                        },
+                        bottomBar = { VdBottomBar(tab) { selectedTab.value = it } },
                     ) { innerPadding ->
                         Box(Modifier.fillMaxSize().padding(innerPadding)) {
                             when (tab) {
