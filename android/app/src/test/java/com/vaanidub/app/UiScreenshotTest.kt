@@ -34,28 +34,28 @@ class UiScreenshotTest {
         }
     }
 
-    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi-night")
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
     fun home() {
         val prefs = Prefs(ctx)
         compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/01_home.png")
     }
 
-    @Test @Config(sdk = [34], qualifiers = "w393dp-h1500dp-xxhdpi-night")
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h1500dp-night-xxhdpi")
     fun homeFull() {
         val prefs = Prefs(ctx)
         compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/02_home_full.png")
     }
 
-    @Test @Config(sdk = [34], qualifiers = "w393dp-h1700dp-xxhdpi-night")
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h1700dp-night-xxhdpi")
     fun settings() {
         val prefs = Prefs(ctx)
         compose.setContent { Frame(AppTab.SETTINGS) { SettingsScreen(prefs) } }
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/03_settings.png")
     }
 
-    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi-night")
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
     fun videos() {
         val prefs = Prefs(ctx)
         compose.setContent {
