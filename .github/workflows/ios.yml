@@ -52,7 +52,14 @@ jobs:
           xcodegen generate
 
       - name: Resolve packages
-        run: xcodebuild -resolvePackageDependencies -project VaaniDub.xcodeproj -scheme VaaniDub
+        run: |
+          # a half-downloaded binary artifact left on the runner breaks resolution ("already exists")
+          rm -rf ~/Library/Caches/org.swift.swiftpm/artifacts ~/Library/org.swift.swiftpm/artifacts || true
+          for i in 1 2 3; do
+            xcodebuild -resolvePackageDependencies -project VaaniDub.xcodeproj -scheme VaaniDub && exit 0
+            rm -rf ~/Library/Caches/org.swift.swiftpm/artifacts; sleep 10
+          done
+          exit 1
 
       - name: Build (unsigned, device)
         run: |
