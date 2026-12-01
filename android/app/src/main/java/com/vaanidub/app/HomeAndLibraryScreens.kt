@@ -877,12 +877,16 @@ fun Modifier.glow(color: Color, radius: androidx.compose.ui.unit.Dp, alpha: Floa
 
 @Composable
 private fun OnDevicePill() {
-    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "dot")
-    val a by pulse.animateFloat(
-        0.45f, 1f,
-        androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1100), androidx.compose.animation.core.RepeatMode.Reverse),
-        label = "dotA",
-    )
+    // Gentle 15 fps pulse, read only while drawing (no recomposition, no 120 Hz redraws).
+    val pulse = androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val t0 = System.nanoTime()
+        while (true) {
+            val ph = ((System.nanoTime() - t0) / 1_000_000L % 2200L) / 2200f
+            pulse.floatValue = 0.45f + 0.55f * (0.5f - 0.5f * kotlin.math.cos(ph * 2f * Math.PI.toFloat()))
+            kotlinx.coroutines.delay(66)
+        }
+    }
     Row(
         Modifier.height(40.dp).glass(RoundedCornerShape(50), fill = VdTokens.GlassStrong).padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -890,7 +894,7 @@ private fun OnDevicePill() {
         Box(
             Modifier
                 .size(10.dp)
-                .drawBehind { drawCircle(VdTokens.Green.copy(alpha = 0.35f * a), radius = size.minDimension * 1.1f) }
+                .drawBehind { drawCircle(VdTokens.Green.copy(alpha = 0.35f * pulse.floatValue), radius = size.minDimension * 1.1f) }
                 .background(VdTokens.Green, CircleShape),
         )
         Spacer(Modifier.width(8.dp))

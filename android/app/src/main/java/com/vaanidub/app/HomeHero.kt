@@ -91,9 +91,11 @@ fun PrismHero(
         val start = androidx.compose.runtime.withFrameNanos { it }
         var lastSet = -1f
         while (true) {
+            // wait most of a 30 fps frame first, so the screen is not asked to redraw at 90/120 Hz
+            kotlinx.coroutines.delay(26)
             androidx.compose.runtime.withFrameNanos { now ->
                 val t = (now - start) / 1_000_000_000f
-                if (t - lastSet >= 0.032f) {   // ~30 fps
+                if (t - lastSet >= 0.026f) {   // ~30 fps
                     lastSet = t
                     value = t
                     wanted.set((floor(t * FPS).toInt() % FRAMES + FRAMES) % FRAMES)
@@ -111,7 +113,7 @@ fun PrismHero(
                     if (w != shown) {
                         decoder.decodeNext(w)?.let { frameImage = it; shown = w }
                     }
-                    delay(8)
+                    delay(14)
                 }
             }
         }
