@@ -134,7 +134,15 @@ abstract class DubSession(val context: Context, val prefs: Prefs) : DubPlayback 
     abstract fun selectOcrLanguage(lang: OCRLanguageOption)
     abstract fun changeTargetLanguage(lang: DubLanguage)
 
+    // After the translation model is downloaded again from the on-screen notice, start the dub over.
+    private val modelReady: () -> Unit = { scope.launch(Dispatchers.Main) { onTranslationModelReady() } }
+    init { ModelNotice.addReadyListener(modelReady) }
+    protected open fun onTranslationModelReady() {
+        warning.value = "अनुवाद मॉडल तैयार है — डब के लिए वीडियो दोबारा खोलें।"
+    }
+
     open fun close() {
+        ModelNotice.removeReadyListener(modelReady)
         engine.release()
         scope.cancel()
     }
@@ -1129,6 +1137,10 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
     override fun transportSetQuality(q: String) {
         val safe = q.replace("'", "")
         js("window.__vd && __vd.setQuality && __vd.setQuality('$safe')")
+    }
+
+    override fun onTranslationModelReady() {
+        if (dubEnabled.value) restart(selectedTrackId.value)
     }
 
     fun restart(wantedTrack: String? = null) {

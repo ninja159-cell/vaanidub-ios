@@ -438,14 +438,33 @@ class Translate {
         val t = Translation.getClient(
             TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build()
         )
-        progress("अनुवाद वाली भाषा डाउनलोड हो रही है (सिर्फ़ पहली बार)…")
+        // Already on the phone? Then no download and no notice.
+        val have = runCatching {
+            val mm = com.google.mlkit.common.model.RemoteModelManager.getInstance()
+            listOf(src, tgt).all { lang ->
+                lang == TranslateLanguage.ENGLISH ||
+                    mm.isModelDownloaded(com.google.mlkit.nl.translate.TranslateRemoteModel.Builder(lang).build()).await()
+            }
+        }.getOrDefault(false)
+        val pairName = "${LangUtil.displayName(source)} → ${target.hindiName}"
+        if (!have) {
+            progress("अनुवाद वाली भाषा डाउनलोड हो रही है (सिर्फ़ पहली बार)…")
+            // the on-screen notice stays until the person presses OK; its retry downloads again
+            ModelNotice.downloading(pairName) {
+                val r = Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build())
+                try { r.downloadModelIfNeeded(DownloadConditions.Builder().build()).await(); true }
+                catch (_: Throwable) { false } finally { runCatching { r.close() } }
+            }
+        }
         return try {
             t.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
             translator = t
             pair = key
+            if (!have) ModelNotice.finished(true)
             true
         } catch (_: Throwable) {
             runCatching { t.close() }
+            if (!have) ModelNotice.finished(false)
             false
         }
     }

@@ -371,6 +371,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        ModelNoticeDialog()
+
         banner.value?.let { msg ->
             AlertDialog(
                 onDismissRequest = { banner.value = null },

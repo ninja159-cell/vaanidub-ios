@@ -92,6 +92,8 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         self.videoId = videoId
         super.init()
         engine.playback = self
+        // a language download retried from the on-screen notice worked: start the dub over
+        translator.onReadyAfterRetry = { [weak self] in self?.restart() }
     }
 
     func configure(state: AppState) {
