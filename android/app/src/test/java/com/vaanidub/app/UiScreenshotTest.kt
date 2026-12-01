@@ -1,0 +1,71 @@
+package com.vaanidub.app
+
+import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onRoot
+import androidx.test.core.app.ApplicationProvider
+import com.github.takahirom.roborazzi.captureRoboImage
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** Renders the main screens to PNG (build/outputs/roborazzi) so the design can be reviewed. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class UiScreenshotTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val ctx: Context get() = ApplicationProvider.getApplicationContext()
+
+    @Composable
+    private fun Frame(tab: AppTab, content: @Composable () -> Unit) {
+        VaaniTheme {
+            Scaffold(containerColor = VdTokens.Ink, bottomBar = { VdBottomBar(tab) {} }) { p ->
+                Box(Modifier.padding(p)) { content() }
+            }
+        }
+    }
+
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
+    fun home() {
+        val prefs = Prefs(ctx)
+        compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/01_home.png")
+    }
+
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h1500dp-night-xxhdpi")
+    fun homeFull() {
+        val prefs = Prefs(ctx)
+        compose.setContent { Frame(AppTab.HOME) { HomeScreen(prefs = prefs, onGoRoute = {}, onSwitchTab = {}, onOpenFile = {}) } }
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/02_home_full.png")
+    }
+
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h1700dp-night-xxhdpi")
+    fun settings() {
+        val prefs = Prefs(ctx)
+        compose.setContent { Frame(AppTab.SETTINGS) { SettingsScreen(prefs) } }
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/03_settings.png")
+    }
+
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
+    fun videos() {
+        val prefs = Prefs(ctx)
+        compose.setContent {
+            Frame(AppTab.VIDEOS) {
+                MyVideosScreen(
+                    prefs = prefs, onOpenVideo = { _, _ -> }, onOpenFile = {}, onNotify = {},
+                    onChooseYouTube = {}, onOpenYouTube = {}, onDownloadYouTube = {}, onDownloadUrl = {},
+                )
+            }
+        }
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/04_videos.png")
+    }
+}

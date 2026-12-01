@@ -15,7 +15,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("VD_VERSION_CODE") ?: "3").toInt()
-        versionName = "1.0.5"
+        versionName = "1.0.6"
         ndk { abiFilters += listOf("arm64-v8a") }
         resourceConfigurations += listOf("hi", "en")
     }
@@ -68,6 +68,15 @@ android {
         compose = true
         buildConfig = true
     }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.systemProperty("roborazzi.test.record", "true")
+                it.maxHeapSize = "3g"
+            }
+        }
+    }
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -97,6 +106,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.webkit:webkit:1.12.1")
+    // Installs the Compose/AndroidX baseline profiles on first launch (sideloaded APKs get no
+    // Play cloud profiles): smoother scrolling and faster start-up, less CPU = less heat.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
@@ -111,4 +123,14 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
     implementation("org.apache.commons:commons-compress:1.27.1")
+
+    // Screenshot tests of the UI (rendered on the JVM with Robolectric, no phone needed)
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.32.2")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.32.2")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

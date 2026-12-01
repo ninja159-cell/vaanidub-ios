@@ -59,15 +59,16 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** Older names used across the screens, mapped onto the design tokens in Theme.kt. */
 object VdColors {
-    val Accent = Color(0xFF21C7A8)
-    val OnAccent = Color(0xFF051C19)
-    val Deep = Color(0xFF0D0F14)
-    val CardBg = Color(0xFF1A1F29)
-    val Elevated = Color(0xFF262E3B)
-    val Border = Color.White.copy(alpha = 0.09f)
-    val Gold = Color(0xFFF5BF52)
-    val TextSecondary = Color.White.copy(alpha = 0.72f)
+    val Accent = VdTokens.Marigold
+    val OnAccent = VdTokens.OnMarigold
+    val Deep = VdTokens.Ink
+    val CardBg = VdTokens.Surface
+    val Elevated = VdTokens.SurfaceHigh
+    val Border = VdTokens.Line
+    val Gold = VdTokens.Coral
+    val TextSecondary = VdTokens.TextSecondary
 }
 
 @Composable
