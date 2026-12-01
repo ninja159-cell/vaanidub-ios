@@ -260,6 +260,8 @@ final class AppState: ObservableObject {
     @Published var pendingDownloadPrompt = false
     @Published var pendingYouTubeChoiceID: String? = nil
     @Published var activeYouTubeDownloadID: String? = nil
+    /// True while a tab's own content is fullscreen (web video) — hides the floating tab bar.
+    @Published var immersiveTab = false
 
     func presentYouTubeChoice(_ videoId: String) {
         activeYouTubeDownloadID = nil
@@ -291,6 +293,19 @@ final class AppState: ObservableObject {
     }
     @Published var hinglish: Bool = (AppState.d.object(forKey: "hinglish") as? Bool) ?? true {
         didSet { AppState.d.set(hinglish, forKey: "hinglish") }
+    }
+    /// Default video speed for every player, picked from the Home "स्पीड" pill (1 → 1.25 → 1.5 → 0.75).
+    @Published var videoSpeed: Double = AppState.savedVideoSpeed {
+        didSet { AppState.d.set(videoSpeed, forKey: "videoSpeed") }
+    }
+    nonisolated static var savedVideoSpeed: Double {
+        let v = (UserDefaults.standard.object(forKey: "videoSpeed") as? Double) ?? 1.0
+        return [0.75, 1.0, 1.25, 1.5].contains(v) ? v : 1.0
+    }
+    func cycleVideoSpeed() {
+        let order: [Double] = [1.0, 1.25, 1.5, 0.75]
+        let i = order.firstIndex(of: videoSpeed) ?? 0
+        videoSpeed = order[(i + 1) % order.count]
     }
     @Published var origVolume: Double = (AppState.d.object(forKey: "origVolume") as? Double) ?? 0.25 {
         didSet { AppState.d.set(origVolume, forKey: "origVolume") }

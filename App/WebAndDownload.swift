@@ -1273,7 +1273,10 @@ struct WebBrowserView: View {
         .navigationTitle(embeddedInTab ? "" : (finder.title.isEmpty ? (finder.currentPageURL.host ?? "वेब") : finder.title))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isFullScreen ? .hidden : .visible, for: .navigationBar)
-        .toolbar(isFullScreen ? .hidden : .visible, for: .tabBar)
+        .toolbar(.hidden, for: .tabBar)
+        .onChange(of: isFullScreen) { _, fs in
+            if embeddedInTab { withAnimation(.easeOut(duration: 0.2)) { state.immersiveTab = fs } }
+        }
         .statusBarHidden(isFullScreen)
         .toolbar {
             if !embeddedInTab {
@@ -1313,6 +1316,7 @@ struct WebBrowserView: View {
             }
         }
         .onDisappear {
+            if embeddedInTab { state.immersiveTab = false }
             fsHideTask?.cancel()
             fsHideTask = nil
             if isFullScreen {

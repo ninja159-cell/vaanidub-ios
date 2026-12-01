@@ -26,15 +26,28 @@ extension View {
     }
 }
 
-/// Consistent cinema-dark theme with a single accent colour and comfortable Devanagari contrast.
+/// The owner's concept palette: deep navy, frosted glass, electric blue with a cyan glow.
 enum Theme {
-    static let accent = Color(red: 0.13, green: 0.78, blue: 0.66)       // single brand accent (#21C7A8)
-    static let onAccent = Color(red: 0.02, green: 0.11, blue: 0.10)
-    static let deep = Color(red: 0.05, green: 0.06, blue: 0.08)         // obsidian player background (#0D0F14)
-    static let card = Color(red: 0.10, green: 0.12, blue: 0.16)         // elevated surface (#1A1F29)
-    static let elevated = Color(red: 0.15, green: 0.18, blue: 0.23)     // interactive chip/control surface
-    static let border = Color.white.opacity(0.08)
+    static let accent = Color(red: 0.184, green: 0.420, blue: 1.0)      // electric blue (#2F6BFF)
+    static let accentDeep = Color(red: 0.094, green: 0.220, blue: 0.816) // gradient end (#1838D0)
+    static let cyan = Color(red: 0.247, green: 0.827, blue: 1.0)        // sound / live accents (#3FD3FF)
+    static let green = Color(red: 0.212, green: 0.847, blue: 0.424)     // on-device status dot (#36D86C)
+    static let onAccent = Color.white
+    static let deep = Color(red: 0.039, green: 0.059, blue: 0.118)      // navy base (#0A0F1E)
+    static let card = Color(red: 0.075, green: 0.102, blue: 0.196)      // glass-on-navy surface (#131A32)
+    static let elevated = Color(red: 0.110, green: 0.145, blue: 0.267)  // chips / controls (#1C2544)
+    static let border = Color(red: 0.663, green: 0.737, blue: 0.910).opacity(0.18)
+    static let rim = Color(red: 0.663, green: 0.737, blue: 0.910).opacity(0.22)
+    static let text = Color(red: 0.918, green: 0.941, blue: 1.0)        // #EAF0FF
+    static let textSecondary = Color(red: 0.639, green: 0.682, blue: 0.804) // #A3AECD
+    static let textTertiary = Color(red: 0.431, green: 0.478, blue: 0.627)  // #6E7AA0
     static let gold = Color(red: 0.96, green: 0.75, blue: 0.32)         // reserved for warning/error alerts
+
+    static let primaryGradient = LinearGradient(colors: [Color(red: 0.247, green: 0.478, blue: 1.0), accentDeep],
+                                                startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let background = LinearGradient(colors: [Color(red: 0.051, green: 0.078, blue: 0.157), deep,
+                                                    Color(red: 0.024, green: 0.035, blue: 0.078)],
+                                           startPoint: .top, endPoint: .bottom)
 }
 
 /// Share sheet wrapper so swipeActions and context menus can reliably share local video files.

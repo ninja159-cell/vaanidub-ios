@@ -231,6 +231,8 @@ struct LocalPlayerView: View {
         }
         .onAppear {
             session.start(state: state)
+            let savedSpeed = Float(AppState.savedVideoSpeed)
+            if abs(savedSpeed - 1) > 0.01 { session.setUserSpeed(savedSpeed) }
             scheduleHideControls()
             if let onSwitchToVLC {
                 vlcFallbackTask?.cancel()

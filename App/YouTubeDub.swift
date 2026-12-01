@@ -323,6 +323,8 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         switch type {
         case "ready":
             if !started { started = true; restart() }
+            let savedSpeed = Float(AppState.savedVideoSpeed)
+            if abs(savedSpeed - 1) > 0.01, abs(userSpeed - 1) < 0.01 { setUserSpeed(savedSpeed) } else if abs(userSpeed - 1) > 0.01 { applyCombinedRate() }
         case "status":
             if sourceChoice != .screenOCR && dubEnabled {
                 status = m["text"] as? String ?? ""
