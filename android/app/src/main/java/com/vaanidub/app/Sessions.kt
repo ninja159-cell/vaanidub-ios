@@ -50,7 +50,7 @@ abstract class DubSession(val context: Context, val prefs: Prefs) : DubPlayback 
     val status = MutableStateFlow("")
     val warning = MutableStateFlow<String?>(null)
     val dubEnabled = MutableStateFlow(true)
-    val userSpeed = MutableStateFlow(1.0f)
+    val userSpeed = MutableStateFlow(prefs.videoSpeed.coerceIn(0.5f, 2f))
     val sourceChoice = MutableStateFlow(SubtitleSourceChoice.AUTO)
     val activeSource = MutableStateFlow(ActiveSubtitleSource.NONE)
     val availableTracks = MutableStateFlow<List<SubtitleTrackOption>>(emptyList())
@@ -156,6 +156,7 @@ class LocalDubSession(
 ) : DubSession(context, prefs) {
 
     val player: ExoPlayer = ExoPlayer.Builder(context).build().apply {
+        if (prefs.videoSpeed != 1f) playbackParameters = PlaybackParameters(prefs.videoSpeed.coerceIn(0.5f, 2f))
         val uri = if (source.startsWith("content://") || source.startsWith("file://")) {
             Uri.parse(source)
         } else {
@@ -1276,7 +1277,11 @@ class YouTubeDubSession(context: Context, prefs: Prefs, private var videoId: Str
 
     private fun onMessage(m: JSONObject) {
         when (m.optString("type")) {
-            "ready" -> if (!started) { started = true; restart() }
+            "ready" -> if (!started) {
+                started = true
+                if (userSpeed.value != 1f) setRate(1f)   // start at the Home "स्पीड" choice
+                restart()
+            }
             "status" -> status.value = m.optString("text")
             "video" -> m.optString("videoId").takeIf { it.isNotBlank() && it != videoId }?.let {
                 videoId = it

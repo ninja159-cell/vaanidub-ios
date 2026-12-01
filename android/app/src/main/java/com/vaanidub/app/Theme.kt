@@ -16,6 +16,15 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.composed
 import androidx.compose.runtime.getValue
@@ -31,25 +40,40 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * VaaniDub design tokens — "रात की कहानी" (a story told at night):
- * deep indigo ink instead of flat black, marigold (गेंदा) for the dubbed voice and every primary
- * action, lavender for the original/secondary. Baloo 2 for headings, Mukta for reading — the same
- * Devanagari faces as VaaniDub for Windows, so all versions feel like one product.
+ * VaaniDub design tokens — the owner's concept: deep night-navy, frosted-glass cards with a thin
+ * blue-grey rim, an electric-blue primary that glows, cyan for live sound, a green "on-device" dot.
+ * The old token names (Marigold, Lavender…) are kept as aliases so every screen picks up the
+ * new palette without touching each call site.
  */
 object VdTokens {
-    val Ink = Color(0xFF120F1F)          // app background
-    val Surface = Color(0xFF1B1730)      // cards, bars
-    val SurfaceHigh = Color(0xFF251F3D)  // inputs, raised cards
-    val Line = Color(0xFF362F52)         // borders, dividers
-    val Marigold = Color(0xFFFFB23F)     // primary
-    val OnMarigold = Color(0xFF2A1700)
-    val MarigoldSoft = Color(0xFF3A2A12) // selected chips / tinted containers
-    val Lavender = Color(0xFFB7A9E8)     // secondary icons, original audio
-    val Text = Color(0xFFF4F0FF)
-    val TextSecondary = Color(0xFFB5ACD3)
-    val TextMuted = Color(0xFF8A82A8)
-    val Coral = Color(0xFFFF8A7A)        // warnings / cancel
-    val Success = Color(0xFF6BD49B)
+    val Ink = Color(0xFF0A0F1E)            // app background (top of the gradient)
+    val InkDeep = Color(0xFF060914)        // bottom of the gradient
+    val Glass = Color(0x12FFFFFF)          // frosted card fill (~7 % white)
+    val GlassStrong = Color(0x1CFFFFFF)    // inputs, pressed glass
+    val GlassRim = Color(0x33A9BCE8)       // 1 dp card border
+    val Blue = Color(0xFF2F6BFF)           // primary
+    val BlueDeep = Color(0xFF1838D0)       // end of the primary gradient
+    val BlueGlow = Color(0xFF3D7BFF)
+    val BlueSoft = Color(0xFF15214A)       // selected containers
+    val Cyan = Color(0xFF3FD3FF)           // live sound / waveforms
+    val Green = Color(0xFF36D86C)          // on-device status dot
+    val Text = Color(0xFFEAF0FF)
+    val TextSecondary = Color(0xFFA3AECD)
+    val TextMuted = Color(0xFF6E7AA0)
+    val Coral = Color(0xFFFF8A7A)          // warnings / cancel
+    val Success = Color(0xFF36D86C)
+
+    // aliases used across the older screens
+    val Surface = Color(0xFF111833)        // opaque glass look-alike for lists
+    val SurfaceHigh = Color(0xFF18213F)
+    val Line = Color(0xFF26304F)
+    val Marigold = Blue
+    val OnMarigold = Color.White
+    val MarigoldSoft = BlueSoft
+    val Lavender = Color(0xFF9FB6FF)
+
+    val PrimaryGradient = androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(Color(0xFF3A78FF), BlueDeep))
+    val Background = androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFF0D1428), Ink, InkDeep))
 }
 
 val Mukta = FontFamily(
@@ -85,14 +109,14 @@ private val VdTypography = Typography(
 )
 
 private val VdColorScheme = darkColorScheme(
-    primary = VdTokens.Marigold,
-    onPrimary = VdTokens.OnMarigold,
-    primaryContainer = VdTokens.MarigoldSoft,
-    onPrimaryContainer = Color(0xFFFFD9A3),
-    secondary = VdTokens.Lavender,
-    onSecondary = Color(0xFF1E1638),
-    secondaryContainer = VdTokens.MarigoldSoft,        // selected chips / segments everywhere
-    onSecondaryContainer = Color(0xFFFFD9A3),
+    primary = VdTokens.Blue,
+    onPrimary = Color.White,
+    primaryContainer = VdTokens.BlueSoft,
+    onPrimaryContainer = Color(0xFFD6E2FF),
+    secondary = VdTokens.Cyan,
+    onSecondary = Color(0xFF00222E),
+    secondaryContainer = VdTokens.BlueSoft,            // selected chips / segments everywhere
+    onSecondaryContainer = Color(0xFFD6E2FF),
     tertiary = VdTokens.Success,
     background = VdTokens.Ink,
     onBackground = VdTokens.Text,
@@ -104,8 +128,8 @@ private val VdColorScheme = darkColorScheme(
     surfaceContainerLow = VdTokens.Surface,
     surfaceContainer = VdTokens.Surface,
     surfaceContainerHigh = VdTokens.SurfaceHigh,
-    surfaceContainerHighest = Color(0xFF2E2749),
-    outline = Color(0xFF4A4270),
+    surfaceContainerHighest = Color(0xFF212B4D),
+    outline = Color(0xFF3B4870),
     outlineVariant = VdTokens.Line,
     error = VdTokens.Coral,
     onError = Color(0xFF3A0B05),
@@ -126,30 +150,62 @@ fun VaaniTheme(content: @Composable () -> Unit) {
 
 @Composable
 fun VdBottomBar(tab: AppTab, onSelect: (AppTab) -> Unit) {
-    val colors = NavigationBarItemDefaults.colors(
-        selectedIconColor = VdTokens.Marigold,
-        selectedTextColor = VdTokens.Text,
-        indicatorColor = VdTokens.MarigoldSoft,
-        unselectedIconColor = VdTokens.TextMuted,
-        unselectedTextColor = VdTokens.TextMuted,
-    )
-    NavigationBar(containerColor = VdTokens.Surface, tonalElevation = 0.dp) {
-        listOf(
-            AppTab.HOME to Icons.Filled.Home,
-            AppTab.VIDEOS to Icons.Filled.VideoLibrary,
-            AppTab.WEB to Icons.Filled.Language,
-            AppTab.SETTINGS to Icons.Filled.Settings,
-        ).forEach { (t, icon) ->
-            NavigationBarItem(
-                selected = tab == t,
-                onClick = { onSelect(t) },
-                icon = { Icon(icon, null) },
-                label = { Text(t.title, style = MaterialTheme.typography.labelMedium) },
-                colors = colors,
-            )
+    // Floating frosted-glass pill, like the concept: active tab glows blue.
+    androidx.compose.foundation.layout.Box(
+        androidx.compose.ui.Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        androidx.compose.foundation.layout.Row(
+            androidx.compose.ui.Modifier
+                .fillMaxWidth()
+                .height(68.dp)
+                .glass(RoundedCornerShape(34.dp), fill = Color(0xE6101731)),
+            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceEvenly,
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            listOf(
+                AppTab.HOME to Icons.Filled.Home,
+                AppTab.VIDEOS to Icons.Filled.VideoLibrary,
+                AppTab.WEB to Icons.Filled.Language,
+                AppTab.SETTINGS to Icons.Filled.Settings,
+            ).forEach { (t, icon) ->
+                val sel = tab == t
+                val tint by androidx.compose.animation.animateColorAsState(if (sel) VdTokens.Blue else VdTokens.TextSecondary, label = "navTint")
+                val lift by androidx.compose.animation.core.animateFloatAsState(if (sel) 1.12f else 1f, androidx.compose.animation.core.spring(0.55f, 500f), label = "navLift")
+                androidx.compose.foundation.layout.Column(
+                    androidx.compose.ui.Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(24.dp))
+                        .clickable { onSelect(t) }
+                        .padding(vertical = 6.dp),
+                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        icon, null, tint = tint,
+                        modifier = androidx.compose.ui.Modifier.size(26.dp).graphicsLayer { scaleX = lift; scaleY = lift },
+                    )
+                    Text(t.title, style = MaterialTheme.typography.labelMedium, color = tint)
+                }
+            }
         }
     }
 }
+
+/** Frosted-glass surface: translucent fill, a soft top highlight and a thin blue-grey rim. */
+fun androidx.compose.ui.Modifier.glass(
+    shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(24.dp),
+    fill: Color = VdTokens.Glass,
+    rim: Color = VdTokens.GlassRim,
+): androidx.compose.ui.Modifier = this
+    .clip(shape)
+    .background(fill, shape)
+    .background(
+        androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color.Transparent, Color.Transparent)),
+        shape,
+    )
+    .border(1.dp, rim, shape)
 
 // ───────────────────────────── Motion ─────────────────────────────
 

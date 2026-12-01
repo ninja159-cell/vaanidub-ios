@@ -296,6 +296,9 @@ class Prefs(context: Context) {
         private set
     var voiceCardDismissed by mutableStateOf(sp.getBoolean("voiceCardDismissed", false))
         private set
+    /** Playback speed every new video starts at (Home "स्पीड" pill). */
+    var videoSpeed by mutableFloatStateOf(sp.getFloat("videoSpeed", 1f))
+        private set
     var voiceVersion by mutableIntStateOf(0)
         private set
     var libraryVersion by mutableIntStateOf(0)
@@ -321,6 +324,12 @@ class Prefs(context: Context) {
     }
     fun changeShowDubLag(v: Boolean) { showDubLag = v; sp.edit().putBoolean("showDubLag", v).apply() }
     fun changeYtMuteWhileSpeaking(v: Boolean) { ytMuteWhileSpeaking = v; sp.edit().putBoolean("ytMuteWhileSpeaking", v).apply() }
+    fun cycleVideoSpeed() {
+        val steps = listOf(1f, 1.25f, 1.5f, 0.75f)
+        val next = steps[(steps.indexOf(videoSpeed).coerceAtLeast(0) + 1) % steps.size]
+        videoSpeed = next
+        sp.edit().putFloat("videoSpeed", next).apply()
+    }
     fun dismissVoiceCard() { voiceCardDismissed = true; sp.edit().putBoolean("voiceCardDismissed", true).apply() }
 
     /** Chosen voice per language: "" = automatic, "pack:<name>:<sid>" or "sys:<voice name>" */

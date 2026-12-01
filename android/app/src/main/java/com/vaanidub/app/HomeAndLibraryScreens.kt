@@ -37,6 +37,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.animation.core.animateFloat
 
 @Composable
 fun HomeScreen(
@@ -78,211 +85,180 @@ fun HomeScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .background(VdTokens.Ink)
             .statusBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // Header: wordmark + settings
+        // Header: waveform wordmark · on-device status · glass settings button
         Row(verticalAlignment = Alignment.CenterVertically) {
             var intro by remember { mutableStateOf(true) }
             LaunchedEffect(Unit) { kotlinx.coroutines.delay(2600); intro = false }
-            LiveWaveform(active = intro, modifier = Modifier.size(width = 30.dp, height = 26.dp))
-            Spacer(Modifier.width(10.dp))
-            Text("VaaniDub", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text, modifier = Modifier.weight(1f))
+            LiveWaveform(active = intro, modifier = Modifier.size(width = 30.dp, height = 26.dp), color = VdTokens.Blue, restColor = VdTokens.Blue)
+            Spacer(Modifier.width(9.dp))
             Text(
-                "v${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelSmall,
-                color = VdTokens.TextMuted,
-                modifier = Modifier.padding(end = 4.dp),
+                androidx.compose.ui.text.buildAnnotatedString {
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = VdTokens.Text)) { append("Vaani") }
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = VdTokens.Blue)) { append("Dub") }
+                },
+                style = MaterialTheme.typography.titleLarge,
             )
-            IconButton(onClick = { onSwitchTab(AppTab.SETTINGS) }) {
-                Icon(Icons.Filled.Settings, "सेटिंग्स", tint = VdTokens.TextSecondary)
+            Spacer(Modifier.weight(1f))
+            OnDevicePill()
+            Spacer(Modifier.width(10.dp))
+            val setPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+            Box(
+                Modifier
+                    .size(46.dp)
+                    .pressScale(setPress)
+                    .glass(CircleShape, fill = VdTokens.GlassStrong)
+                    .clickable(interactionSource = setPress, indication = androidx.compose.material3.ripple()) { onSwitchTab(AppTab.SETTINGS) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Settings, "सेटिंग्स", tint = VdTokens.Text, modifier = Modifier.size(24.dp))
             }
         }
 
-        // Hero: the one thing people come here to do — give a video, hear it in their language
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            EnterStagger("home-title", 0) {
-                Text("कोई भी वीडियो,\nअपनी भाषा में सुनें", style = MaterialTheme.typography.displaySmall, color = VdTokens.Text)
-            }
-            EnterStagger("home-sub", 1) {
-                Text(
-                    "लिंक डालें या फ़ाइल खोलें। आवाज़ इसी फ़ोन पर बनती है — इंटरनेट पर कुछ नहीं भेजा जाता।",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = VdTokens.TextSecondary,
-                )
-            }
-            EnterStagger("home-link", 2) {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = VdTokens.Surface,
-                border = BorderStroke(1.dp, if (detectedYtId != null) VdTokens.Marigold.copy(alpha = 0.6f) else VdTokens.Line),
+        // 3D hero: many scripts in → glass prism → Hindi out
+        EnterStagger("home-hero", 0) {
+            PrismHero(sourceLabel = "EN", targetLabel = prefs.target.title)
+        }
+
+        EnterStagger("home-title", 1) {
+            Text(
+                "कोई भी वीडियो,\nअपनी भाषा में सुनें",
+                style = MaterialTheme.typography.displaySmall,
+                color = VdTokens.Text,
+                textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        // Link card: input + paste, primary action + download, Hinglish & speed pills
+        EnterStagger("home-link", 2) {
+            Column(
+                Modifier.fillMaxWidth().glass(RoundedCornerShape(26.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TextField(
-                        value = link,
-                        onValueChange = { link = it },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.medium,
-                        placeholder = { Text("YouTube या वीडियो का लिंक", color = VdTokens.TextMuted) },
-                        leadingIcon = { Icon(Icons.Filled.Link, null, tint = VdTokens.Lavender) },
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = VdTokens.SurfaceHigh,
-                            unfocusedContainerColor = VdTokens.SurfaceHigh,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                            cursorColor = VdTokens.Marigold,
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { openLink() }),
-                        trailingIcon = {
-                            if (link.isNotEmpty()) {
-                                IconButton(onClick = { link = "" }) {
-                                    Icon(Icons.Filled.Close, "साफ़ करें", tint = VdTokens.TextMuted)
-                                }
-                            } else {
-                                TextButton(onClick = {
-                                    clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { link = it }
-                                }) {
-                                    Text("पेस्ट", color = VdTokens.Marigold, style = MaterialTheme.typography.labelLarge)
-                                }
-                            }
-                        },
-                    )
-                    androidx.compose.animation.AnimatedVisibility(visible = detectedYtId != null) {
-                        Text("YouTube वीडियो मिला — देखें या डाउनलोड करें", style = MaterialTheme.typography.labelMedium, color = VdTokens.Marigold)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .glass(RoundedCornerShape(50), fill = VdTokens.GlassStrong, rim = if (detectedYtId != null) VdTokens.Blue.copy(alpha = 0.7f) else VdTokens.GlassRim)
+                        .padding(start = 18.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        if (link.isEmpty()) Text("YouTube या वीडियो का लिंक", style = MaterialTheme.typography.bodyLarge, color = VdTokens.TextMuted)
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = link,
+                            onValueChange = { link = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = VdTokens.Text),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(VdTokens.Blue),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(onGo = { openLink() }),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val playPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-                        Button(
-                            onClick = openLink,
-                            interactionSource = playPress,
-                            enabled = link.isNotBlank(),
-                            shape = MaterialTheme.shapes.medium,
-                            colors = ButtonDefaults.buttonColors(
-                                disabledContainerColor = VdTokens.Marigold.copy(alpha = 0.22f),
-                                disabledContentColor = VdTokens.Marigold.copy(alpha = 0.75f),
-                            ),
-                            contentPadding = PaddingValues(horizontal = 18.dp),
-                            modifier = Modifier.weight(1f).height(52.dp).pressScale(playPress),
-                        ) {
-                            Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("देखें और डब करें", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = {
+                    if (link.isNotEmpty()) {
+                        IconButton(onClick = { link = "" }) { Icon(Icons.Filled.Close, "साफ़ करें", tint = VdTokens.TextMuted) }
+                    } else {
+                        val pastePress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                        Box(
+                            Modifier
+                                .height(42.dp)
+                                .pressScale(pastePress)
+                                .glow(VdTokens.Blue, 18.dp)
+                                .background(VdTokens.PrimaryGradient, RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable(interactionSource = pastePress, indication = androidx.compose.material3.ripple()) {
+                                    clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { link = it }
+                                }
+                                .padding(horizontal = 18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { Text("पेस्ट", style = MaterialTheme.typography.labelLarge, color = Color.White) }
+                    }
+                }
+                androidx.compose.animation.AnimatedVisibility(visible = detectedYtId != null) {
+                    Text("YouTube वीडियो मिला — देखें या डाउनलोड करें", style = MaterialTheme.typography.labelMedium, color = VdTokens.Cyan, modifier = Modifier.padding(start = 8.dp))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val playPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                    val enabled = link.isNotBlank()
+                    Row(
+                        Modifier
+                            .weight(1f)
+                            .height(56.dp)
+                            .pressScale(playPress)
+                            .glow(VdTokens.Blue, 26.dp, alpha = if (enabled) 0.55f else 0.25f)
+                            .background(VdTokens.PrimaryGradient, RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(50))
+                            .clickable(interactionSource = playPress, indication = androidx.compose.material3.ripple(), onClick = { if (enabled) openLink() })
+                            .graphicsLayer { alpha = if (enabled) 1f else 0.72f },
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("देखें और डब करें", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    }
+                    val dlPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                    Box(
+                        Modifier
+                            .size(56.dp)
+                            .pressScale(dlPress)
+                            .glass(CircleShape, fill = VdTokens.GlassStrong)
+                            .clickable(interactionSource = dlPress, indication = androidx.compose.material3.ripple()) {
                                 LinkRouter.normalize(link)?.let { normalized ->
                                     val ytId = LinkRouter.youtubeId(normalized)
                                     if (ytId != null) onDownloadYouTube(ytId) else onGoRoute(Route.Download(normalized))
                                 }
                             },
-                            enabled = link.isNotBlank(),
-                            shape = MaterialTheme.shapes.medium,
-                            border = BorderStroke(1.dp, VdTokens.Line),
-                            modifier = Modifier.height(52.dp),
-                        ) {
-                            Icon(Icons.Filled.Download, "डाउनलोड", tint = if (link.isNotBlank()) VdTokens.Text else VdTokens.TextMuted)
-                        }
-                    }
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(Icons.Filled.Download, "डाउनलोड", tint = VdTokens.Text) }
                 }
-            }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GlassPill(
+                        text = if (prefs.hinglish) "हिंग्लिश" else "शुद्ध हिंदी",
+                        icon = Icons.Filled.Translate,
+                        active = prefs.hinglish,
+                        modifier = Modifier.weight(1f),
+                    ) { prefs.changeHinglish(!prefs.hinglish) }
+                    GlassPill(
+                        text = "${formatSpeed(prefs.videoSpeed)} स्पीड",
+                        icon = Icons.Filled.Speed,
+                        active = prefs.videoSpeed != 1f,
+                        modifier = Modifier.weight(1f),
+                    ) { prefs.cycleVideoSpeed() }
+                }
             }
         }
 
         // First-launch voice download (until a Hindi voice pack is installed or dismissed)
-        androidx.compose.animation.AnimatedVisibility(
-            visible = !hasHindiVoice && !prefs.voiceCardDismissed,
-            enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
-            exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically(),
-        ) {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = VdTokens.MarigoldSoft,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.RecordVoiceOver, null, tint = VdTokens.Marigold, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Text("पहले हिंदी आवाज़ डाउनलोड करें", style = MaterialTheme.typography.titleMedium, color = VdTokens.Text, modifier = Modifier.weight(1f))
-                        if (prathamDl == null) {
-                            IconButton(onClick = { prefs.dismissVoiceCard() }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Filled.Close, "बंद करें", tint = VdTokens.TextSecondary, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                    Text(
-                        "\"प्रथम\" आवाज़ (~64 MB) एक बार डाउनलोड करें, फिर डब बिना इंटरनेट के चलेगा। तब तक फ़ोन की सिस्टम आवाज़ बोलेगी।",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VdTokens.TextSecondary,
-                    )
-                    if (prathamDl != null) {
-                        if (prathamDl.progress >= 0f) {
-                            LinearProgressIndicator(
-                                progress = { prathamDl.progress },
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
-                                color = VdTokens.Marigold,
-                                trackColor = VdTokens.SurfaceHigh,
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = VdTokens.Marigold, trackColor = VdTokens.SurfaceHigh)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(prathamDl.statusText, style = MaterialTheme.typography.bodySmall, color = VdTokens.Text, modifier = Modifier.weight(1f))
-                            TextButton(onClick = { VoiceDownloader.cancel(prathamEntry.id) }) {
-                                Text("रद्द करें", color = VdTokens.Coral)
-                            }
-                        }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Button(onClick = { VoiceDownloader.start(context, prathamEntry, prefs) }, shape = MaterialTheme.shapes.medium) {
-                                Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("डाउनलोड करें")
-                            }
-                            TextButton(onClick = { onSwitchTab(AppTab.SETTINGS) }) {
-                                Text("सभी आवाज़ें", color = VdTokens.Marigold)
-                            }
-                        }
-                    }
-                    voiceError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = VdTokens.Coral) }
-                }
-            }
-        }
+        voiceError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = VdTokens.Coral) }
 
         // Language to hear
         EnterStagger("home-lang", 3) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SectionTitle("सुनने की भाषा")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                DubLanguage.entries.forEach { l ->
-                    val sel = prefs.target == l
-                    FilterChip(
-                        selected = sel,
-                        onClick = { prefs.changeTarget(l) },
-                        label = { Text(l.title, style = MaterialTheme.typography.labelLarge) },
-                        shape = RoundedCornerShape(50),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = VdTokens.Surface,
-                            labelColor = VdTokens.TextSecondary,
-                            selectedContainerColor = VdTokens.Marigold,
-                            selectedLabelColor = VdTokens.OnMarigold,
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true, selected = sel,
-                            borderColor = VdTokens.Line, selectedBorderColor = VdTokens.Marigold,
-                        ),
-                        modifier = Modifier.height(38.dp),
-                    )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("सुनने की भाषा", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    DubLanguage.entries.forEach { l -> LanguageChip(l.title, prefs.target == l) { prefs.changeTarget(l) } }
+                }
+                if (prefs.target == DubLanguage.HI) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        listOf("pratham" to "प्रथम • पुरुष", "priyamvada" to "प्रियंवदा • महिला").forEach { (id, label) ->
+                            VoiceCard(
+                                packId = id,
+                                label = label,
+                                prefs = prefs,
+                                download = voiceDownloads[id],
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
             }
-        }
-
         }
 
         // Continue watching
@@ -303,8 +279,8 @@ fun HomeScreen(
         // Other ways to open a video — one grouped list, not a grid of look-alike tiles
         EnterStagger("home-open", 4) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SectionTitle("या यहाँ से खोलें")
-            Surface(shape = MaterialTheme.shapes.large, color = VdTokens.Surface, modifier = Modifier.fillMaxWidth()) {
+            Text("या यहाँ से खोलें", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
+            Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(24.dp))) {
                 Column {
                     HomeOpenRow("फ़ोन की वीडियो फ़ाइल", "MP4, MKV, AVI, MOV — सबटाइटल के साथ या बिना", Icons.Filled.FolderOpen) {
                         picker.launch(arrayOf("video/*", "audio/*", "application/octet-stream"))
@@ -416,7 +392,8 @@ private fun ContinueCard(entry: WatchProgressEntry, onClick: () -> Unit) {
     }
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = VdTokens.Surface,
+        color = Color(0x14FFFFFF),
+        border = BorderStroke(1.dp, VdTokens.GlassRim),
         modifier = Modifier.width(176.dp).clickable(onClick = onClick),
     ) {
         Column {
@@ -878,3 +855,153 @@ fun DownloadScreen(
         }
     }
 }
+
+
+// ───────────────── concept components ─────────────────
+
+/** Soft coloured glow under a control (the concept's neon-blue buttons). */
+fun Modifier.glow(color: Color, radius: androidx.compose.ui.unit.Dp, alpha: Float = 0.5f): Modifier = this.drawBehind {
+    val r = radius.toPx()
+    drawRoundRect(
+        brush = androidx.compose.ui.graphics.Brush.radialGradient(
+            listOf(color.copy(alpha = alpha), Color.Transparent),
+            center = center.copy(y = center.y + r * 0.25f),
+            radius = size.width / 2f + r,
+        ),
+        topLeft = androidx.compose.ui.geometry.Offset(-r, -r * 0.4f),
+        size = androidx.compose.ui.geometry.Size(size.width + 2 * r, size.height + r * 1.4f),
+        cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height, size.height),
+    )
+}
+
+@Composable
+private fun OnDevicePill() {
+    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "dot")
+    val a by pulse.animateFloat(
+        0.45f, 1f,
+        androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1100), androidx.compose.animation.core.RepeatMode.Reverse),
+        label = "dotA",
+    )
+    Row(
+        Modifier.height(40.dp).glass(RoundedCornerShape(50), fill = VdTokens.GlassStrong).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(10.dp)
+                .drawBehind { drawCircle(VdTokens.Green.copy(alpha = 0.35f * a), radius = size.minDimension * 1.1f) }
+                .background(VdTokens.Green, CircleShape),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text("ऑन-डिवाइस AI", style = MaterialTheme.typography.labelLarge, color = VdTokens.TextSecondary)
+    }
+}
+
+@Composable
+private fun GlassPill(text: String, icon: ImageVector, active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val rim by androidx.compose.animation.animateColorAsState(if (active) VdTokens.Blue.copy(alpha = 0.75f) else VdTokens.GlassRim, label = "pillRim")
+    Row(
+        modifier
+            .height(48.dp)
+            .pressScale(press)
+            .glass(RoundedCornerShape(50), fill = Color(0x0DFFFFFF), rim = rim)
+            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), onClick = onClick)
+            .padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = if (active) VdTokens.Lavender else VdTokens.TextSecondary, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
+        androidx.compose.animation.AnimatedContent(text, label = "pillText") { t ->
+            Text(t, style = MaterialTheme.typography.titleSmall, color = VdTokens.Text, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun LanguageChip(title: String, selected: Boolean, onClick: () -> Unit) {
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val shape = RoundedCornerShape(50)
+    Row(
+        Modifier
+            .height(50.dp)
+            .pressScale(press)
+            .then(if (selected) Modifier.glow(VdTokens.Blue, 18.dp, 0.6f).background(VdTokens.PrimaryGradient, shape) else Modifier.glass(shape, fill = Color(0x0DFFFFFF)))
+            .clip(shape)
+            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), onClick = onClick)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, style = MaterialTheme.typography.titleMedium, color = if (selected) Color.White else VdTokens.TextSecondary)
+        androidx.compose.animation.AnimatedVisibility(selected) {
+            Row {
+                Spacer(Modifier.width(10.dp))
+                LiveWaveform(active = true, modifier = Modifier.size(width = 22.dp, height = 18.dp), color = Color.White, restColor = Color.White)
+            }
+        }
+    }
+}
+
+/** Voice card: tap to download (circular progress) or, once installed, to choose it and hear a sample. */
+@Composable
+private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: VoiceDownloadState?, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val entry = remember(packId) { OfficialVoiceCatalog.byId(packId) }
+    var installed by remember(packId) { mutableStateOf(false) }
+    LaunchedEffect(packId, prefs.voiceVersion, download) {
+        installed = withContext(Dispatchers.IO) { VoiceLibrary.isInstalled(context, packId) }
+    }
+    val player = remember { PcmPlayer() }
+    var previewing by remember { mutableStateOf(false) }
+    val chosen = prefs.voiceId(DubLanguage.HI).contains(packId)
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Column(
+        modifier
+            .height(92.dp)
+            .pressScale(press)
+            .glass(RoundedCornerShape(22.dp), rim = if (chosen) VdTokens.Blue.copy(alpha = 0.7f) else VdTokens.GlassRim)
+            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple()) {
+                if (entry == null) return@clickable
+                if (!installed) {
+                    if (download == null) VoiceDownloader.start(context, entry, prefs) else VoiceDownloader.cancel(entry.id)
+                    return@clickable
+                }
+                scope.launch {
+                    val pack = withContext(Dispatchers.IO) { VoiceLibrary.packs(context).firstOrNull { it.name == packId } }
+                    val spk = pack?.speakersFor(DubLanguage.HI)?.firstOrNull() ?: return@launch
+                    prefs.setVoiceId(DubLanguage.HI, spk.id)
+                    previewing = true
+                    val pcm = withContext(Dispatchers.IO) { pack.synthesize("नमस्ते दोस्तों, आज हम एक नई कहानी शुरू करते हैं।", spk.sid, 1f, "hi") }
+                    if (pcm != null) player.play(pcm.first, pcm.second) { previewing = false } else previewing = false
+                }
+            }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, style = MaterialTheme.typography.titleMedium, color = VdTokens.Text, maxLines = 1)
+        if (installed) {
+            LiveWaveform(active = previewing, modifier = Modifier.fillMaxWidth().height(26.dp), color = VdTokens.Cyan, restColor = VdTokens.Blue.copy(alpha = 0.6f))
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("(${entry?.approxMb ?: 64} MB)", style = MaterialTheme.typography.bodyMedium, color = VdTokens.TextSecondary, modifier = Modifier.weight(1f))
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(34.dp)) {
+                    if (download != null) {
+                        if (download.progress >= 0f) {
+                            CircularProgressIndicator(progress = { download.progress }, modifier = Modifier.fillMaxSize(), color = VdTokens.Cyan, trackColor = VdTokens.BlueSoft, strokeWidth = 3.dp)
+                        } else {
+                            CircularProgressIndicator(modifier = Modifier.fillMaxSize(), color = VdTokens.Cyan, trackColor = VdTokens.BlueSoft, strokeWidth = 3.dp)
+                        }
+                    } else {
+                        Box(Modifier.fillMaxSize().border(2.dp, VdTokens.Cyan.copy(alpha = 0.6f), CircleShape))
+                    }
+                    Icon(Icons.Filled.Download, "डाउनलोड", tint = VdTokens.Cyan, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+    DisposableEffect(Unit) { onDispose { player.stop() } }
+}
+
+private fun formatSpeed(v: Float): String = if (v == kotlin.math.floor(v)) "${v.toInt()}.0x" else "${v}x"
