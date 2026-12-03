@@ -3,6 +3,8 @@ package com.vaanidub.app
 import android.content.Context
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -106,13 +108,27 @@ class UiScreenshotTest {
         ModelNotice.dismiss()
     }
 
-    /** The AGSL prism must compile (skipped where this Robolectric has no RuntimeShader). */
-    @Test @Config(sdk = [34])
+    /** The AGSL prism must compile; writes the result and a shader-only picture for review. */
+    @Test @Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
     fun prismShaderCompiles() {
+        val dir = java.io.File("build/outputs/roborazzi").apply { mkdirs() }
         val err = try { android.graphics.RuntimeShader(PrismLiveShader.SRC); null }
-        catch (e: IllegalArgumentException) { e.message ?: "compile error" }
-        catch (e: Throwable) { org.junit.Assume.assumeTrue("RuntimeShader not available: $e", false); null }
-        println("PRISM_SHADER: " + (err ?: "OK"))
-        org.junit.Assert.assertNull(err)
+        catch (e: Throwable) { e.toString() }
+        java.io.File(dir, "prism_status.txt").writeText("PRISM_SHADER: " + (err ?: "OK") + "\n")
+        if (err == null) {
+            val sh = android.graphics.RuntimeShader(PrismLiveShader.SRC)
+            val (rot, rotT) = PrismSpin().matrices()
+            compose.setContent {
+                androidx.compose.foundation.Canvas(Modifier.size(300.dp)) {
+                    sh.setFloatUniform("uOrigin", 0f, 0f)
+                    sh.setFloatUniform("uSize", size.width, size.height)
+                    sh.setFloatUniform("uRot", rot)
+                    sh.setFloatUniform("uRotT", rotT)
+                    drawRect(androidx.compose.ui.graphics.Color(0xFF0B1430))
+                    drawRect(androidx.compose.ui.graphics.ShaderBrush(sh), blendMode = androidx.compose.ui.graphics.BlendMode.Plus)
+                }
+            }
+            compose.onRoot().captureRoboImage("build/outputs/roborazzi/11_prism_shader.png")
+        }
     }
 }

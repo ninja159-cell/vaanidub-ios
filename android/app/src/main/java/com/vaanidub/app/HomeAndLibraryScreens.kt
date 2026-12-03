@@ -1040,4 +1040,4 @@ private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: Voi
     DisposableEffect(Unit) { onDispose { player.stop() } }
 }
 
-private fun formatSpeed(v: Float): String = if (v == kotlin.math.floor(v)) "${v.toInt()}.0x" else "${v}x"
+private fun formatSpeed(v: Float): String = if (v == kotlin.math.floor(v)) "${v.toInt()}.0×" else "${v}×"

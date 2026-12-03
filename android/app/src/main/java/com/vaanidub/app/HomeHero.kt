@@ -344,7 +344,7 @@ private fun DrawScope.drawHero(
         val absorb = ((1f - p) / 0.28f).coerceIn(0f, 1f)
         val a = (p / 0.15f).coerceIn(0f, 1f) * absorb
         if (a > 0.02f) {
-            val sc = (0.35f + 0.65f * absorb) * k
+            val sc = (0.35f + 0.65f * absorb) * (h / (214f * density))
             scale(sc, sc, Offset(x, y)) {
                 drawText(lay, topLeft = Offset(x - lay.size.width / 2f, y - lay.size.height / 2f), alpha = a)
             }
@@ -377,7 +377,7 @@ private fun DrawScope.drawHero(
         val sink = ((1f - p) / 0.3f).coerceIn(0f, 1f)
         val a = born * sink
         if (a > 0.02f) {
-            val sc = (0.45f + 0.55f * born) * (0.85f + 0.15f * sink) * k
+            val sc = (0.45f + 0.55f * born) * (0.85f + 0.15f * sink) * (h / (214f * density))
             scale(sc, sc, Offset(x, y)) {
                 drawText(lay, topLeft = Offset(x - lay.size.width / 2f, y - lay.size.height / 2f), alpha = a)
             }
