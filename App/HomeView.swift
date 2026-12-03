@@ -378,6 +378,19 @@ struct HomeView: View {
             add("vaani", 0, "वाणी", "पुरुष")
             if !out.isEmpty { return out }
         }
+        if state.target == .en {
+            // the English voices of VaaniDub for Windows (Kokoro: Heart, Michael; Piper: Joe, Alba)
+            var out: [VoiceChoice] = []
+            func add(_ pack: String, _ sid: Int, _ name: String, _ detail: String) {
+                guard out.count < 2, let p = VoiceLibrary.pack(pack), p.speakers.contains(where: { $0.sid == sid }) else { return }
+                out.append(VoiceChoice(id: "pack:\(pack):\(sid)", name: name, detail: detail))
+            }
+            add("kokoro-en", 3, "हार्ट", "अमेरिकी औरत • ऑफ़लाइन")
+            add("kokoro-en", 16, "माइकल", "अमेरिकी आदमी • ऑफ़लाइन")
+            add("en-joe", 0, "जो", "अमेरिकी आदमी • ऑफ़लाइन")
+            add("en-alba", 0, "एल्बा", "ब्रिटिश औरत • ऑफ़लाइन")
+            if !out.isEmpty { return out }
+        }
         return VoiceCatalog.voices(for: state.target).prefix(2).map { v in
             VoiceChoice(id: v.identifier, name: v.name,
                         detail: [VoiceCatalog.genderName(v), VoiceCatalog.qualityName(v)].filter { !$0.isEmpty }.joined(separator: " • "))
@@ -387,7 +400,7 @@ struct HomeView: View {
     private func isSelectedVoice(_ id: String) -> Bool {
         let current = state.voiceIDs[state.target.rawValue] ?? ""
         if !current.isEmpty { return current == id }
-        if state.target == .hi, let d = VoiceLibrary.defaultNarrator { return id == "pack:\(d.0.name):\(d.1)" }
+        if let d = VoiceLibrary.defaultVoice(for: state.target) { return id == "pack:\(d.0.name):\(d.1)" }
         return VoiceCatalog.voices(for: state.target).first?.identifier == id
     }
 
@@ -496,7 +509,7 @@ struct HomeView: View {
             .zh: "朋友们好，今天我们开始一个新的故事。",
         ]
         let text = samples[state.target] ?? ""
-        if state.target == .hi, let pv = VoiceLibrary.resolve(id) {
+        if let pv = VoiceLibrary.resolve(id) {
             Task { @MainActor in
                 if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1) {
                     _ = previewPCM.play(a.samples, sampleRate: a.sampleRate) {}

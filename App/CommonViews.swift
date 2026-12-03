@@ -963,7 +963,7 @@ struct FullscreenAssistantOrb: View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader("आवाज़ (Voice)")
             let voices = cachedVoices
-            let packs = dubLanguage == .hi ? VoiceLibrary.usablePacks : []
+            let packs = VoiceLibrary.usablePacks(for: dubLanguage)
             let currentVoiceID = state.voiceIDs[dubLanguage.rawValue] ?? ""
 
             Menu {
@@ -1154,7 +1154,7 @@ struct FullscreenAssistantOrb: View {
     }
 
     private var defaultVoiceLabel: String {
-        if dubLanguage == .hi, let v = VoiceLibrary.defaultNarrator {
+        if let v = VoiceLibrary.defaultVoice(for: dubLanguage) {
             let speakerName = v.0.speakers.first(where: { $0.sid == v.1 })?.name
                 ?? v.0.speakers.first?.name
                 ?? v.0.name

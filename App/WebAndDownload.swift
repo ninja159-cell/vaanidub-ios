@@ -444,7 +444,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         self.appState = state
         target = state.target
         ocrLanguage = state.ocrLanguage
-        if state.target == .hi { VoiceLibrary.warmUp(state.voiceIDs["hi"]) }
+        VoiceLibrary.warmUp(state.voiceIDs[state.target.rawValue], for: state.target)
         hinglish = state.hinglish
         muteWhileSpeaking = state.ytMuteWhileSpeaking
         engine.language = target
@@ -462,7 +462,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
     func start() {
         guard !active else { return }
         try? AVAudioSessionHelper.activate()
-        if target == .hi { VoiceLibrary.warmUp(appState?.voiceIDs["hi"]) }
+        VoiceLibrary.warmUp(appState?.voiceIDs[target.rawValue], for: target)
         active = true
         warning = nil
         seenCueKeys.removeAll()
@@ -574,7 +574,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
 
     func selectVoice(_ voiceID: String) {
         appState?.voiceIDs[target.rawValue] = voiceID
-        if target == .hi { VoiceLibrary.warmUp(voiceID) }
+        VoiceLibrary.warmUp(voiceID, for: target)
         engine.preferredVoiceID = voiceID.isEmpty ? nil : voiceID
     }
 
@@ -601,7 +601,7 @@ final class WebLiveDubSession: ObservableObject, DubPlayback {
         guard newLang != target else { return }
         appState?.target = newLang
         target = newLang
-        if newLang == .hi { VoiceLibrary.warmUp(appState?.voiceIDs["hi"]) }
+        VoiceLibrary.warmUp(appState?.voiceIDs[newLang.rawValue], for: newLang)
         engine.stop()
         engine.setLines([])
         engine.language = newLang

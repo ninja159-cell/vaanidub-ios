@@ -188,7 +188,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
     private func configureEngine(state: AppState) {
         target = state.target
         ocrLanguage = state.ocrLanguage
-        if state.target == .hi { VoiceLibrary.warmUp(state.voiceIDs["hi"]) }
+        VoiceLibrary.warmUp(state.voiceIDs[state.target.rawValue], for: state.target)
         engine.language = state.target
         engine.voiceMode = state.voiceMode
         engine.originalLevel = Float(state.origVolume)
@@ -278,7 +278,7 @@ final class LocalDubSession: ObservableObject, DubPlayback {
 
     func selectVoice(_ voiceID: String, state: AppState) {
         state.voiceIDs[state.target.rawValue] = voiceID
-        if state.target == .hi { VoiceLibrary.warmUp(voiceID) }
+        VoiceLibrary.warmUp(voiceID, for: state.target)
         engine.preferredVoiceID = voiceID.isEmpty ? nil : voiceID
     }
 

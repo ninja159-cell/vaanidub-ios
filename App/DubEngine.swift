@@ -1094,11 +1094,11 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func chooseVoice(for line: DubLine) -> Voice {
         let all = systemVoices()
-        let packsOK = language == .hi && VoiceLibrary.hasHindiVoices
+        let packsOK = VoiceLibrary.hasVoices(for: language)
         let preferredSystem = preferredVoiceID.flatMap { id in all.first { $0.identifier == id } }
 
         if voiceMode == .perChar, let f0 = line.pitch {
-            if packsOK, let v = VoiceLibrary.forPitch(f0) { return .pack(v.0, v.1) }
+            if packsOK, let v = VoiceLibrary.forPitch(f0, lang: language) { return .pack(v.0, v.1) }
             let male = all.first { $0.gender == .male }
             let female = all.first { $0.gender == .female }
             let fallback = preferredSystem ?? female ?? male ?? all.first
@@ -1110,8 +1110,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             }
         }
         if packsOK {
-            if let v = VoiceLibrary.resolve(preferredVoiceID) { return .pack(v.0, v.1) }
-            if preferredSystem == nil, let v = VoiceLibrary.defaultNarrator { return .pack(v.0, v.1) }
+            if let v = VoiceLibrary.resolve(preferredVoiceID), v.0.language == language.rawValue { return .pack(v.0, v.1) }
+            if preferredSystem == nil, let v = VoiceLibrary.defaultVoice(for: language) { return .pack(v.0, v.1) }
         }
         return .system(preferredSystem ?? all.first, 1.0)
     }

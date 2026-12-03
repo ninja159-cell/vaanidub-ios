@@ -293,21 +293,21 @@ object OfficialVoiceCatalog {
             archiveName = "vits-piper-hi_IN-rohan-medium.tar.bz2",
             approxMb = 64,
         ),
-        // English Piper voices
+        // English Piper voices (the open-licence ones of VaaniDub for Windows: Joe CC0, Alba CC BY 4.0)
         VoiceCatalogEntry(
-            id = "en-lessac",
-            title = "Lessac (English · Female)",
-            subtitle = "Natural US English female (Piper)",
+            id = "en-joe",
+            title = "जो (अंग्रेज़ी · अमेरिकी आदमी)",
+            subtitle = "साफ़ अमेरिकी अंग्रेज़ी आवाज़ (Piper · CC0)",
             languages = setOf("en"),
-            archiveName = "vits-piper-en_US-lessac-medium.tar.bz2",
+            archiveName = "vits-piper-en_US-joe-medium.tar.bz2",
             approxMb = 64,
         ),
         VoiceCatalogEntry(
-            id = "en-ryan",
-            title = "Ryan (English · Male)",
-            subtitle = "Natural US English male (Piper)",
+            id = "en-alba",
+            title = "एल्बा (अंग्रेज़ी · ब्रिटिश औरत)",
+            subtitle = "प्राकृतिक ब्रिटिश अंग्रेज़ी आवाज़ (Piper · CC BY 4.0)",
             languages = setOf("en"),
-            archiveName = "vits-piper-en_US-ryan-medium.tar.bz2",
+            archiveName = "vits-piper-en_GB-alba-medium.tar.bz2",
             approxMb = 64,
         ),
         // Other languages from the Windows catalog
@@ -428,6 +428,8 @@ class VoicePack(
             "rohan" -> listOf("रोहन · असली आदमी की आवाज़")
             "pratham" -> listOf("प्रथम · असली आदमी की आवाज़")
             "priyamvada" -> listOf("प्रियम्वदा · महिला आवाज़")
+            "en-joe" -> listOf("जो · अंग्रेज़ी (अमेरिकी आदमी)")
+            "en-alba" -> listOf("एल्बा · अंग्रेज़ी (ब्रिटिश औरत)")
             "en-lessac" -> listOf("Lessac · English Female")
             "en-ryan" -> listOf("Ryan · English Male")
             "zh-huayan" -> listOf("Huayan · 中文")
@@ -445,8 +447,9 @@ class VoicePack(
                     Speaker("pack:$name:$KOKORO_HM_PSI", KOKORO_HM_PSI, "कोकोरो · हिंदी (आदमी, जवान)", "hi"),
                     Speaker("pack:$name:$KOKORO_HF_ALPHA", KOKORO_HF_ALPHA, "कोकोरो · हिंदी (औरत)", "hi"),
                     Speaker("pack:$name:$KOKORO_HF_BETA", KOKORO_HF_BETA, "कोकोरो · हिंदी (औरत 2)", "hi"),
-                    Speaker("pack:$name:$KOKORO_AF_HEART", KOKORO_AF_HEART, "Kokoro · English (Female)", "en"),
-                    Speaker("pack:$name:$KOKORO_AM_MICHAEL", KOKORO_AM_MICHAEL, "Kokoro · English (Male)", "en"),
+                    Speaker("pack:$name:$KOKORO_AF_HEART", KOKORO_AF_HEART, "हार्ट · अंग्रेज़ी (अमेरिकी औरत)", "en"),
+                    Speaker("pack:$name:$KOKORO_AM_MICHAEL", KOKORO_AM_MICHAEL, "माइकल · अंग्रेज़ी (अमेरिकी आदमी)", "en"),
+                    Speaker("pack:$name:21", 21, "एम्मा · अंग्रेज़ी (ब्रिटिश औरत)", "en"),
                     Speaker("pack:$name:$KOKORO_JF_ALPHA", KOKORO_JF_ALPHA, "Kokoro · 日本語 (Female)", "ja"),
                     Speaker("pack:$name:$KOKORO_JM_KUMO", KOKORO_JM_KUMO, "Kokoro · 日本語 (Male)", "ja"),
                     Speaker("pack:$name:$KOKORO_ZF_XIAOXIAO", KOKORO_ZF_XIAOXIAO, "Kokoro · 中文 (Female)", "zh"),
@@ -578,7 +581,7 @@ class VoicePack(
 
 object VoiceLibrary {
     private val narratorOrderHi = listOf("vaani", "vaanidub", "pratham", "rohan", "priyamvada", "kokoro")
-    private val narratorOrderEn = listOf("en-lessac", "en-ryan", "kokoro")
+    private val narratorOrderEn = listOf("en-joe", "en-alba", "kokoro")
     private val narratorOrderZh = listOf("zh-huayan", "kokoro")
     private val narratorOrderJa = listOf("kokoro")
     @Volatile private var cache: List<VoicePack>? = null
@@ -692,9 +695,9 @@ object VoiceLibrary {
         }
         if (lang == DubLanguage.EN) {
             return if (f0 < 165) {
-                p("en-ryan")?.let { it to 0 } ?: p("kokoro")?.let { it to VoicePack.KOKORO_AM_MICHAEL }
+                p("en-joe")?.let { it to 0 } ?: p("kokoro")?.let { it to VoicePack.KOKORO_AM_MICHAEL }
             } else {
-                p("en-lessac")?.let { it to 0 } ?: p("kokoro")?.let { it to VoicePack.KOKORO_AF_HEART }
+                p("en-alba")?.let { it to 0 } ?: p("kokoro")?.let { it to VoicePack.KOKORO_AF_HEART }
             }
         }
         if (lang == DubLanguage.JA) {

@@ -100,7 +100,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
         appState = state
         target = state.target
         ocrLanguage = state.ocrLanguage
-        if state.target == .hi { VoiceLibrary.warmUp(state.voiceIDs["hi"]) }
+        VoiceLibrary.warmUp(state.voiceIDs[state.target.rawValue], for: state.target)
         hinglish = state.hinglish
         muteWhileSpeaking = state.ytMuteWhileSpeaking
         engine.language = state.target
@@ -273,7 +273,7 @@ final class YouTubeDubSession: NSObject, ObservableObject, DubPlayback, WKScript
 
     func selectVoice(_ voiceID: String, state: AppState) {
         state.voiceIDs[state.target.rawValue] = voiceID
-        if state.target == .hi { VoiceLibrary.warmUp(voiceID) }
+        VoiceLibrary.warmUp(voiceID, for: state.target)
         engine.preferredVoiceID = voiceID.isEmpty ? nil : voiceID
     }
 

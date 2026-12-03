@@ -281,9 +281,15 @@ fun HomeScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     DubLanguage.entries.forEach { l -> LanguageChip(l.hindiName, prefs.target == l) { prefs.changeTarget(l) } }
                 }
-                if (prefs.target == DubLanguage.HI) {
+                val voicePair = when (prefs.target) {
+                    DubLanguage.HI -> listOf("pratham" to "प्रथम • पुरुष", "priyamvada" to "प्रियंवदा • महिला")
+                    // the English voices of VaaniDub for Windows (open licences)
+                    DubLanguage.EN -> listOf("en-joe" to "जो • अमेरिकी आदमी", "en-alba" to "एल्बा • ब्रिटिश औरत")
+                    else -> emptyList()
+                }
+                if (voicePair.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        listOf("pratham" to "प्रथम • पुरुष", "priyamvada" to "प्रियंवदा • महिला").forEach { (id, label) ->
+                        voicePair.forEach { (id, label) ->
                             VoiceCard(packId = id, label = label, prefs = prefs, download = voiceDownloads[id], modifier = Modifier.weight(1f))
                         }
                     }
@@ -985,13 +991,15 @@ private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: Voi
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val entry = remember(packId) { OfficialVoiceCatalog.byId(packId) }
+    // the language this voice speaks (Hindi packs, English packs…)
+    val lang = remember(entry) { DubLanguage.entries.firstOrNull { entry?.languages?.contains(it.code) == true } ?: DubLanguage.HI }
     var installed by remember(packId) { mutableStateOf(false) }
     LaunchedEffect(packId, prefs.voiceVersion, download) {
         installed = withContext(Dispatchers.IO) { VoiceLibrary.isInstalled(context, packId) }
     }
     val player = remember { PcmPlayer() }
     var previewing by remember { mutableStateOf(false) }
-    val chosen = prefs.voiceId(DubLanguage.HI).contains(packId)
+    val chosen = prefs.voiceId(lang).contains(packId)
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Column(
         modifier
@@ -1006,10 +1014,11 @@ private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: Voi
                 }
                 scope.launch {
                     val pack = withContext(Dispatchers.IO) { VoiceLibrary.packs(context).firstOrNull { it.name == packId } }
-                    val spk = pack?.speakersFor(DubLanguage.HI)?.firstOrNull() ?: return@launch
-                    prefs.setVoiceId(DubLanguage.HI, spk.id)
+                    val spk = pack?.speakersFor(lang)?.firstOrNull() ?: return@launch
+                    prefs.setVoiceId(lang, spk.id)
                     previewing = true
-                    val pcm = withContext(Dispatchers.IO) { pack.synthesize("नमस्ते दोस्तों, आज हम एक नई कहानी शुरू करते हैं।", spk.sid, 1f, "hi") }
+                    val sample = if (lang == DubLanguage.EN) "Hello friends, today we begin a new story." else "नमस्ते दोस्तों, आज हम एक नई कहानी शुरू करते हैं।"
+                    val pcm = withContext(Dispatchers.IO) { pack.synthesize(sample, spk.sid, 1f, lang.code) }
                     if (pcm != null) player.play(pcm.first, pcm.second) { previewing = false } else previewing = false
                 }
             }
@@ -1021,7 +1030,7 @@ private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: Voi
             LiveWaveform(active = previewing, modifier = Modifier.fillMaxWidth().height(26.dp), color = VdTokens.Cyan, restColor = VdTokens.Blue.copy(alpha = 0.6f))
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("(${entry?.approxMb ?: 64} MB)", style = MaterialTheme.typography.bodyMedium, color = VdTokens.TextSecondary, modifier = Modifier.weight(1f))
+                Text("(${entry?.approxMb ?: 64} एमबी)", style = MaterialTheme.typography.bodyMedium, color = VdTokens.TextSecondary, modifier = Modifier.weight(1f))
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(34.dp)) {
                     if (download != null) {
                         if (download.progress >= 0f) {

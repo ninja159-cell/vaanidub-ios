@@ -75,7 +75,7 @@ struct SettingsView: View {
 
                 Section {
                     let voices = VoiceCatalog.voices(for: state.target)
-                    let packs = state.target == .hi ? VoiceLibrary.usablePacks : []
+                    let packs = VoiceLibrary.usablePacks(for: state.target)
                     Picker("आवाज़", selection: Binding(
                         get: { state.voiceIDs[state.target.rawValue] ?? "" },
                         set: { state.voiceIDs[state.target.rawValue] = $0 })) {
@@ -97,7 +97,7 @@ struct SettingsView: View {
                     }
                     .listRowBackground(Theme.card)
 
-                    if state.target == .hi && VoiceLibrary.packs.contains(where: { $0.crashedBefore }) {
+                    if VoiceLibrary.packs.contains(where: { $0.crashedBefore }) {
                         Button("बंद हुई आवाज़ें फिर से आज़माएँ") {
                             VoiceLibrary.packs.forEach { $0.resetCrashFlag() }
                         }
@@ -110,6 +110,9 @@ struct SettingsView: View {
                         Text(VoiceLibrary.hasHindiVoices
                              ? "रोहन, प्रथम और कोकोरो न्यूरल आवाज़ें 40 सेकंड आगे से प्री-सिंथेसाइज़ होती हैं ताकि हर लाइन समय पर बोले।"
                              : "फोन वाली आवाज़ें इस ऐप में नहीं लगीं — iPhone की आवाज़ इस्तेमाल हो रही है।")
+                            .lineSpacing(2)
+                    } else if state.target == .en && VoiceLibrary.hasVoices(for: .en) {
+                        Text("अंग्रेज़ी की ऑफ़लाइन आवाज़ें (हार्ट, माइकल, एम्मा, जो, एल्बा) — वही जो वाणीडब के Windows ऐप में हैं।")
                             .lineSpacing(2)
                     } else {
                         Text("और अच्छी आवाज़ें: iPhone Settings → Accessibility → Spoken Content → Voices → \(state.target.hindiName) → “Enhanced/Premium” आवाज़ डाउनलोड करें।")
@@ -178,7 +181,7 @@ struct SettingsView: View {
     }
 
     private var defaultLabel: String {
-        if state.target == .hi, let v = VoiceLibrary.defaultNarrator {
+        if let v = VoiceLibrary.defaultVoice(for: state.target) {
             let speakerName = v.0.speakers.first(where: { $0.sid == v.1 })?.name
                 ?? v.0.speakers.first?.name
                 ?? v.0.name
@@ -198,8 +201,8 @@ struct SettingsView: View {
         let id = state.voiceIDs[state.target.rawValue] ?? ""
         previewSynth.stopSpeaking(at: .immediate)
         previewPCM.stop()
-        let packVoice: (VoicePack, Int)? = state.target == .hi
-            ? (VoiceLibrary.resolve(id) ?? (id.isEmpty ? VoiceLibrary.defaultNarrator : nil)) : nil
+        let packVoice: (VoicePack, Int)? = VoiceLibrary.hasVoices(for: state.target)
+            ? (VoiceLibrary.resolve(id) ?? (id.isEmpty ? VoiceLibrary.defaultVoice(for: state.target) : nil)) : nil
         if let pv = packVoice {
             Task { @MainActor in
                 if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1) {
