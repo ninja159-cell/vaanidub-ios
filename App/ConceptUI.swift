@@ -1,4 +1,5 @@
 import ImageIO
+import QuartzCore
 import SwiftUI
 
 // The owner's concept look: navy background, frosted-glass cards with a thin blue-grey rim,
@@ -149,7 +150,7 @@ struct OnDevicePill: View {
                 Circle().fill(Theme.green).frame(width: 8, height: 8)
                     .shadow(color: Theme.green.opacity(0.8), radius: 4)
             }
-            Text("ऑन-डिवाइस AI")
+            Text("फ़ोन में ही अनुवाद")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(Theme.text)
                 .lineLimit(1)
@@ -288,98 +289,120 @@ struct ConceptTabBar: View {
 
 // MARK: - 3D prism hero (v2: real Blender glass prism)
 
-/// The glass prism is a real Blender render: 96 frames of a seamless 180° turn (448 px WebP
-/// with alpha, ~1.7 MB in the "prism" folder). Only the frame being shown is decoded, on a
-/// background queue, so the phone keeps ~1–2 decoded frames in memory and the main thread only
-/// draws. Everything else is drawn live: coloured words fly in from the left and vanish into
-/// the prism with a flash; Hindi words come out on the right and sink into water-drop ripples.
-final class PrismFrameStore {
-    /// One store for the whole app (the hero view struct is recreated often).
-    static let shared = PrismFrameStore()
-    static let frameCount = 96
-    static let fps: CGFloat = 24
+/// The glass prism is drawn live by a Metal shader (Prism.metal: the "A" ring ray traced with
+/// refraction, internal bounces and rainbow dispersion), so it can be turned any way by touch.
+/// It idles with a slow spin; drag turns it left/right and up/down, all the way round, around
+/// its own centre; a flick keeps spinning and then it eases back upright. A tap gives it a spin.
+final class PrismSpin {
+    static let idleSpeed = 0.55
+    private(set) var yaw = -0.35
+    private(set) var pitch = 0.0
+    private var yawVel = PrismSpin.idleSpeed
+    private var pitchVel = 0.0
+    private var last = 0.0
+    private(set) var dragging = false
+    private var lastDrag = CGSize.zero
+    private var lastDragTime = 0.0
+    private var moved = false
 
-    private let urls: [URL]
-    private let queue = DispatchQueue(label: "vaanidub.prism.decode", qos: .userInitiated)
-    private let lock = NSLock()
-    private var current: CGImage?
-    private var shown = -1
-    private var inFlight = false
-
-    init() {
-        let base = Bundle.main.url(forResource: "prism", withExtension: nil)
-        urls = (0..<Self.frameCount).compactMap { i in
-            base?.appendingPathComponent(String(format: "prism_%02d.webp", i))
-        }
-        current = urls.count > 12 ? Self.decode(urls[12]) : nil   // never start empty
-        shown = 12
+    func step(_ t: Double) {
+        let dt = min(0.05, max(0, t - last))
+        last = t
+        guard !dragging else { return }
+        yaw += yawVel * dt
+        yawVel += (Self.idleSpeed - yawVel) * (1 - exp(-1.1 * dt))
+        let upright = (pitch / (2 * .pi)).rounded() * 2 * .pi
+        pitchVel += (-16 * (pitch - upright) - 6.5 * pitchVel) * dt
+        pitch += pitchVel * dt
     }
 
-    var image: CGImage? {
-        lock.lock(); defer { lock.unlock() }
-        return current
+    func dragChanged(_ translation: CGSize, width: CGFloat) {
+        let now = CACurrentMediaTime()
+        if !dragging { dragging = true; moved = false; lastDrag = .zero; lastDragTime = now; yawVel = 0; pitchVel = 0 }
+        let k = Double.pi / Double(max(120, width * 0.55))
+        let dx = Double(translation.width - lastDrag.width), dy = Double(translation.height - lastDrag.height)
+        if abs(translation.width) + abs(translation.height) > 6 { moved = true }
+        yaw += dx * k
+        pitch += dy * k
+        let dt = max(0.008, now - lastDragTime)
+        yawVel = yawVel * 0.4 + 0.6 * (dx * k / dt)
+        pitchVel = pitchVel * 0.4 + 0.6 * (dy * k / dt)
+        lastDrag = translation
+        lastDragTime = now
     }
 
-    /// Ask for frame `i`; returns at once, the decoded frame appears a few ms later.
-    func request(_ i: Int) {
-        lock.lock()
-        guard i != shown, !inFlight, i >= 0, i < urls.count else { lock.unlock(); return }
-        inFlight = true
-        lock.unlock()
-        let url = urls[i]
-        queue.async { [weak self] in
-            let img = Self.decode(url)
-            guard let self else { return }
-            self.lock.lock()
-            if let img { self.current = img; self.shown = i }
-            self.inFlight = false
-            self.lock.unlock()
-        }
+    func dragEnded() {
+        dragging = false
+        if !moved { yawVel += 7 }      // a tap: give it a spin
+        yawVel = max(-14, min(14, yawVel))
+        pitchVel = max(-14, min(14, pitchVel))
+        last = CACurrentMediaTime()
     }
 
-    private static func decode(_ url: URL) -> CGImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    /// 18 floats for the shader: world->object then object->world rotation, column-major.
+    var shaderMatrix: [Float] {
+        let cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch)
+        // R = Rx(pitch) * Ry(yaw), object -> world, row-major
+        let r: [Double] = [cy, 0, sy,
+                           sp * sy, cp, -sp * cy,
+                           -cp * sy, sp, cp * cy]
+        let rowMajor = r.map(Float.init)
+        let colMajor = [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]].map(Float.init)
+        return rowMajor + colMajor   // rot = R^T (col-major of R^T == row-major of R), rotT = R
     }
 }
 
-/// Redrawn ~30 times a second only while on screen; a still picture with Reduce Motion or
-/// Low Power Mode. Drag on it to tilt the whole card in 3D.
+/// Redrawn ~30 times a second only while on screen (and while the prism is moving); a still
+/// picture with Reduce Motion or Low Power Mode.
 struct PrismHeroView: View {
     var sourceLabel: String
     var targetLabel: String
     var outGlyphs: [String] = ["अ", "हिं", "व", "नी", "दी", "भा"]
+    var onPickLanguage: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var onScreen = false
-    @State private var tilt: CGSize = .zero
-    private var frames: PrismFrameStore { .shared }
+    @State private var spin = PrismSpin()
+    @State private var width: CGFloat = 360
 
     private var still: Bool { reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !onScreen || still || scenePhase != .active)) { tl in
-                let t = still ? 0.5 : CGFloat(tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
+                let now = tl.date.timeIntervalSinceReferenceDate
+                let t = still ? 0.5 : CGFloat(now.truncatingRemainder(dividingBy: 3600))
                 Canvas { ctx, size in
-                    let idx = Int(floor(t * PrismFrameStore.fps)) % PrismFrameStore.frameCount
-                    frames.request(idx)
-                    PrismRenderer.draw(&ctx, size: size, t: t, frame: frames.image, outGlyphs: outGlyphs)
+                    if !still { spin.step(CACurrentMediaTime()) }
+                    PrismRenderer.draw(&ctx, size: size, t: t, rotation: spin.shaderMatrix, outGlyphs: outGlyphs)
                 }
             }
-            Text("\(sourceLabel) → \(targetLabel) • लाइव")
+            .background(GeometryReader { g in Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, w in width = w } })
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in spin.dragChanged(v.translation, width: width) }
+                    .onEnded { _ in spin.dragEnded() }
+            )
+            Button { onPickLanguage?() } label: {
+                HStack(spacing: 6) {
+                    Text("\(sourceLabel) → \(targetLabel)")
+                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold))
+                }
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Theme.text)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 6)
+                .padding(.vertical, 7)
                 .background(Color(hex: 0x0E1530, alpha: 0.82), in: Capsule())
                 .overlay(Capsule().strokeBorder(LinearGradient(colors: [Color(hex: 0x6E8BFF), Color(hex: 0xB98CFF), Color(hex: 0xFF8A9E)],
                                                                startPoint: .leading, endPoint: .trailing), lineWidth: 1.2))
                 .shadow(color: Color(hex: 0x6E8BFF, alpha: 0.4), radius: 8)
-                .padding(.bottom, 12)
+            }
+            .buttonStyle(PressScaleStyle())
+            .padding(.bottom, 10)
+            .accessibilityLabel("डब की भाषा: \(targetLabel)। बदलने के लिए दबाएँ")
         }
-        .frame(height: 214)
         .frame(maxWidth: .infinity)
         .background(
             RadialGradient(colors: [Color(hex: 0x1B2D63), Color(hex: 0x0E1834), Color(hex: 0x080E20)],
@@ -392,19 +415,10 @@ struct PrismHeroView: View {
                                              startPoint: .top, endPoint: .bottom), lineWidth: 1)
         )
         .shadow(color: Color(hex: 0x2F6BFF, alpha: 0.18), radius: 24, y: 10)
-        .rotation3DEffect(.degrees(Double(-tilt.height / 14)), axis: (x: 1, y: 0, z: 0), perspective: 0.6)
-        .rotation3DEffect(.degrees(Double(tilt.width / 12)), axis: (x: 0, y: 1, z: 0), perspective: 0.6)
-        .gesture(
-            DragGesture(minimumDistance: 4)
-                .onChanged { v in
-                    tilt = CGSize(width: max(-90, min(90, v.translation.width)), height: max(-70, min(70, v.translation.height)))
-                }
-                .onEnded { _ in withAnimation(.spring(response: 0.6, dampingFraction: 0.55)) { tilt = .zero } }
-        )
         .onAppear { onScreen = true }
         .onDisappear { onScreen = false }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(sourceLabel) से \(targetLabel) में लाइव डब")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(sourceLabel) से \(targetLabel) में डब — त्रिकोण को उँगली से घुमा सकते हैं")
     }
 }
 
@@ -419,7 +433,7 @@ private enum PrismRenderer {
     static func ease(_ p: CGFloat, _ e: CGFloat = 2.4) -> CGFloat { 1 - pow(1 - p, e) }
     static func clamp01(_ v: CGFloat) -> CGFloat { max(0, min(1, v)) }
 
-    static func draw(_ ctx: inout GraphicsContext, size: CGSize, t: CGFloat, frame: CGImage?, outGlyphs: [String]) {
+    static func draw(_ ctx: inout GraphicsContext, size: CGSize, t: CGFloat, rotation: [Float], outGlyphs: [String]) {
         let w = size.width, h = size.height, k = h / 214
         let cx = w * 0.5, cy = h * 0.43, s = h * 0.98
         let entry = CGPoint(x: cx - s * 0.07, y: cy + s * 0.10)
@@ -481,11 +495,11 @@ private enum PrismRenderer {
                  with: .radialGradient(Gradient(colors: [Color(hex: 0x4678FF, alpha: 0.30), Color(hex: 0x4678FF, alpha: 0)]),
                                        center: CGPoint(x: cx, y: cy), startRadius: 0, endRadius: gr))
 
-        // the Blender prism
-        if let frame {
-            let p = h * 0.80
-            ctx.draw(Image(decorative: frame, scale: 1), in: CGRect(x: cx - p / 2, y: cy + h * 0.018 - p / 2, width: p, height: p))
-        }
+        // the live glass prism (Metal shader); its square is 1.25x the old picture so any turn fits
+        let p = h * 0.80 * 1.25
+        let box = CGRect(x: cx - p / 2, y: cy + h * 0.018 - p / 2, width: p, height: p)
+        let prism = ShaderLibrary.vdPrismFill(.float2(box.origin), .float2(box.size), .floatArray(rotation))
+        add.fill(Path(box), with: .shader(prism))
 
         // words flying in and vanishing into the prism
         var pulse: CGFloat = 0

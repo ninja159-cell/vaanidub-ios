@@ -120,6 +120,7 @@ struct MyVideosView: View {
                     VStack(spacing: 18) {
                         emptyStateView
                         cameraRollAccessCard
+                        shareTip
                     }
                     .padding(18)
                 }
@@ -207,7 +208,7 @@ struct MyVideosView: View {
                         .frame(width: 44, height: 44)
                         .background(Theme.accent, in: Circle())
                 }
-                .accessibilityLabel("Add video")
+                .accessibilityLabel("वीडियो जोड़ें")
 
                 // Grid / List Toggle
                 Button {
@@ -219,7 +220,7 @@ struct MyVideosView: View {
                         .frame(width: 44, height: 44)
                         .background(Theme.card, in: Circle())
                 }
-                .accessibilityLabel(gridMode ? "List view" : "Grid view")
+                .accessibilityLabel(gridMode ? "सूची में देखें" : "ग्रिड में देखें")
             }
 
             if showLinkSheet {
@@ -376,8 +377,65 @@ struct MyVideosView: View {
 
     // MARK: - List Content (Native iOS Swipe-to-Delete & Swipe-to-Share)
 
+    // "देखना जारी रखें" (moved here from Home so Home fits one screen)
+    private var continueEntries: [(url: URL, entry: WatchProgressEntry)] {
+        searchText.isEmpty ? progressStore.continueWatching(from: files).map { ($0.url, $0.entry) } : []
+    }
+
+    private var continueStrip: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("देखना जारी रखें", systemImage: "play.circle.fill")
+                .font(.headline)
+                .foregroundStyle(.white)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(continueEntries.prefix(10)), id: \.url) { item in
+                        ContinueWatchingCard(
+                            url: item.url,
+                            entry: item.entry,
+                            onResume: { state.path.append(.local(item.url)) },
+                            onPlayFromStart: {
+                                WatchProgressStore.shared.remove(for: item.url)
+                                state.path.append(.local(item.url))
+                            },
+                            onRemoveProgress: { WatchProgressStore.shared.remove(for: item.url) },
+                            onDeleteFile: { deleteVideo(item.url) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var shareTip: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "square.and.arrow.down")
+                .font(.title3)
+                .foregroundStyle(Theme.accent)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("टेलीग्राम या फ़ाइल्स से सीधा खोलें")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text("किसी भी वीडियो फ़ाइल पर शेयर (⤴︎) दबाएँ और “VaaniDub में खोलें” चुनें — वीडियो अपने-आप खुलेगा और यहाँ सेव रहेगा।")
+                    .font(.caption)
+                    .lineSpacing(3)
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .vdGlass(18, fill: 0.04)
+    }
+
     private var listContent: some View {
         List {
+            if !continueEntries.isEmpty {
+                continueStrip
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 10, trailing: 18))
+            }
             if sortedFilteredFiles.isEmpty {
                 emptyStateView
                     .listRowBackground(Color.clear)
@@ -457,6 +515,11 @@ struct MyVideosView: View {
                 .textCase(nil)
                 .padding(.top, 8)
             }
+
+            shareTip
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 16, trailing: 18))
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -468,6 +531,7 @@ struct MyVideosView: View {
     private var gridContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if !continueEntries.isEmpty { continueStrip }
                 if sortedFilteredFiles.isEmpty {
                     emptyStateView
                 } else {

@@ -26,10 +26,6 @@ targets:
       - path: App/Resources/js
         buildPhase: resources
         type: folder
-      # Blender-rendered glass prism for the Home hero (96 WebP frames, seamless loop)
-      - path: App/Resources/prism
-        buildPhase: resources
-        type: folder
     dependencies:
       - package: ArgmaxOSS
         product: WhisperKit
