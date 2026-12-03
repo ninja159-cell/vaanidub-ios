@@ -1053,7 +1053,8 @@ private fun VoiceCard(packId: String, sid: Int?, label: String, prefs: Prefs, do
                 }
                 scope.launch {
                     val pack = withContext(Dispatchers.IO) { VoiceLibrary.packs(context).firstOrNull { it.name == packId } }
-                    val spk = (if (sid != null) pack?.speakers?.firstOrNull { it.sid == sid } else pack?.speakers?.firstOrNull()) ?: return@launch
+                    if (pack == null) return@launch
+                    val spk = (if (sid != null) pack.speakers.firstOrNull { it.sid == sid } else pack.speakers.firstOrNull()) ?: return@launch
                     prefs.setVoiceId(lang, spk.id)
                     previewing = true
                     val sample = if (lang == DubLanguage.EN) "Hello friends, today we begin a new story." else "नमस्ते दोस्तों, आज हम एक नई कहानी शुरू करते हैं।"
