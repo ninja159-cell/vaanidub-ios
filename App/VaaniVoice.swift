@@ -263,6 +263,41 @@ enum VoiceLibrary {
         return defaultVoice(for: .en)
     }
 
+    /// "pack:rohan:0" (or the older "vaani:3") -> (pack, sid)
+    static func resolve(_ id: String?) -> (VoicePack, Int)? {
+        guard let id else { return nil }
+        if id.hasPrefix("vaani:"), let sid = Int(id.dropFirst(6)), let p = pack("vaani") { return (p, sid) }
+        let parts = id.split(separator: ":")
+        guard parts.count == 3, parts[0] == "pack", let sid = Int(parts[2]), let p = pack(String(parts[1])) else { return nil }
+        return (p, sid)
+    }
+
+    /// The default Hindi storyteller: a real recorded man when available.
+    static var defaultNarrator: (VoicePack, Int)? {
+        for n in narratorOrder { if let p = pack(n) { return (p, p.speakers.first?.sid ?? 0) } }
+        return usablePacks.first.map { ($0, $0.speakers.first?.sid ?? 0) }
+    }
+
+    /// Per-character choice by pitch class (deep man, young man, woman, girl).
+    static func forPitch(_ f0: Double) -> (VoicePack, Int)? {
+        switch f0 {
+        case ..<110:
+            if let p = pack("rohan") { return (p, 0) }
+            if let p = pack("vaani") { return (p, 1) }
+            if let p = pack("pratham") { return (p, 0) }
+        case ..<165:
+            if let p = pack("pratham") { return (p, 0) }
+            if let p = pack("vaani") { return (p, 2) }
+            if let p = pack("rohan") { return (p, 0) }
+        case ..<260:
+            if let p = pack("vaani") { return (p, 3) }
+        default:
+            if let p = pack("vaani") { return (p, 4) }
+        }
+        return nil
+    }
+
+
     static func warmUp(_ id: String?, for lang: DubLanguage = .hi) {
         // a chosen iPhone voice: nothing to load
         if let id, !id.isEmpty, resolve(id) == nil { return }
