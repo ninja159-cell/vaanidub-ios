@@ -921,7 +921,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 job.line.text,
                 sid: job.sid,
                 speed: Float(factor),
-                urgent: job.urgent
+                urgent: job.urgent,
+                lang: language.rawValue
             )
             guard let self, gen == self.synthGen, !Task.isCancelled else { return }
             self.inFlightID = nil
@@ -1013,7 +1014,7 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                     }
                 } else {
                     if self.inFlightID != nil { self.cancelPrefetch() }
-                    if let res = await pack.synthesizeWithMetrics(line.text, sid: sid, speed: Float(factor), urgent: true) {
+                    if let res = await pack.synthesizeWithMetrics(line.text, sid: sid, speed: Float(factor), urgent: true, lang: language.rawValue) {
                         let charCount = max(1, line.text.count)
                         let spc = res.computeSeconds / Double(charCount)
                         self.secPerChar = self.secPerChar.map { $0 * 0.6 + spc * 0.4 } ?? spc
@@ -1097,6 +1098,9 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         let packsOK = VoiceLibrary.hasVoices(for: language)
         let preferredSystem = preferredVoiceID.flatMap { id in all.first { $0.identifier == id } }
 
+        // a voice the user picked always speaks (in the chosen language); "अपने-आप" lets pitch decide
+        if let v = VoiceLibrary.resolve(preferredVoiceID) { return .pack(v.0, v.1) }
+
         if voiceMode == .perChar, let f0 = line.pitch {
             if packsOK, let v = VoiceLibrary.forPitch(f0, lang: language) { return .pack(v.0, v.1) }
             let male = all.first { $0.gender == .male }
@@ -1110,7 +1114,8 @@ final class DubEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             }
         }
         if packsOK {
-            if let v = VoiceLibrary.resolve(preferredVoiceID), v.0.language == language.rawValue { return .pack(v.0, v.1) }
+            // the chosen voice speaks the chosen language, whatever language the voice itself is
+            if let v = VoiceLibrary.resolve(preferredVoiceID) { return .pack(v.0, v.1) }
             if preferredSystem == nil, let v = VoiceLibrary.defaultVoice(for: language) { return .pack(v.0, v.1) }
         }
         return .system(preferredSystem ?? all.first, 1.0)

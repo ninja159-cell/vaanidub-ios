@@ -432,11 +432,11 @@ fun FullscreenAssistantOrb(
     var voiceOptions by remember { mutableStateOf<List<Pair<String, String>>>(listOf("" to "अपने आप (सबसे अच्छी)")) }
     LaunchedEffect(targetLang, prefs.voiceVersion) {
         voiceOptions = withContext(Dispatchers.IO) {
-            val packs = VoiceLibrary.usablePacks(context, targetLang)
+            val packs = VoiceLibrary.choicePacks(context, targetLang)
             val sysVoices = SystemTts.voices(targetLang)
             buildList {
                 add("" to "अपने आप (सबसे अच्छी)")
-                packs.forEach { p -> p.speakersFor(targetLang).forEach { sp -> add(sp.id to sp.title) } }
+                packs.forEach { p -> VoiceLibrary.choiceSpeakers(p, targetLang).forEach { sp -> add(sp.id to sp.title) } }
                 sysVoices.forEach { v -> add("sys:${v.name}" to SystemTts.label(v)) }
             }
         }

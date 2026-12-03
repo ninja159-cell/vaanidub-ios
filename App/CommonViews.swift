@@ -963,7 +963,7 @@ struct FullscreenAssistantOrb: View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader("आवाज़ (Voice)")
             let voices = cachedVoices
-            let packs = VoiceLibrary.usablePacks(for: dubLanguage)
+            let packs = VoiceLibrary.hasVoices(for: dubLanguage) ? VoiceLibrary.allUsablePacks : []
             let currentVoiceID = state.voiceIDs[dubLanguage.rawValue] ?? ""
 
             Menu {

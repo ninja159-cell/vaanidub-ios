@@ -632,6 +632,17 @@ object VoiceLibrary {
     fun usablePacks(context: Context, lang: DubLanguage): List<VoicePack> =
         packs(context).filter { it.usable && it.supports(lang) }
 
+    /** Offline voices can read Hindi and English text, so for those two any voice may be chosen. */
+    fun crossLanguage(lang: DubLanguage) = lang == DubLanguage.HI || lang == DubLanguage.EN
+
+    /** The speakers offered for a dub in [lang] (who speaks, separate from what language is spoken). */
+    fun choiceSpeakers(p: VoicePack, lang: DubLanguage): List<VoicePack.Speaker> =
+        if (crossLanguage(lang)) p.speakers.filter { it.langCode == "hi" || it.langCode == "en" || it.langCode == "*" }
+        else p.speakersFor(lang)
+
+    fun choicePacks(context: Context, lang: DubLanguage): List<VoicePack> =
+        packs(context).filter { it.usable && choiceSpeakers(it, lang).isNotEmpty() }
+
     fun hasHindiPacks(context: Context): Boolean = usablePacks(context, DubLanguage.HI).isNotEmpty()
 
     @Synchronized

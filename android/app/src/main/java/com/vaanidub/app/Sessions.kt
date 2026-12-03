@@ -98,10 +98,10 @@ abstract class DubSession(val context: Context, val prefs: Prefs) : DubPlayback 
         engine.timingOffset = prefs.dubOffset.toDouble()
         engine.userSpeed = userSpeed.value
         engine.dubEnabled = dubEnabled.value
-        if (VoiceLibrary.usablePacks(context, prefs.target).isNotEmpty()) {
-            (VoiceLibrary.resolve(context, engine.voiceId) ?: VoiceLibrary.defaultNarrator(context, prefs.target))
-                ?.first?.warmUp(prefs.target.code)
-        }
+        // warm the chosen voice in the chosen LANGUAGE (an English voice can read a Hindi dub)
+        (VoiceLibrary.resolve(context, engine.voiceId)
+            ?: if (VoiceLibrary.usablePacks(context, prefs.target).isNotEmpty()) VoiceLibrary.defaultNarrator(context, prefs.target) else null)
+            ?.first?.warmUp(prefs.target.code)
     }
 
     open fun toggleDub(enabled: Boolean) {

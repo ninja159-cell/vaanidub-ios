@@ -332,12 +332,30 @@ class Prefs(context: Context) {
     }
     fun dismissVoiceCard() { voiceCardDismissed = true; sp.edit().putBoolean("voiceCardDismissed", true).apply() }
 
-    /** Chosen voice per language: "" = automatic, "pack:<name>:<sid>" or "sys:<voice name>" */
-    fun voiceId(lang: DubLanguage): String = sp.getString("voice.${lang.code}", "") ?: ""
+    /**
+     * Chosen voice. The language (what is said) and the voice (who says it) are separate: an
+     * offline voice ("pack:<name>:<sid>") is ONE choice for Hindi and English dubs alike, so a
+     * Hindi dub can be spoken by an English voice and the other way round. Phone (system) voices
+     * stay per language ("sys:<voice name>", "" = automatic).
+     */
+    fun voiceId(lang: DubLanguage): String {
+        val audio = sp.getString("voice.audio", "") ?: ""
+        if (audio.isNotEmpty() && crossLanguageOk(lang)) return audio
+        return sp.getString("voice.${lang.code}", "") ?: ""
+    }
     fun setVoiceId(lang: DubLanguage, id: String) {
-        sp.edit().putString("voice.${lang.code}", id).apply()
+        val e = sp.edit()
+        if (id.startsWith("pack:")) {
+            e.putString("voice.audio", id)
+        } else {
+            if (crossLanguageOk(lang)) e.putString("voice.audio", "")
+            e.putString("voice.${lang.code}", id)
+        }
+        e.apply()
         voiceVersion++
     }
+    /** Offline voices can read Hindi and English text (tested), not Japanese/Chinese. */
+    private fun crossLanguageOk(lang: DubLanguage) = lang == DubLanguage.HI || lang == DubLanguage.EN
     fun bumpVoiceVersion() { voiceVersion++ }
     fun bumpLibraryVersion() { libraryVersion++ }
 

@@ -64,7 +64,7 @@ fun SettingsScreen(prefs: Prefs) {
 
     LaunchedEffect(lang, prefs.voiceVersion, voiceDownloads.size, prefs.model) {
         val snapshot = withContext(Dispatchers.IO) {
-            val usable = VoiceLibrary.usablePacks(context, lang)
+            val usable = VoiceLibrary.choicePacks(context, lang)
             val allPacks = VoiceLibrary.packs(context)
             val custom = allPacks.filter { OfficialVoiceCatalog.byId(it.name) == null }
             val installedMap = buildMap {
@@ -188,7 +188,7 @@ fun SettingsScreen(prefs: Prefs) {
             }
             voiceOption("", "अपने आप (सबसे अच्छी)")
             installedPacks.forEach { p ->
-                p.speakersFor(lang).forEach { sp -> voiceOption(sp.id, sp.title) }
+                VoiceLibrary.choiceSpeakers(p, lang).forEach { sp -> voiceOption(sp.id, sp.title) }
             }
             sysVoices.forEach { v -> voiceOption("sys:${v.name}", SystemTts.label(v)) }
 

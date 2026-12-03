@@ -31,12 +31,18 @@ final class VoicePack: @unchecked Sendable {
     let dataDir: URL
     let model: URL
     let speakers: [Speaker]
-    /// Language this pack speaks: "en" for English packs ("en-…", "kokoro-en"), else "hi".
+    /// Language of the pack's own voice: "en" for English Piper packs ("en-…"), "multi" for
+    /// Kokoro (Hindi + English speakers, any of them can read either language), else "hi".
+    /// Every pack can read Hindi and English text (tested), so the dub language and the voice
+    /// are chosen separately.
     let language: String
 
     private let queue: DispatchQueue
     private var tts: SherpaOnnxOfflineTtsWrapper?
     private var failed = false
+    /// Kokoro reads text by language: the engine is rebuilt when the dub language changes.
+    private var engineLang = ""
+    private var wantLang = "hi"
 
     init(name: String, dir: URL, dataDir: URL, model: URL) {
         self.name = name
@@ -44,7 +50,7 @@ final class VoicePack: @unchecked Sendable {
         self.dataDir = dataDir
         self.model = model
         self.queue = DispatchQueue(label: "voicepack.\(name)", qos: .userInitiated)
-        self.language = (name.hasPrefix("en-") || name == "kokoro-en") ? "en" : "hi"
+        self.language = name.hasPrefix("en-") ? "en" : (name == "kokoro" ? "multi" : "hi")
         self.speakers = VoicePack.speakerList(for: name).map {
             Speaker(id: "pack:\(name):\($0.sid)", sid: $0.sid, name: $0.name)
         }
@@ -59,18 +65,18 @@ final class VoicePack: @unchecked Sendable {
         case "rohan": return [(0, "रोहन · असली आदमी की आवाज़")]
         case "pratham": return [(0, "प्रथम · असली आदमी की आवाज़")]
         // Kokoro multi-lang v1.0 Hindi speakers, by their sid in the model's voices.bin.
+        // Kokoro (Apache-2.0): Hindi speakers + the English ones VaaniDub for Windows uses
+        // (af_heart 3, am_michael 16, bf_emma 21). Any of them reads Hindi or English.
         case "kokoro": return [(KokoroHindi.hmOmega, "कोकोरो · हिंदी (आदमी, गहरी)"),
                                (KokoroHindi.hmPsi, "कोकोरो · हिंदी (आदमी, जवान)"),
                                (KokoroHindi.hfAlpha, "कोकोरो · हिंदी (औरत)"),
-                               (KokoroHindi.hfBeta, "कोकोरो · हिंदी (औरत 2)")]
-        // The same Kokoro model speaking English (the voices VaaniDub for Windows uses):
-        // af_heart 3, am_michael 16, bf_emma 21 (Apache-2.0).
-        case "kokoro-en": return [(3, "हार्ट · अंग्रेज़ी (अमेरिकी औरत)"),
-                                  (16, "माइकल · अंग्रेज़ी (अमेरिकी आदमी)"),
-                                  (21, "एम्मा · अंग्रेज़ी (ब्रिटिश औरत)")]
+                               (KokoroHindi.hfBeta, "कोकोरो · हिंदी (औरत 2)"),
+                               (3, "हार्ट · अंग्रेज़ी आवाज़ (अमेरिकी औरत)"),
+                               (16, "माइकल · अंग्रेज़ी आवाज़ (अमेरिकी आदमी)"),
+                               (21, "एम्मा · अंग्रेज़ी आवाज़ (ब्रिटिश औरत)")]
         // Piper English voices with open licences (Joe: CC0, Alba: CC BY 4.0)
-        case "en-joe": return [(0, "जो · अंग्रेज़ी (अमेरिकी आदमी)")]
-        case "en-alba": return [(0, "एल्बा · अंग्रेज़ी (ब्रिटिश औरत)")]
+        case "en-joe": return [(0, "जो · अंग्रेज़ी आवाज़ (अमेरिकी आदमी)")]
+        case "en-alba": return [(0, "एल्बा · अंग्रेज़ी आवाज़ (ब्रिटिश औरत)")]
         default: return [(0, pack)]
         }
     }
@@ -85,6 +91,7 @@ final class VoicePack: @unchecked Sendable {
     func warmUp() { queue.async { _ = self.engine() } }
 
     private func engine() -> SherpaOnnxOfflineTtsWrapper? {
+        if isKokoro, tts != nil, engineLang != wantLang { tts = nil }   // language changed: rebuild
         if let tts { return tts }
         if failed || crashedBefore { return nil }
         let tokens = dir.appendingPathComponent("tokens.txt").path
@@ -98,7 +105,7 @@ final class VoicePack: @unchecked Sendable {
                 let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
                     model: self.model.path, voices: self.dir.appendingPathComponent("voices.bin").path,
                     tokens: tokens, dataDir: self.dataDir.path, lengthScale: 1.0, dictDir: "", lexicon: lexicon,
-                    lang: self.language == "en" ? "en-us" : "hi")
+                    lang: self.wantLang == "en" ? "en-us" : "hi")
                 return sherpaOnnxOfflineTtsModelConfig(kokoro: kokoro, numThreads: 2, debug: 0)
             } else {
                 // Lower noise than Piper's default = steadier, clearer words (less mumbling/skipping);
@@ -118,24 +125,26 @@ final class VoicePack: @unchecked Sendable {
             UserDefaults.standard.set(false, forKey: loadingKey)
             return nil
         }
-        _ = t.generate(text: language == "en" ? "Hello" : "नमस्ते", sid: 0, speed: 1) // first test sentence, still guarded
+        _ = t.generate(text: wantLang == "en" ? "Hello" : "नमस्ते", sid: 0, speed: 1) // first test sentence, still guarded
         UserDefaults.standard.set(false, forKey: loadingKey)
+        engineLang = wantLang
         tts = t
         return t
     }
 
     /// Speaks `text` with speaker `sid`; `speed` > 1 is faster. Returns mono samples + rate.
-    func synthesize(_ text: String, sid: Int, speed: Float) async -> (samples: [Float], sampleRate: Int)? {
-        guard let res = await synthesizeWithMetrics(text, sid: sid, speed: speed, urgent: true) else { return nil }
+    func synthesize(_ text: String, sid: Int, speed: Float, lang: String = "hi") async -> (samples: [Float], sampleRate: Int)? {
+        guard let res = await synthesizeWithMetrics(text, sid: sid, speed: speed, urgent: true, lang: lang) else { return nil }
         return (res.samples, res.sampleRate)
     }
 
     /// Synthesizes `text` and measures pure synthesis compute seconds (excluding model load) so
     /// DubEngine can estimate per-character synthesis cost (`secPerChar`) and prioritize urgent lines.
-    func synthesizeWithMetrics(_ text: String, sid: Int, speed: Float, urgent: Bool = false) async -> (samples: [Float], sampleRate: Int, computeSeconds: Double)? {
+    func synthesizeWithMetrics(_ text: String, sid: Int, speed: Float, urgent: Bool = false, lang: String = "hi") async -> (samples: [Float], sampleRate: Int, computeSeconds: Double)? {
         await withCheckedContinuation { cont in
             let qos: DispatchQoS = urgent ? .userInitiated : .utility
             queue.async(qos: qos) {
+                self.wantLang = (lang == "en") ? "en" : "hi"
                 guard let tts = self.engine() else { cont.resume(returning: nil); return }
                 let t0 = CFAbsoluteTimeGetCurrent()
                 var said = text
@@ -199,10 +208,7 @@ enum VoiceLibrary {
                 let name = dir.lastPathComponent.lowercased()
                 if out.contains(where: { $0.name == name }) { continue }
                 out.append(VoicePack(name: name, dir: dir, dataDir: data, model: model))
-                // the Kokoro model also speaks English: a second pack over the same files
-                if name == "kokoro", !out.contains(where: { $0.name == "kokoro-en" }) {
-                    out.append(VoicePack(name: "kokoro-en", dir: dir, dataDir: data, model: model))
-                }
+
             }
         }
         return out.sorted {
@@ -212,25 +218,38 @@ enum VoiceLibrary {
 
     static func pack(_ name: String) -> VoicePack? { packs.first { $0.name == name && $0.usable } }
 
-    /// Hindi packs (the original meaning of these three helpers).
-    static var usablePacks: [VoicePack] { packs.filter { $0.usable && $0.language == "hi" } }
+    /// Packs with a Hindi voice (Hindi Piper packs + Kokoro).
+    static var usablePacks: [VoicePack] { packs.filter { $0.usable && $0.language != "en" } }
     static var hasHindiVoices: Bool { !usablePacks.isEmpty }
 
-    /// Packs that speak `lang` (Hindi and English have offline voices; others use iPhone voices).
+    /// Every offline voice (Hindi and English) — any of them can speak a Hindi or English dub.
+    static var allUsablePacks: [VoicePack] {
+        let order = ["rohan", "pratham", "vaani", "kokoro", "en-joe", "en-alba"]
+        return packs.filter(\.usable).sorted { (order.firstIndex(of: $0.name) ?? 99) < (order.firstIndex(of: $1.name) ?? 99) }
+    }
+
+    /// Packs whose own voice is in `lang` (for "automatic" choices and voice lists).
     static func usablePacks(for lang: DubLanguage) -> [VoicePack] {
         switch lang {
         case .hi: return usablePacks
-        case .en: return englishOrder.compactMap { pack($0) }
+        case .en: return ["kokoro", "en-joe", "en-alba"].compactMap { pack($0) }
         default: return []
         }
     }
-    static func hasVoices(for lang: DubLanguage) -> Bool { !usablePacks(for: lang).isEmpty }
-    static let englishOrder = ["kokoro-en", "en-joe", "en-alba"]
+    /// True when offline voices can speak `lang` (Hindi and English).
+    static func hasVoices(for lang: DubLanguage) -> Bool { (lang == .hi || lang == .en) && !allUsablePacks.isEmpty }
 
-    /// The default offline voice for `lang`.
+    /// The automatic offline voice for `lang` (a voice of that language).
     static func defaultVoice(for lang: DubLanguage) -> (VoicePack, Int)? {
-        if lang == .hi { return defaultNarrator }
-        return usablePacks(for: lang).first.map { ($0, $0.speakers.first?.sid ?? 0) }
+        switch lang {
+        case .hi: return defaultNarrator
+        case .en:
+            if let k = pack("kokoro") { return (k, 3) }
+            if let p = pack("en-joe") { return (p, 0) }
+            if let p = pack("en-alba") { return (p, 0) }
+            return nil
+        default: return nil
+        }
     }
 
     /// Per-character choice for any language with packs.
@@ -238,44 +257,10 @@ enum VoiceLibrary {
         if lang == .hi { return forPitch(f0) }
         guard lang == .en else { return nil }
         let male = f0 < 165
-        if let k = pack("kokoro-en") { return (k, male ? 16 : (f0 < 260 ? 3 : 21)) }
+        if let k = pack("kokoro") { return (k, male ? 16 : (f0 < 260 ? 3 : 21)) }
         if male, let p = pack("en-joe") { return (p, 0) }
         if !male, let p = pack("en-alba") { return (p, 0) }
         return defaultVoice(for: .en)
-    }
-
-    /// "pack:rohan:0" (or the older "vaani:3") -> (pack, sid)
-    static func resolve(_ id: String?) -> (VoicePack, Int)? {
-        guard let id else { return nil }
-        if id.hasPrefix("vaani:"), let sid = Int(id.dropFirst(6)), let p = pack("vaani") { return (p, sid) }
-        let parts = id.split(separator: ":")
-        guard parts.count == 3, parts[0] == "pack", let sid = Int(parts[2]), let p = pack(String(parts[1])) else { return nil }
-        return (p, sid)
-    }
-
-    /// The default Hindi storyteller: a real recorded man when available.
-    static var defaultNarrator: (VoicePack, Int)? {
-        for n in narratorOrder { if let p = pack(n) { return (p, p.speakers.first?.sid ?? 0) } }
-        return usablePacks.first.map { ($0, $0.speakers.first?.sid ?? 0) }
-    }
-
-    /// Per-character choice by pitch class (deep man, young man, woman, girl).
-    static func forPitch(_ f0: Double) -> (VoicePack, Int)? {
-        switch f0 {
-        case ..<110:
-            if let p = pack("rohan") { return (p, 0) }
-            if let p = pack("vaani") { return (p, 1) }
-            if let p = pack("pratham") { return (p, 0) }
-        case ..<165:
-            if let p = pack("pratham") { return (p, 0) }
-            if let p = pack("vaani") { return (p, 2) }
-            if let p = pack("rohan") { return (p, 0) }
-        case ..<260:
-            if let p = pack("vaani") { return (p, 3) }
-        default:
-            if let p = pack("vaani") { return (p, 4) }
-        }
-        return nil
     }
 
     static func warmUp(_ id: String?, for lang: DubLanguage = .hi) {

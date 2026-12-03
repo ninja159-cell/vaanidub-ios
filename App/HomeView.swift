@@ -159,7 +159,7 @@ struct HomeView: View {
         .onTapGesture { linkFocused = false }
         .sheet(isPresented: $pickingLanguage) {
             languageSheet
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(Theme.deep)
         }
@@ -206,10 +206,10 @@ struct HomeView: View {
     /// Opened from the language button on the prism: which language the dub speaks, and its voice.
     private var languageSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("डब किस भाषा में सुनें?")
-                .font(.system(size: 22, weight: .bold))
+            Text("भाषा — डब किस भाषा में बोले")
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(Theme.text)
-            Text("वीडियो किसी भी भाषा में हो, आवाज़ इसी भाषा में डब होकर सुनाई देगी।")
+            Text("वीडियो किसी भी भाषा में हो, डब इसी भाषा में बोला जाएगा।")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.textSecondary)
             languageSection
@@ -363,35 +363,23 @@ struct HomeView: View {
         return n > 0 ? "\(max(1, Int((Double(n) / 1_048_576).rounded()))) एमबी" : "ऑफ़लाइन"
     }
 
+    /// Who speaks: every offline voice (Hindi and English ones) for a Hindi or English dub —
+    /// the voice and the language are separate choices. Japanese/Chinese use iPhone voices.
     private var voiceChoices: [VoiceChoice] {
-        if state.target == .hi {
-            var out: [VoiceChoice] = []
-            func add(_ pack: String, _ sid: Int, _ name: String, _ gender: String) {
-                guard out.count < 2, let p = VoiceLibrary.pack(pack), p.speakers.contains(where: { $0.sid == sid }) else { return }
-                let id = "pack:\(pack):\(sid)"
-                guard !out.contains(where: { $0.id == id }) else { return }
-                out.append(VoiceChoice(id: id, name: name, detail: "\(gender) • \(Self.sizeText(p.model))"))
+        if state.target == .hi || state.target == .en {
+            var out: [VoiceChoice] = [VoiceChoice(id: "", name: "अपने-आप", detail: "\(state.target.hindiName) की अपनी आवाज़")]
+            for p in VoiceLibrary.allUsablePacks {
+                for sp in p.speakers {
+                    let parts = sp.name.components(separatedBy: " · ")
+                    let name = parts.first ?? sp.name
+                    var detail = parts.count > 1 ? parts[1] : ""
+                    detail = detail.replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "")
+                    out.append(VoiceChoice(id: sp.id, name: name, detail: detail.isEmpty ? "ऑफ़लाइन" : detail))
+                }
             }
-            add("pratham", 0, "प्रथम", "पुरुष")
-            add("vaani", 3, "वाणी", "महिला")
-            add("rohan", 0, "रोहन", "पुरुष")
-            add("vaani", 0, "वाणी", "पुरुष")
-            if !out.isEmpty { return out }
+            if out.count > 1 { return out }
         }
-        if state.target == .en {
-            // the English voices of VaaniDub for Windows (Kokoro: Heart, Michael; Piper: Joe, Alba)
-            var out: [VoiceChoice] = []
-            func add(_ pack: String, _ sid: Int, _ name: String, _ detail: String) {
-                guard out.count < 2, let p = VoiceLibrary.pack(pack), p.speakers.contains(where: { $0.sid == sid }) else { return }
-                out.append(VoiceChoice(id: "pack:\(pack):\(sid)", name: name, detail: detail))
-            }
-            add("kokoro-en", 3, "हार्ट", "अमेरिकी औरत • ऑफ़लाइन")
-            add("kokoro-en", 16, "माइकल", "अमेरिकी आदमी • ऑफ़लाइन")
-            add("en-joe", 0, "जो", "अमेरिकी आदमी • ऑफ़लाइन")
-            add("en-alba", 0, "एल्बा", "ब्रिटिश औरत • ऑफ़लाइन")
-            if !out.isEmpty { return out }
-        }
-        return VoiceCatalog.voices(for: state.target).prefix(2).map { v in
+        return VoiceCatalog.voices(for: state.target).prefix(4).map { v in
             VoiceChoice(id: v.identifier, name: v.name,
                         detail: [VoiceCatalog.genderName(v), VoiceCatalog.qualityName(v)].filter { !$0.isEmpty }.joined(separator: " • "))
         }
@@ -399,9 +387,7 @@ struct HomeView: View {
 
     private func isSelectedVoice(_ id: String) -> Bool {
         let current = state.voiceIDs[state.target.rawValue] ?? ""
-        if !current.isEmpty { return current == id }
-        if let d = VoiceLibrary.defaultVoice(for: state.target) { return id == "pack:\(d.0.name):\(d.1)" }
-        return VoiceCatalog.voices(for: state.target).first?.identifier == id
+        return current == id      // "" = the "अपने-आप" card
     }
 
     private var languageSection: some View {
@@ -417,13 +403,26 @@ struct HomeView: View {
             }
             .scrollClipDisabled()
 
+            Text("आवाज़ — कौन बोले")
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(Theme.text)
+                .padding(.top, 6)
+            Text(state.target == .hi || state.target == .en
+                 ? "कोई भी आवाज़ चुनें — बोलेगी वही भाषा जो ऊपर चुनी है।"
+                 : "\(state.target.hindiName) के लिए फ़ोन की अपनी आवाज़ें।")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textSecondary)
             let cards = voiceChoices
             if !cards.isEmpty {
-                HStack(spacing: 10) {
-                    ForEach(cards) { v in
-                        voiceCard(v)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(cards) { v in
+                            voiceCard(v).frame(width: 168)
+                        }
                     }
+                    .padding(.vertical, 4)
                 }
+                .scrollClipDisabled()
             }
         }
     }
@@ -509,9 +508,10 @@ struct HomeView: View {
             .zh: "朋友们好，今天我们开始一个新的故事。",
         ]
         let text = samples[state.target] ?? ""
-        if let pv = VoiceLibrary.resolve(id) {
+        if let pv = VoiceLibrary.resolve(id) ?? (id.isEmpty ? VoiceLibrary.defaultVoice(for: state.target) : nil) {
+            let lang = state.target.rawValue
             Task { @MainActor in
-                if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1) {
+                if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1, lang: lang) {
                     _ = previewPCM.play(a.samples, sampleRate: a.sampleRate) {}
                 }
             }

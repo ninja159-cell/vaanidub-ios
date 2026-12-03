@@ -320,9 +320,16 @@ final class AppState: ObservableObject {
     @Published var showDubLag: Bool = (AppState.d.object(forKey: "showDubLag") as? Bool) ?? false {
         didSet { AppState.d.set(showDubLag, forKey: "showDubLag") }
     }
-    /// Chosen voice identifier per language ("" = automatic best voice)
-    @Published var voiceIDs: [String: String] = (AppState.d.dictionary(forKey: "voiceIDs") as? [String: String]) ?? [:] {
-        didSet { AppState.d.set(voiceIDs, forKey: "voiceIDs") }
+    /// Chosen voice. The language (what is said) and the voice (who says it) are separate: an
+    /// offline voice ("pack:…") is ONE choice for every language — a Hindi dub can be spoken by an
+    /// English voice and the other way round. iPhone voices stay per language ("" = automatic).
+    @Published var voiceIDs: VoiceChoices = VoiceChoices(
+        perLanguage: (AppState.d.dictionary(forKey: "voiceIDs") as? [String: String]) ?? [:],
+        audio: AppState.d.string(forKey: "audioVoiceID") ?? "") {
+        didSet {
+            AppState.d.set(voiceIDs.perLanguage, forKey: "voiceIDs")
+            AppState.d.set(voiceIDs.audio, forKey: "audioVoiceID")
+        }
     }
     /// On-screen OCR language setting ("OCR भाषा")
     @Published var ocrLanguage: OCRLanguageOption = OCRLanguageOption(rawValue: AppState.d.string(forKey: "ocrLanguage") ?? "") ?? .auto {
@@ -709,6 +716,33 @@ final class WatchProgressStore: ObservableObject {
         }
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
+
+/// Voice choices: `audio` = the offline voice used for every language ("" = none chosen);
+/// `perLanguage` = iPhone voices (or "" = automatic) per language code.
+struct VoiceChoices: Equatable {
+    var perLanguage: [String: String]
+    var audio: String
+
+    /// Offline voices only reach Hindi and English (the languages their models can read).
+    private static func crossLanguageOK(_ lang: String) -> Bool { lang == "hi" || lang == "en" }
+
+    subscript(_ lang: String) -> String? {
+        get {
+            if !audio.isEmpty, Self.crossLanguageOK(lang) { return audio }
+            return perLanguage[lang]
+        }
+        set {
+            let v = newValue ?? ""
+            if v.hasPrefix("pack:") {
+                audio = v
+            } else {
+                if Self.crossLanguageOK(lang) { audio = "" }
+                perLanguage[lang] = v
+            }
         }
     }
 }

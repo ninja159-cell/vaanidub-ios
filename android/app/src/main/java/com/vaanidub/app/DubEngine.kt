@@ -846,8 +846,12 @@ class DubEngine(private val context: Context) {
         val sys = SystemTts.voices(language)
         val preferredSys = voiceId.removePrefix("sys:").takeIf { voiceId.startsWith("sys:") }
             ?.let { n -> sys.firstOrNull { it.name == n } }
-        val packsOk = VoiceLibrary.usablePacks(context, language).isNotEmpty()
+        // the chosen voice speaks the chosen language, whatever language the voice itself is
+        val chosenPack = VoiceLibrary.resolve(context, voiceId)
+        val packsOk = VoiceLibrary.usablePacks(context, language).isNotEmpty() || chosenPack != null
         val f0 = line.pitch
+        // a voice the user picked always speaks; "अपने-आप" lets pitch pick man / woman per line
+        chosenPack?.let { return Choice.Pack(it.first, it.second) }
 
         if (voiceMode == VoiceMode.PER_CHAR && f0 != null) {
             if (packsOk) VoiceLibrary.forPitch(context, language, f0)?.let { return Choice.Pack(it.first, it.second) }
@@ -862,8 +866,7 @@ class DubEngine(private val context: Context) {
             }
         }
         if (packsOk) {
-            VoiceLibrary.resolve(context, voiceId)?.takeIf { it.first.supports(language) }
-                ?.let { return Choice.Pack(it.first, it.second) }
+            chosenPack?.let { return Choice.Pack(it.first, it.second) }
             if (preferredSys == null) {
                 VoiceLibrary.defaultNarrator(context, language)?.let { return Choice.Pack(it.first, it.second) }
             }

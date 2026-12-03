@@ -75,7 +75,7 @@ struct SettingsView: View {
 
                 Section {
                     let voices = VoiceCatalog.voices(for: state.target)
-                    let packs = VoiceLibrary.usablePacks(for: state.target)
+                    let packs = VoiceLibrary.hasVoices(for: state.target) ? VoiceLibrary.allUsablePacks : []
                     Picker("आवाज़", selection: Binding(
                         get: { state.voiceIDs[state.target.rawValue] ?? "" },
                         set: { state.voiceIDs[state.target.rawValue] = $0 })) {
@@ -205,7 +205,7 @@ struct SettingsView: View {
             ? (VoiceLibrary.resolve(id) ?? (id.isEmpty ? VoiceLibrary.defaultVoice(for: state.target) : nil)) : nil
         if let pv = packVoice {
             Task { @MainActor in
-                if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1) {
+                if let a = await pv.0.synthesize(text, sid: pv.1, speed: 1, lang: state.target.rawValue) {
                     previewPCM.play(a.samples, sampleRate: a.sampleRate) {}
                 }
             }

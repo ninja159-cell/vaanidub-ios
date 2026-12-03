@@ -281,16 +281,25 @@ fun HomeScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     DubLanguage.entries.forEach { l -> LanguageChip(l.hindiName, prefs.target == l) { prefs.changeTarget(l) } }
                 }
-                val voicePair = when (prefs.target) {
-                    DubLanguage.HI -> listOf("pratham" to "प्रथम • पुरुष", "priyamvada" to "प्रियंवदा • महिला")
-                    // the English voices of VaaniDub for Windows (open licences)
-                    DubLanguage.EN -> listOf("en-joe" to "जो • अमेरिकी आदमी", "en-alba" to "एल्बा • ब्रिटिश औरत")
-                    else -> emptyList()
-                }
-                if (voicePair.isNotEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        voicePair.forEach { (id, label) ->
-                            VoiceCard(packId = id, label = label, prefs = prefs, download = voiceDownloads[id], modifier = Modifier.weight(1f))
+                // the voice is a separate choice: any voice speaks the language picked above
+                Text("आवाज़ — कौन बोले", style = MaterialTheme.typography.titleMedium, color = VdTokens.Text)
+                val crossOk = prefs.target == DubLanguage.HI || prefs.target == DubLanguage.EN
+                Text(
+                    if (crossOk) "कोई भी आवाज़ चुनें — वो ${prefs.target.hindiName} ही बोलेगी।" else "इस भाषा के लिए आवाज़ अपने-आप चुनी जाती है।",
+                    style = MaterialTheme.typography.bodySmall, color = VdTokens.TextMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    AutoVoiceCard(prefs, Modifier.width(150.dp))
+                    if (crossOk) {
+                        listOf(
+                            Triple("pratham", null, "प्रथम • हिंदी आदमी"),
+                            Triple("priyamvada", null, "प्रियंवदा • हिंदी औरत"),
+                            Triple("en-joe", null, "जो • अंग्रेज़ी आदमी"),
+                            Triple("en-alba", null, "एल्बा • ब्रिटिश औरत"),
+                            Triple("kokoro", VoicePack.KOKORO_AM_MICHAEL, "माइकल • अंग्रेज़ी आदमी"),
+                            Triple("kokoro", VoicePack.KOKORO_AF_HEART, "हार्ट • अंग्रेज़ी औरत"),
+                        ).forEach { (id, sid, label) ->
+                            VoiceCard(packId = id, sid = sid, label = label, prefs = prefs, download = voiceDownloads[id], modifier = Modifier.width(168.dp))
                         }
                     }
                 }
@@ -985,21 +994,39 @@ private fun LanguageChip(title: String, selected: Boolean, onClick: () -> Unit) 
     }
 }
 
+/** "अपने-आप": the app picks a voice that matches each speaker (man / woman) in the chosen language. */
+@Composable
+private fun AutoVoiceCard(prefs: Prefs, modifier: Modifier = Modifier) {
+    val chosen = prefs.voiceVersion.let { !prefs.voiceId(prefs.target).startsWith("pack:") }
+    Column(
+        modifier
+            .height(92.dp)
+            .glass(RoundedCornerShape(22.dp), rim = if (chosen) VdTokens.Blue.copy(alpha = 0.7f) else VdTokens.GlassRim)
+            .clickable { prefs.setVoiceId(prefs.target, "") }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text("अपने-आप", style = MaterialTheme.typography.titleMedium, color = VdTokens.Text, maxLines = 1)
+        Text("आदमी/औरत देखकर", style = MaterialTheme.typography.bodySmall, color = VdTokens.TextSecondary, maxLines = 1)
+    }
+}
+
 /** Voice card: tap to download (circular progress) or, once installed, to choose it and hear a sample. */
 @Composable
-private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: VoiceDownloadState?, modifier: Modifier = Modifier) {
+private fun VoiceCard(packId: String, sid: Int?, label: String, prefs: Prefs, download: VoiceDownloadState?, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val entry = remember(packId) { OfficialVoiceCatalog.byId(packId) }
-    // the language this voice speaks (Hindi packs, English packs…)
-    val lang = remember(entry) { DubLanguage.entries.firstOrNull { entry?.languages?.contains(it.code) == true } ?: DubLanguage.HI }
+    // the voice says the CHOSEN language (prefs.target), whatever language the voice was made for
+    val lang = prefs.target
     var installed by remember(packId) { mutableStateOf(false) }
     LaunchedEffect(packId, prefs.voiceVersion, download) {
         installed = withContext(Dispatchers.IO) { VoiceLibrary.isInstalled(context, packId) }
     }
     val player = remember { PcmPlayer() }
     var previewing by remember { mutableStateOf(false) }
-    val chosen = prefs.voiceId(lang).contains(packId)
+    val current = prefs.voiceVersion.let { prefs.voiceId(lang) }
+    val chosen = if (sid != null) current == "pack:$packId:$sid" else current.startsWith("pack:$packId:")
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Column(
         modifier
@@ -1014,7 +1041,7 @@ private fun VoiceCard(packId: String, label: String, prefs: Prefs, download: Voi
                 }
                 scope.launch {
                     val pack = withContext(Dispatchers.IO) { VoiceLibrary.packs(context).firstOrNull { it.name == packId } }
-                    val spk = pack?.speakersFor(lang)?.firstOrNull() ?: return@launch
+                    val spk = (if (sid != null) pack?.speakers?.firstOrNull { it.sid == sid } else pack?.speakers?.firstOrNull()) ?: return@launch
                     prefs.setVoiceId(lang, spk.id)
                     previewing = true
                     val sample = if (lang == DubLanguage.EN) "Hello friends, today we begin a new story." else "नमस्ते दोस्तों, आज हम एक नई कहानी शुरू करते हैं।"
