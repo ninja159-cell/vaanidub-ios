@@ -233,9 +233,10 @@ class MainActivity : ComponentActivity() {
                         containerColor = androidx.compose.ui.graphics.Color.Transparent,
                         // the tab bar steps aside while the keyboard is up (it used to sit on the link box)
                         bottomBar = {
-                            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-                            val imeUp = WindowInsets.isImeVisible
-                            if (!imeUp) VdBottomBar(tab) { selectedTab.value = it }
+                            // isImeVisible stayed true on some phones (the bar never showed), so go by the
+                            // link box focus instead: typing in it hides the bar, leaving it brings it back
+                            val typing = tab == AppTab.HOME && HomeTyping.linkFocused.value
+                            if (!typing) VdBottomBar(tab) { selectedTab.value = it }
                         },
                     ) { innerPadding ->
                         Box(Modifier.fillMaxSize().padding(innerPadding)) {

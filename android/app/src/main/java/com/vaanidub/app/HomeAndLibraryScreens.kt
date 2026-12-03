@@ -26,6 +26,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -91,9 +94,14 @@ fun HomeScreen(
     // Home fits one screen (no scrolling): header, the live prism (takes the height that is
     // left), title, link card and one row of other ways in. Continue-watching, downloads and the
     // share tip are in "मेरी वीडियो"; languages + voices open from the prism's language button.
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    // leaving the link box (back closes the keyboard, or a tap elsewhere) brings the tab bar back
+    androidx.activity.compose.BackHandler(enabled = HomeTyping.linkFocused.value) { focusManager.clearFocus() }
+    DisposableEffect(Unit) { onDispose { HomeTyping.linkFocused.value = false } }
     Column(
         Modifier
             .fillMaxSize()
+            .pointerInput(Unit) { detectTapGestures { focusManager.clearFocus() } }
             .statusBarsPadding()
             .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -174,7 +182,8 @@ fun HomeScreen(
                             cursorBrush = androidx.compose.ui.graphics.SolidColor(VdTokens.Blue),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                             keyboardActions = KeyboardActions(onGo = { openLink() }),
-                            modifier = Modifier.fillMaxWidth().focusRequester(linkFocus),
+                            modifier = Modifier.fillMaxWidth().focusRequester(linkFocus)
+                                .onFocusChanged { HomeTyping.linkFocused.value = it.isFocused },
                         )
                     }
                     if (link.isNotEmpty()) {
@@ -993,6 +1002,9 @@ private fun LanguageChip(title: String, selected: Boolean, onClick: () -> Unit) 
         }
     }
 }
+
+/** True while the home link box has focus (the tab bar steps aside so it does not cover it). */
+object HomeTyping { val linkFocused = mutableStateOf(false) }
 
 /** "अपने-आप": the app picks a voice that matches each speaker (man / woman) in the chosen language. */
 @Composable
