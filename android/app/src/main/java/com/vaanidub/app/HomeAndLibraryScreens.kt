@@ -283,8 +283,13 @@ fun HomeScreen(
         ModalBottomSheet(
             onDismissRequest = { pickingLanguage = false },
             containerColor = VdTokens.Ink,
+            // open fully: language, voices and "ठीक है" must all be visible without dragging
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
-            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
                 Text("डब किस भाषा में सुनें?", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
                 Text("वीडियो किसी भी भाषा में हो, आवाज़ इसी भाषा में डब होकर सुनाई देगी।", style = MaterialTheme.typography.bodyMedium, color = VdTokens.TextMuted)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {

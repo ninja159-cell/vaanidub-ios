@@ -159,7 +159,7 @@ struct HomeView: View {
         .onTapGesture { linkFocused = false }
         .sheet(isPresented: $pickingLanguage) {
             languageSheet
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(Theme.deep)
         }
