@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package com.vaanidub.app
 
 import androidx.compose.ui.focus.focusRequester
@@ -68,7 +70,6 @@ fun HomeScreen(
 
     val voiceDownloads by VoiceDownloader.active.collectAsState()
     val voiceError by VoiceDownloader.lastError.collectAsState()
-    val videoDownloads by VideoDownloadManager.downloads.collectAsState()
 
     var hasHindiVoice by remember { mutableStateOf(true) }
     LaunchedEffect(prefs.voiceVersion) {
@@ -77,7 +78,6 @@ fun HomeScreen(
     val prathamEntry = remember { OfficialVoiceCatalog.byId("pratham")!! }
     val prathamDl = voiceDownloads[prathamEntry.id]
 
-    val continueItems = remember(prefs.libraryVersion) { prefs.allWatchProgress().take(8) }
 
     val openLink: () -> Unit = {
         LinkRouter.normalize(link)?.let { normalized ->
@@ -86,13 +86,17 @@ fun HomeScreen(
         }
     }
 
+    var pickingLanguage by remember { mutableStateOf(false) }
+
+    // Home fits one screen (no scrolling): header, the live prism (takes the height that is
+    // left), title, link card and one row of other ways in. Continue-watching, downloads and the
+    // share tip are in "मेरी वीडियो"; languages + voices open from the prism's language button.
     Column(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .padding(horizontal = 18.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // Header: waveform wordmark · on-device status · glass settings button
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -102,8 +106,8 @@ fun HomeScreen(
             Spacer(Modifier.width(9.dp))
             Text(
                 androidx.compose.ui.text.buildAnnotatedString {
-                    withStyle(androidx.compose.ui.text.SpanStyle(color = VdTokens.Text)) { append("Vaani") }
-                    withStyle(androidx.compose.ui.text.SpanStyle(color = VdTokens.Blue)) { append("Dub") }
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = VdTokens.Text)) { append("वाणी") }
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = VdTokens.Blue)) { append("डब") }
                 },
                 style = MaterialTheme.typography.titleLarge,
             )
@@ -124,14 +128,22 @@ fun HomeScreen(
         }
 
         // 3D hero: many scripts in → glass prism → Hindi out
-        EnterStagger("home-hero", 0) {
-            PrismHero(sourceLabel = "EN", targetLabel = prefs.target.title)
+        Box(Modifier.fillMaxWidth().weight(1f).heightIn(min = 120.dp, max = 260.dp)) {
+            EnterStagger("home-hero", 0) {
+                PrismHero(
+                    sourceLabel = "कोई भी भाषा",
+                    targetLabel = prefs.target.hindiName,
+                    outGlyphs = heroGlyphs(prefs.target),
+                    onPickLanguage = { pickingLanguage = true },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
         EnterStagger("home-title", 1) {
             Text(
                 "कोई भी वीडियो,\nअपनी भाषा में सुनें",
-                style = MaterialTheme.typography.displaySmall,
+                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
                 color = VdTokens.Text,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
@@ -153,7 +165,7 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.weight(1f)) {
-                        if (link.isEmpty()) Text("YouTube या वीडियो का लिंक", style = MaterialTheme.typography.bodyLarge, color = VdTokens.TextMuted)
+                        if (link.isEmpty()) Text("यूट्यूब या वीडियो का लिंक", style = MaterialTheme.typography.bodyLarge, color = VdTokens.TextMuted)
                         androidx.compose.foundation.text.BasicTextField(
                             value = link,
                             onValueChange = { link = it },
@@ -185,7 +197,7 @@ fun HomeScreen(
                     }
                 }
                 androidx.compose.animation.AnimatedVisibility(visible = detectedYtId != null) {
-                    Text("YouTube वीडियो मिला — देखें या डाउनलोड करें", style = MaterialTheme.typography.labelMedium, color = VdTokens.Cyan, modifier = Modifier.padding(start = 8.dp))
+                    Text("यूट्यूब वीडियो मिला — देखें या डाउनलोड करें", style = MaterialTheme.typography.labelMedium, color = VdTokens.Cyan, modifier = Modifier.padding(start = 8.dp))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     val playPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
@@ -233,7 +245,7 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f),
                     ) { prefs.changeHinglish(!prefs.hinglish) }
                     GlassPill(
-                        text = "${formatSpeed(prefs.videoSpeed)} स्पीड",
+                        text = "${formatSpeed(prefs.videoSpeed)} रफ़्तार",
                         icon = Icons.Filled.Speed,
                         active = prefs.videoSpeed != 1f,
                         modifier = Modifier.weight(1f),
@@ -242,96 +254,94 @@ fun HomeScreen(
             }
         }
 
-        // First-launch voice download (until a Hindi voice pack is installed or dismissed)
-        voiceError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = VdTokens.Coral) }
+        // Other ways to open a video: one row of three tiles
+        EnterStagger("home-open", 3) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                HomeOpenTile("फ़ोन की फ़ाइल", Icons.Filled.FolderOpen, VdTokens.Blue, Modifier.weight(1f)) {
+                    picker.launch(arrayOf("video/*", "audio/*", "application/octet-stream"))
+                }
+                HomeOpenTile("यूट्यूब", Icons.Filled.SmartDisplay, Color(0xFFFF5A5A), Modifier.weight(1f)) {
+                    onGoRoute(Route.Web("https://m.youtube.com"))
+                }
+                HomeOpenTile("वेबसाइट", Icons.Filled.Language, VdTokens.Cyan, Modifier.weight(1f)) {
+                    onSwitchTab(AppTab.WEB)
+                }
+            }
+        }
+    }
 
-        // Language to hear
-        EnterStagger("home-lang", 3) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("सुनने की भाषा", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
+    if (pickingLanguage) {
+        ModalBottomSheet(
+            onDismissRequest = { pickingLanguage = false },
+            containerColor = VdTokens.Ink,
+        ) {
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("डब किस भाषा में सुनें?", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
+                Text("वीडियो किसी भी भाषा में हो, आवाज़ इसी भाषा में डब होकर सुनाई देगी।", style = MaterialTheme.typography.bodyMedium, color = VdTokens.TextMuted)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    DubLanguage.entries.forEach { l -> LanguageChip(l.title, prefs.target == l) { prefs.changeTarget(l) } }
+                    DubLanguage.entries.forEach { l -> LanguageChip(l.hindiName, prefs.target == l) { prefs.changeTarget(l) } }
                 }
                 if (prefs.target == DubLanguage.HI) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         listOf("pratham" to "प्रथम • पुरुष", "priyamvada" to "प्रियंवदा • महिला").forEach { (id, label) ->
-                            VoiceCard(
-                                packId = id,
-                                label = label,
-                                prefs = prefs,
-                                download = voiceDownloads[id],
-                                modifier = Modifier.weight(1f),
-                            )
+                            VoiceCard(packId = id, label = label, prefs = prefs, download = voiceDownloads[id], modifier = Modifier.weight(1f))
                         }
                     }
                 }
+                voiceError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = VdTokens.Coral) }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(VdTokens.PrimaryGradient, RoundedCornerShape(50))
+                        .clickable { pickingLanguage = false },
+                    contentAlignment = Alignment.Center,
+                ) { Text("ठीक है", style = MaterialTheme.typography.titleMedium, color = Color.White) }
             }
         }
+    }
+}
 
-        // Continue watching
-        if (continueItems.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionTitle("जहाँ छोड़ा था")
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    continueItems.forEach { entry ->
-                        ContinueCard(entry) { onGoRoute(Route.Local(entry.source, entry.title)) }
-                    }
-                }
-            }
+private fun heroGlyphs(l: DubLanguage): List<String> = when (l) {
+    DubLanguage.HI -> listOf("अ", "हिं", "व", "नी", "दी", "भा")
+    DubLanguage.EN -> listOf("A", "Hi", "b", "C", "D", "E")
+    DubLanguage.JA -> listOf("あ", "日", "い", "本", "語", "う")
+    DubLanguage.ZH -> listOf("中", "你", "文", "好", "语", "音")
+}
+
+@Composable
+private fun HomeOpenTile(title: String, icon: ImageVector, tint: Color, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Column(
+        modifier
+            .heightIn(min = 76.dp)
+            .pressScale(press)
+            .glass(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), onClick = onClick)
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(Modifier.size(38.dp).background(tint.copy(alpha = 0.16f), RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = tint, modifier = Modifier.size(20.dp))
         }
+        Spacer(Modifier.height(6.dp))
+        Text(title, style = MaterialTheme.typography.labelLarge, color = VdTokens.Text, maxLines = 1)
+    }
+}
 
-        // Other ways to open a video — one grouped list, not a grid of look-alike tiles
-        EnterStagger("home-open", 4) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("या यहाँ से खोलें", style = MaterialTheme.typography.titleLarge, color = VdTokens.Text)
-            Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(24.dp))) {
-                Column {
-                    HomeOpenRow("फ़ोन की वीडियो फ़ाइल", "MP4, MKV, AVI, MOV — सबटाइटल के साथ या बिना", Icons.Filled.FolderOpen) {
-                        picker.launch(arrayOf("video/*", "audio/*", "application/octet-stream"))
-                    }
-                    RowDivider()
-                    HomeOpenRow("मेरी वीडियो", "डाउनलोड की हुई और चुने हुए फ़ोल्डर", Icons.Filled.VideoLibrary) {
-                        onSwitchTab(AppTab.VIDEOS)
-                    }
-                    RowDivider()
-                    HomeOpenRow("YouTube पर ढूँढें", "कैप्शन से तुरंत डब, न हों तो स्क्रीन से पढ़कर", Icons.Filled.SmartDisplay) {
-                        onGoRoute(Route.Web("https://m.youtube.com"))
-                    }
-                    RowDivider()
-                    HomeOpenRow("कोई भी वेबसाइट", "वेब पर चलती वीडियो का लाइव डब", Icons.Filled.Language) {
-                        onSwitchTab(AppTab.WEB)
-                    }
-                }
-            }
-        }
-
-        }
-
-        // Running downloads
-        val runningDls = videoDownloads.filter { it.isRunning }
-        if (runningDls.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionTitle("चल रहे डाउनलोड")
-                runningDls.forEach { dl ->
-                    DownloadItemCard(dl, onOpen = { path -> onGoRoute(Route.Local(path, dl.title)) })
-                }
-            }
-        }
-
-        // Footnote: sharing into the app
-        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
-            Icon(Icons.Filled.Share, null, tint = VdTokens.TextMuted, modifier = Modifier.size(18.dp).padding(top = 2.dp))
-            Text(
-                "Telegram, WhatsApp या गैलरी में वीडियो पर Share दबाकर VaaniDub चुनें — वीडियो सीधा यहाँ खुलकर डब होगा।",
-                style = MaterialTheme.typography.bodySmall,
-                color = VdTokens.TextMuted,
-            )
-        }
-
-        Spacer(Modifier.height(8.dp))
+/** Sharing into the app (moved here from Home). */
+@Composable
+private fun ShareTip() {
+    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) {
+        Icon(Icons.Filled.Share, null, tint = VdTokens.TextMuted, modifier = Modifier.size(18.dp).padding(top = 2.dp))
+        Text(
+            "टेलीग्राम, व्हाट्सऐप या गैलरी में वीडियो पर शेयर दबाकर वाणीडब चुनें — वीडियो सीधा यहाँ खुलकर डब होगा।",
+            style = MaterialTheme.typography.bodySmall,
+            color = VdTokens.TextMuted,
+        )
     }
 }
 
@@ -484,6 +494,7 @@ fun MyVideosScreen(
     }
 
     val safFolders = remember(prefs.libraryVersion) { prefs.safFolders() }
+    val continueItems = remember(prefs.libraryVersion) { prefs.allWatchProgress().take(8) }
 
     Column(Modifier.fillMaxSize().background(VdColors.Deep).statusBarsPadding()) {
         Row(
@@ -521,7 +532,7 @@ fun MyVideosScreen(
                             onValueChange = { linkInput = it },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("YouTube या वीडियो लिंक पेस्ट करें", fontSize = 12.5.sp) },
+                            placeholder = { Text("यूट्यूब या वीडियो लिंक पेस्ट करें", fontSize = 12.5.sp) },
                             textStyle = LocalTextStyle.current.copy(fontSize = 13.sp, color = Color.White),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                             keyboardActions = KeyboardActions(onGo = {
@@ -634,7 +645,7 @@ fun MyVideosScreen(
                 Text("अभी कोई वीडियो नहीं है", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "अपने फोन का कोई फोल्डर जोड़ें (जैसे Movies / Downloads) या डाउनलोड किए वीडियो यहाँ अपने-आप दिखेंगे।",
+                    "अपने फ़ोन का कोई फ़ोल्डर जोड़ें (जैसे मूवीज़ या डाउनलोड्स) — डाउनलोड किए वीडियो भी यहाँ अपने-आप दिखेंगे।",
                     color = VdColors.TextSecondary,
                     fontSize = 13.sp,
                 )
@@ -645,12 +656,25 @@ fun MyVideosScreen(
                 ) {
                     Text("फोल्डर चुनें", fontWeight = FontWeight.Bold)
                 }
+                Spacer(Modifier.height(20.dp))
+                ShareTip()
             }
             else -> LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // "जहाँ छोड़ा था" (moved here from Home so Home fits one screen)
+                if (continueItems.isNotEmpty()) {
+                    item(key = "continue") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                            SectionTitle("जहाँ छोड़ा था")
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                continueItems.forEach { entry -> ContinueCard(entry) { onOpenVideo(entry.source, entry.title) } }
+                            }
+                        }
+                    }
+                }
                 items(items, key = { it.id }) { item ->
                     LibraryVideoRow(
                         item = item,
@@ -666,6 +690,7 @@ fun MyVideosScreen(
                         },
                     )
                 }
+                item(key = "share-tip") { ShareTip() }
             }
         }
     }
@@ -904,7 +929,7 @@ private fun OnDevicePill() {
                 .background(VdTokens.Green, CircleShape),
         )
         Spacer(Modifier.width(8.dp))
-        Text("ऑन-डिवाइस AI", style = MaterialTheme.typography.labelLarge, color = VdTokens.TextSecondary)
+        Text("फ़ोन में ही अनुवाद", style = MaterialTheme.typography.labelLarge, color = VdTokens.TextSecondary)
     }
 }
 

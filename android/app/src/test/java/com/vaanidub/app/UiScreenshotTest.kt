@@ -105,4 +105,14 @@ class UiScreenshotTest {
         captureScreenRoboImage("build/outputs/roborazzi/10_model_failed.png")
         ModelNotice.dismiss()
     }
+
+    /** The AGSL prism must compile (skipped where this Robolectric has no RuntimeShader). */
+    @Test @Config(sdk = [34])
+    fun prismShaderCompiles() {
+        val err = try { android.graphics.RuntimeShader(PrismLiveShader.SRC); null }
+        catch (e: IllegalArgumentException) { e.message ?: "compile error" }
+        catch (e: Throwable) { org.junit.Assume.assumeTrue("RuntimeShader not available: $e", false); null }
+        println("PRISM_SHADER: " + (err ?: "OK"))
+        org.junit.Assert.assertNull(err)
+    }
 }

@@ -7,6 +7,15 @@ import android.graphics.BitmapFactory
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.Canvas
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -79,11 +88,16 @@ fun PrismHero(
     sourceLabel: String,
     targetLabel: String,
     modifier: Modifier = Modifier,
+    outGlyphs: List<String> = listOf("अ", "हिं", "व", "नी", "दी", "भा"),
+    onPickLanguage: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val still = remember { heroShouldBeStill(context) }
-    val decoder = remember { PrismFrameDecoder(context) }
-    DisposableEffect(Unit) { onDispose { decoder.release() } }
+    val spin = remember { PrismSpin() }
+    // Android 13+: live glass shader; older phones: the Blender frames, turned left/right by drag
+    val live = remember { if (PrismLiveShader.supported) PrismLiveShader.create() else null }
+    val decoder = remember { if (live == null) PrismFrameDecoder(context) else null }
+    DisposableEffect(Unit) { onDispose { decoder?.release() } }
 
     val wanted = remember { java.util.concurrent.atomic.AtomicInteger(12) }
     val time by produceState(if (still) 0.5f else 0f) {
@@ -98,13 +112,14 @@ fun PrismHero(
                 if (t - lastSet >= 0.026f) {   // ~30 fps
                     lastSet = t
                     value = t
-                    wanted.set((floor(t * FPS).toInt() % FRAMES + FRAMES) % FRAMES)
+                    spin.step()
+                    wanted.set(spin.frameIndex(FRAMES))
                 }
             }
         }
     }
-    var frameImage by remember { mutableStateOf(decoder.decodeNow(12)) }
-    if (!still) {
+    var frameImage by remember { mutableStateOf(decoder?.decodeNow(12)) }
+    if (decoder != null) {
         LaunchedEffect(Unit) {
             withContext(Dispatchers.Default) {
                 var shown = 12
@@ -122,7 +137,6 @@ fun PrismHero(
     val measurer = rememberTextMeasurer()
     val inGlyphs = remember { listOf("A", "あ", "中", "A", "あ", "中", "A", "中", "あ", "A") }
     val inColors = remember { listOf(Color(0xFF9CC0FF), Color(0xFFFF9EC7), Color.White, Color(0xFF8FB4FF), Color(0xFFFFB3D1)) }
-    val outGlyphs = remember { listOf("अ", "हिं", "व", "नी", "दी", "भा") }
     val inLayouts = remember {
         inGlyphs.mapIndexed { i, g ->
             val c = inColors[i % inColors.size]
@@ -133,7 +147,7 @@ fun PrismHero(
             )
         }
     }
-    val outLayouts = remember {
+    val outLayouts = remember(outGlyphs) {
         outGlyphs.mapIndexed { i, g ->
             measurer.measure(
                 g,
@@ -146,15 +160,27 @@ fun PrismHero(
     Box(
         modifier
             .fillMaxWidth()
-            .height(214.dp)
             .clip(RoundedCornerShape(26.dp))
             .background(Brush.radialGradient(listOf(Color(0xFF1B2D63), Color(0xFF0E1834), Color(0xFF080E20))))
             .border(1.dp, Brush.verticalGradient(listOf(Color(0x5CA9C4FF), Color(0x1FA9C4FF))), RoundedCornerShape(26.dp)),
     ) {
-        Canvas(Modifier.fillMaxSize()) {
-            drawHero(time, frameImage, inLayouts, outLayouts)
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                // drag turns the prism any way round its centre; a tap gives it a spin
+                .pointerInput(Unit) {
+                    detectDragGestures(
+                        onDragStart = { spin.dragStart() },
+                        onDragEnd = { spin.dragEnd() },
+                        onDragCancel = { spin.dragEnd() },
+                        onDrag = { change, d -> change.consume(); spin.drag(d.x, d.y, size.width.toFloat()) },
+                    )
+                }
+                .pointerInput(Unit) { detectTapGestures(onTap = { spin.tap() }) },
+        ) {
+            drawHero(time, frameImage, live, spin, inLayouts, outLayouts)
         }
-        LivePill(sourceLabel, targetLabel, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
+        LanguageButton(sourceLabel, targetLabel, onPickLanguage, Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp))
     }
 }
 
@@ -207,6 +233,8 @@ private fun ease(p: Float, e: Float = 2.4f) = 1f - (1f - p).pow(e)
 private fun DrawScope.drawHero(
     t: Float,
     frame: ImageBitmap?,
+    live: Any?,
+    spin: PrismSpin,
     inLayouts: List<TextLayoutResult>,
     outLayouts: List<TextLayoutResult>,
 ) {
@@ -283,8 +311,19 @@ private fun DrawScope.drawHero(
     drawCircle(Brush.radialGradient(listOf(Color(0x4D4678FF), Color(0x004678FF)), center = Offset(cx, cy), radius = s * 0.55f),
         radius = s * 0.55f, center = Offset(cx, cy), blendMode = BlendMode.Plus)
 
-    // the Blender prism
-    if (frame != null) {
+    // the prism: live glass shader (square 1.25x the old picture so any turn fits), else a frame
+    if (live != null && android.os.Build.VERSION.SDK_INT >= 33) {
+        val sh = live as android.graphics.RuntimeShader
+        val p = h * 0.80f * 1.25f
+        val ox = cx - p / 2f
+        val oy = cy + h * 0.018f - p / 2f
+        val (rot, rotT) = spin.matrices()
+        sh.setFloatUniform("uOrigin", ox, oy)
+        sh.setFloatUniform("uSize", p, p)
+        sh.setFloatUniform("uRot", rot)
+        sh.setFloatUniform("uRotT", rotT)
+        drawRect(androidx.compose.ui.graphics.ShaderBrush(sh), topLeft = Offset(ox, oy), size = Size(p, p), blendMode = BlendMode.Plus)
+    } else if (frame != null) {
         val p = (h * 0.80f).toInt()
         drawImage(
             frame,
@@ -305,7 +344,7 @@ private fun DrawScope.drawHero(
         val absorb = ((1f - p) / 0.28f).coerceIn(0f, 1f)
         val a = (p / 0.15f).coerceIn(0f, 1f) * absorb
         if (a > 0.02f) {
-            val sc = 0.35f + 0.65f * absorb
+            val sc = (0.35f + 0.65f * absorb) * k
             scale(sc, sc, Offset(x, y)) {
                 drawText(lay, topLeft = Offset(x - lay.size.width / 2f, y - lay.size.height / 2f), alpha = a)
             }
@@ -338,7 +377,7 @@ private fun DrawScope.drawHero(
         val sink = ((1f - p) / 0.3f).coerceIn(0f, 1f)
         val a = born * sink
         if (a > 0.02f) {
-            val sc = (0.45f + 0.55f * born) * (0.85f + 0.15f * sink)
+            val sc = (0.45f + 0.55f * born) * (0.85f + 0.15f * sink) * k
             scale(sc, sc, Offset(x, y)) {
                 drawText(lay, topLeft = Offset(x - lay.size.width / 2f, y - lay.size.height / 2f), alpha = a)
             }
@@ -380,14 +419,20 @@ private fun DrawScope.ripples(t: Float, c: Offset, h: Float, k: Float) {
         radius = h * 0.16f, center = c, blendMode = BlendMode.Plus)
 }
 
+/** "कोई भी भाषा → हिंदी ⌄": opens the dub-language picker. */
 @Composable
-private fun LivePill(sourceLabel: String, targetLabel: String, modifier: Modifier = Modifier) {
-    Box(
+private fun LanguageButton(sourceLabel: String, targetLabel: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Row(
         modifier
+            .clip(RoundedCornerShape(50))
             .background(Color(0xD10E1530), RoundedCornerShape(50))
             .border(1.2.dp, Brush.horizontalGradient(listOf(Color(0xFF6E8BFF), Color(0xFFB98CFF), Color(0xFFFF8A9E))), RoundedCornerShape(50))
-            .padding(horizontal = 16.dp, vertical = 5.dp),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("$sourceLabel → $targetLabel • लाइव", style = MaterialTheme.typography.labelLarge, color = VdTokens.Text)
+        Text("$sourceLabel → $targetLabel", style = MaterialTheme.typography.labelLarge, color = VdTokens.Text)
+        Spacer(Modifier.width(6.dp))
+        androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowDown, "भाषा बदलें", tint = VdTokens.Text, modifier = Modifier.size(18.dp))
     }
 }
